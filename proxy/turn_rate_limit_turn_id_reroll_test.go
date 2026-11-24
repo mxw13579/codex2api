@@ -499,3 +499,94 @@ func TestApplyRuntimeSettingsNormalizesTurnRateLimitRerollTarget(t *testing.T) {
 		}
 	}
 }
+
+// A continue-thinking hidden round reuses the attempt's (already rerolled) body
+// on a fresh upstream context. That context must carry the header override too,
+// otherwise the hidden round's body has the new turn_id while the outbound
+// X-Codex-Turn-Metadata header falls back to the client's original value.
+func TestResponsesHTTPTurnIDRerollHiddenRoundKeepsHeaderAligned(t *testing.T) {
+	h, accounts := newTurnIDRerollHandler(t, false, true, nil)
+	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+		s.CodexContinueThinking = true
+		s.CodexContinueMaxRounds = 4
+		return s
+	})
+	sse := func(events ...string) *http.Response {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: sseBody(events...)}
+	}
+	recorder := &turnIDRerollRecorder{}
+	mockRootTurnRerollHTTP(t, accounts, func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		ctxID, _ := r.Context().Value(codexTurnIDHeaderOverrideKey{}).(string)
+		switch recorder.add(turnIDRerollAttempt{body: body, header: r.Header.Get(codexTurnMetadataHeader), ctxID: ctxID}) {
+		case 1:
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}`)),
+			}, nil
+		case 2:
+			// 516 reasoning tokens = truncation fingerprint: the fold opens a hidden round.
+			return sse(evCreated(), evReasoningAdded(1, 0), evReasoningDone(2, 0, "enc-a"),
+				evMessageAdded(3, 1), evMessageDelta(4, 1, "junk"), evMessageDone(5, 1, "junk"),
+				evCompleted(6, 100, 600, 516)), nil
+		default:
+			return sse(evCreated(), evReasoningAdded(1, 0), evReasoningDone(2, 0, "enc-b"),
+				evMessageAdded(3, 1), evMessageDelta(4, 1, "answer"), evMessageDone(5, 1, "answer"),
+				evCompleted(6, 120, 900, 400)), nil
+		}
+	})
+	rec, c := runTurnIDRerollResponses(t, h)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "answer") {
+		t.Fatalf("downstream status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	attempts := recorder.snapshot()
+	if len(attempts) != 3 {
+		t.Fatalf("upstream requests = %d, want 3 (429, retry, hidden round)", len(attempts))
+	}
+	retryID := gjson.GetBytes(attempts[1].body, "client_metadata.turn_id").String()
+	assertFreshUUIDv4(t, "retry turn_id", retryID)
+	hidden := attempts[2]
+	if !strings.Contains(string(hidden.body), "enc-a") {
+		t.Fatalf("third request is not the hidden round: %s", hidden.body)
+	}
+	bodyID := gjson.GetBytes(hidden.body, "client_metadata.turn_id").String()
+	embeddedID := gjson.Get(gjson.GetBytes(hidden.body, "client_metadata.x-codex-turn-metadata").String(), "turn_id").String()
+	headerID := gjson.Get(hidden.header, "turn_id").String()
+	if bodyID != retryID || embeddedID != retryID || headerID != retryID || hidden.ctxID != retryID {
+		t.Fatalf("hidden round carriers disagree: body=%s embedded=%s header=%s ctx=%s want=%s", bodyID, embeddedID, headerID, hidden.ctxID, retryID)
+	}
+	if gjson.Get(hidden.header, "root_turn_id").String() != turnIDRerollOriginalRootID ||
+		gjson.GetBytes(hidden.body, "client_metadata.root_turn_id").String() != turnIDRerollOriginalRootID {
+		t.Fatalf("hidden round root_turn_id changed: header=%s", hidden.header)
+	}
+	if c.Request.Header.Get(codexTurnMetadataHeader) != turnIDRerollTestHeader {
+		t.Fatal("inbound header was modified")
+	}
+}
+
+func TestRerolledTurnIDBodyFieldsListsOnlyChangedBodyCarriers(t *testing.T) {
+	const newID = "44444444-4444-4444-8444-444444444444"
+	embedded := `"x-codex-turn-metadata":"{\"turn_id\":\"` + turnIDRerollOriginalTurnID + `\"}"`
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"both", turnIDRerollTestBody, "client_metadata.turn_id / client_metadata.x-codex-turn-metadata.turn_id"},
+		{"turn_id only", `{"client_metadata":{"turn_id":"` + turnIDRerollOriginalTurnID + `"}}`, "client_metadata.turn_id"},
+		{"embedded only", `{"client_metadata":{` + embedded + `}}`, "client_metadata.x-codex-turn-metadata.turn_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rewritten, ok := rerollClientMetadataTurnID([]byte(tc.body), newID)
+			if !ok {
+				t.Fatal("expected a rewrite")
+			}
+			got := rerolledTurnIDBodyFields([]byte(tc.body), rewritten)
+			if got != tc.want {
+				t.Fatalf("fields = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, "X-Codex-Turn-Metadata") || strings.Contains(got, newID) || strings.Contains(got, turnIDRerollOriginalTurnID) {
+				t.Fatalf("fields must list body paths only, without IDs: %q", got)
+			}
+		})
+	}
+}

@@ -129,6 +129,20 @@ func rerollClientMetadataTurnID(body []byte, turnID string) ([]byte, bool) {
 	return next, true
 }
 
+// rerolledTurnIDBodyFields 列出 turn_id 改法实际改到的请求体位置（供日志用，不含任何 ID 值）。
+// 出站请求头在之后的尝试出站时才覆盖，不在此列。
+func rerolledTurnIDBodyFields(before, after []byte) string {
+	fields := make([]string, 0, 2)
+	if gjson.GetBytes(before, "client_metadata.turn_id").Raw != gjson.GetBytes(after, "client_metadata.turn_id").Raw {
+		fields = append(fields, "client_metadata.turn_id")
+	}
+	const embeddedPath = "client_metadata.x-codex-turn-metadata"
+	if gjson.GetBytes(before, embeddedPath).Raw != gjson.GetBytes(after, embeddedPath).Raw {
+		fields = append(fields, "client_metadata.x-codex-turn-metadata.turn_id")
+	}
+	return strings.Join(fields, " / ")
+}
+
 // maybeRerollTurnRateLimitForRetry 在总开关开启、上一次失败是 turn_rate_limit_exceeded 429、
 // 且即将对同一请求发起下一次上游尝试时调用：按改写方式返回改写后的请求体。总开关关闭或
 // 不满足条件时原样返回 body（同一切片，字节不变）。nextAttempt 是即将发起的尝试序号（从 1
@@ -150,7 +164,7 @@ func maybeRerollTurnRateLimitForRetry(c *gin.Context, body []byte, statusCode in
 		if !ok {
 			return body
 		}
-		next, note, field = rewritten, turnIDRerollUsageNote, "client_metadata.turn_id / x-codex-turn-metadata.turn_id / X-Codex-Turn-Metadata.turn_id"
+		next, note, field = rewritten, turnIDRerollUsageNote, rerolledTurnIDBodyFields(body, rewritten)
 		if c != nil {
 			c.Set(contextTurnRateLimitTurnIDOverride, turnID)
 		}

@@ -6548,6 +6548,9 @@ func (h *Handler) Responses(c *gin.Context) {
 						// stay inside the fold and become a synthetic response.incomplete;
 						// encrypted reasoning must never participate in account rotation.
 						rctx = WithPayloadRuleIdentity(rctx, attemptIdentity)
+						// 续想轮 body 源自本次尝试已改写的 upstreamBody，出站头同样要带上
+						// turn_id 改法的覆盖值，否则 body 与 X-Codex-Turn-Metadata 头不一致。
+						rctx = withCodexTurnIDHeaderOverride(rctx, c)
 						lastUpstreamCancel = rcancel
 						roundResp, roundErr := executeCodexResponsesRequest(rctx, account, roundBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 						// 续想轮同样消耗账号额度：成功开轮后同步上游用量头，
