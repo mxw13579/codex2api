@@ -2273,6 +2273,7 @@ export interface SystemSettings {
   codex_telemetry_enabled: boolean
   codex_telemetry_timing_debug: boolean
   codex_turn_rate_limit_reroll_enabled: boolean
+  codex_turn_rate_limit_reroll_target: string
   codex_request_compression: boolean
   codex_ws_weak_network_mode: boolean
   codex_ws_keepalive_enabled: boolean

@@ -432,6 +432,9 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 			headers.Set(name, value)
 		}
 	}
+	// turn_rate_limit 429 的 turn_id 改法：透传之后、指纹收敛之前覆盖出站 turn metadata
+	// 头里的 turn_id（未发生改写时为空操作）。握手头只在新建连接时发送。
+	proxy.ApplyCodexTurnIDHeaderOverride(ctx, headers)
 	if headers.Get("X-Codex-Turn-State") == "" {
 		if state := strings.TrimSpace(gjson.GetBytes(wsBody, "client_metadata.x-codex-turn-state").String()); state != "" {
 			headers.Set("X-Codex-Turn-State", state)

@@ -2701,6 +2701,10 @@ export default function Settings() {
       description: t('settings.schedulerEngineIndexedDesc'),
     },
   ]
+  const turnRateLimitRerollTargetOptions = [
+    { label: t('settings.codexTurnRateLimitRerollTargetRootTurnID'), value: 'root_turn_id' },
+    { label: t('settings.codexTurnRateLimitRerollTargetTurnID'), value: 'turn_id' },
+  ]
   const transportRetryPolicyOptions = [
     { label: t('settings.transportRetryPolicyRotate'), value: 'rotate' },
     { label: t('settings.transportRetryPolicySticky'), value: 'sticky' },
@@ -2781,6 +2785,7 @@ export default function Settings() {
       bad_request_retry_switch_account: cacheNormalized.bad_request_retry_switch_account ?? false,
       codex_transient_429_cooldown_enabled: cacheNormalized.codex_transient_429_cooldown_enabled ?? false,
       codex_turn_rate_limit_reroll_enabled: cacheNormalized.codex_turn_rate_limit_reroll_enabled ?? false,
+      codex_turn_rate_limit_reroll_target: cacheNormalized.codex_turn_rate_limit_reroll_target === 'turn_id' ? 'turn_id' : 'root_turn_id',
       codex_images_main_model: cacheNormalized.codex_images_main_model ?? '',
       codex_upstream_cookie_log_enabled: cacheNormalized.codex_upstream_cookie_log_enabled ?? false,
       codex_telemetry_enabled: cacheNormalized.codex_telemetry_enabled ?? false,
@@ -2841,6 +2846,7 @@ export default function Settings() {
     codex_telemetry_enabled: false,
     codex_telemetry_timing_debug: false,
     codex_turn_rate_limit_reroll_enabled: false,
+    codex_turn_rate_limit_reroll_target: 'root_turn_id',
     codex_request_compression: true,
     codex_ws_weak_network_mode: false,
     codex_ws_keepalive_enabled: false,
@@ -4453,6 +4459,18 @@ export default function Settings() {
                         aria-label={t('settings.codexTurnRateLimitReroll')}
                         checked={settingsForm.codex_turn_rate_limit_reroll_enabled}
                         onCheckedChange={(checked) => autoSaveBooleanField('codex_turn_rate_limit_reroll_enabled', checked)}
+                      />
+                    </SettingField>
+                    <SettingField
+                      label={t('settings.codexTurnRateLimitRerollTarget')}
+                      description={t('settings.codexTurnRateLimitRerollTargetDesc')}
+                      channels={['codex']}
+                    >
+                      <SegmentedPillGroup
+                        value={settingsForm.codex_turn_rate_limit_reroll_target === 'turn_id' ? 'turn_id' : 'root_turn_id'}
+                        onChange={(value) => autoSaveStringField('codex_turn_rate_limit_reroll_target', value)}
+                        options={turnRateLimitRerollTargetOptions}
+                        disabled={!settingsForm.codex_turn_rate_limit_reroll_enabled}
                       />
                     </SettingField>
                     <SettingField label={t('settings.smartPacingEnabled')} description={t('settings.smartPacingEnabledHint')} layout="switch">

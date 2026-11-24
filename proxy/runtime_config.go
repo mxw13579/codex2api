@@ -74,9 +74,11 @@ type RuntimeSettings struct {
 	CodexUpstreamCookieLogEnabled bool
 	// CodexTelemetryTimingDebug 打开模拟遥测的临时计时探针（仅打日志，默认关闭）。
 	CodexTelemetryTimingDebug bool
-	// CodexTurnRateLimitRerollEnabled 上游 turn_rate_limit_exceeded 429 重试前更换
-	// client_metadata.root_turn_id（默认关闭）。
+	// CodexTurnRateLimitRerollEnabled 上游 turn_rate_limit_exceeded 429 重试前改写 turn
+	// 标识的总开关（默认关闭）；改写方式见 CodexTurnRateLimitRerollTarget。
 	CodexTurnRateLimitRerollEnabled bool
+	// CodexTurnRateLimitRerollTarget 改写方式：root_turn_id（默认，1.0.24 行为）/ turn_id。
+	CodexTurnRateLimitRerollTarget string
 	// CodexImagesMainModel 为空时沿用环境变量或内置生图文本驱动模型。
 	CodexImagesMainModel  string
 	StreamFlushPolicy     string
@@ -197,6 +199,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		CodexSafePreflightRetry:          defaultCodexSafePreflightRetry(),
 		CodexTelemetryTimingDebug:        false,
 		CodexTurnRateLimitRerollEnabled:  false,
+		CodexTurnRateLimitRerollTarget:   database.CodexTurnRateLimitRerollTargetRootTurnID,
 		StreamFlushPolicy:                defaultStreamFlushPolicy,
 		StreamFlushIntervalMS:            defaultStreamFlushIntervalMS,
 		FirstTokenMode:                   defaultFirstTokenMode,
@@ -376,6 +379,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexUpstreamCookieLogEnabled = settings.CodexUpstreamCookieLogEnabled
 		next.CodexTelemetryTimingDebug = settings.CodexTelemetryTimingDebug
 		next.CodexTurnRateLimitRerollEnabled = settings.CodexTurnRateLimitRerollEnabled
+		next.CodexTurnRateLimitRerollTarget = database.NormalizeCodexTurnRateLimitRerollTarget(settings.CodexTurnRateLimitRerollTarget)
 		next.CodexImagesMainModel = settings.CodexImagesMainModel
 		next.StreamFlushPolicy = settings.StreamFlushPolicy
 		next.StreamFlushIntervalMS = settings.StreamFlushIntervalMS

@@ -9497,6 +9497,7 @@ type settingsResponse struct {
 	CodexUpstreamCookieLogEnabled      bool                             `json:"codex_upstream_cookie_log_enabled"`
 	CodexTelemetryTimingDebug          bool                             `json:"codex_telemetry_timing_debug"`
 	CodexTurnRateLimitRerollEnabled    bool                             `json:"codex_turn_rate_limit_reroll_enabled"`
+	CodexTurnRateLimitRerollTarget     string                           `json:"codex_turn_rate_limit_reroll_target"`
 	UsageLogMode                       string                           `json:"usage_log_mode"`
 	UsageLogBatchSize                  int                              `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds       int                              `json:"usage_log_flush_interval_seconds"`
@@ -9683,6 +9684,7 @@ type updateSettingsReq struct {
 	CodexUpstreamCookieLogEnabled       *bool                            `json:"codex_upstream_cookie_log_enabled"`
 	CodexTelemetryTimingDebug           *bool                            `json:"codex_telemetry_timing_debug"`
 	CodexTurnRateLimitRerollEnabled     *bool                            `json:"codex_turn_rate_limit_reroll_enabled"`
+	CodexTurnRateLimitRerollTarget      *string                          `json:"codex_turn_rate_limit_reroll_target"`
 	UsageLogMode                        *string                          `json:"usage_log_mode"`
 	UsageLogBatchSize                   *int                             `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds        *int                             `json:"usage_log_flush_interval_seconds"`
@@ -10558,6 +10560,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
 		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
+		CodexTurnRateLimitRerollTarget:      database.NormalizeCodexTurnRateLimitRerollTarget(runtimeCfg.CodexTurnRateLimitRerollTarget),
 		CodexUpstreamCookieLogEnabled:       runtimeCfg.CodexUpstreamCookieLogEnabled,
 		UsageLogMode:                        h.db.GetUsageLogMode(),
 		UsageLogBatchSize:                   h.db.GetUsageLogBatchSize(),
@@ -10750,6 +10753,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if req.OAuthModelCooldownMode != nil && !database.IsValidModelCooldownMode(*req.OAuthModelCooldownMode) {
 		writeError(c, http.StatusBadRequest, "oauth_model_cooldown_mode 必须是 off、fixed 或 adaptive")
+		return
+	}
+	if req.CodexTurnRateLimitRerollTarget != nil && !database.IsValidCodexTurnRateLimitRerollTarget(*req.CodexTurnRateLimitRerollTarget) {
+		writeError(c, http.StatusBadRequest, "codex_turn_rate_limit_reroll_target 必须是 root_turn_id 或 turn_id")
 		return
 	}
 	for field, value := range map[string]*int{
@@ -11725,6 +11732,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		runtimeCfg.CodexTurnRateLimitRerollEnabled = *req.CodexTurnRateLimitRerollEnabled
 		log.Printf("设置已更新: codex_turn_rate_limit_reroll_enabled = %t", runtimeCfg.CodexTurnRateLimitRerollEnabled)
 	}
+	if req.CodexTurnRateLimitRerollTarget != nil {
+		runtimeCfg.CodexTurnRateLimitRerollTarget = database.NormalizeCodexTurnRateLimitRerollTarget(*req.CodexTurnRateLimitRerollTarget)
+		log.Printf("设置已更新: codex_turn_rate_limit_reroll_target = %s", runtimeCfg.CodexTurnRateLimitRerollTarget)
+	}
 	if req.StreamFlushPolicy != nil {
 		runtimeCfg.StreamFlushPolicy = proxy.NormalizeStreamFlushPolicy(*req.StreamFlushPolicy)
 		log.Printf("设置已更新: stream_flush_policy = %s", runtimeCfg.StreamFlushPolicy)
@@ -12163,6 +12174,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
 		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
+		CodexTurnRateLimitRerollTarget:      database.NormalizeCodexTurnRateLimitRerollTarget(runtimeCfg.CodexTurnRateLimitRerollTarget),
 		UsageLogMode:                        usageLogMode,
 		UsageLogBatchSize:                   usageLogBatchSize,
 		UsageLogFlushIntervalSeconds:        usageLogFlushIntervalSeconds,
@@ -12641,6 +12653,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
 		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
+		CodexTurnRateLimitRerollTarget:      database.NormalizeCodexTurnRateLimitRerollTarget(runtimeCfg.CodexTurnRateLimitRerollTarget),
 		CodexUpstreamCookieLogEnabled:       runtimeCfg.CodexUpstreamCookieLogEnabled,
 		UsageLogMode:                        usageLogMode,
 		UsageLogBatchSize:                   usageLogBatchSize,
