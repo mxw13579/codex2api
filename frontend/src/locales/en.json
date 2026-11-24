@@ -5362,6 +5362,8 @@
     "globalAutoPauseHint": "Enter 0 to disable global default. Priority: Account > Group > Global.",
     "codexTransient429Cooldown": "Transient 429 Account Pause",
     "codexTransient429CooldownDesc": "Off by default in this fork. On retains the original policy: transient 429s pause the entire Codex account with 15s→300s backoff. Off skips that cooldown and immediately releases existing transient pauses. Real usage_limit/5h/7d quota and auth cooldowns remain; 429 errors, retry budgets, and Retry-After keep their existing behavior. Turning this off can increase 429 request load. Changes save immediately and apply without a restart.",
+    "codexTurnRateLimitReroll": "Reroll root_turn_id on turn_rate_limit 429",
+    "codexTurnRateLimitRerollDesc": "Off by default, experimental. When the upstream returns a 429 with error code turn_rate_limit_exceeded and the pool retries the same request, client_metadata.root_turn_id in the request body is replaced with a fresh random UUID (a new value on every retry; only this field changes and it is never added when missing). Applies to both HTTP and WebSocket upstreams; affected requests are tagged root_turn_id_reroll in the usage log turn_state_rewrite_note. Changes save immediately and apply without a restart.",
     "ignoreUsageLimitStatus": "Responses-Authoritative Limits",
     "ignoreUsageLimitStatusHint": "Allow only bound active turns carrying Codex turn state to continue when a usage window reports 100%. Fresh turns remain blocked, and /v1/responses usage_limit_reached stops continuation. Account overrides take priority.",
     "codexContinueThinking": "Auto-Continue Truncated Reasoning",
