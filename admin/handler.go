@@ -9496,6 +9496,7 @@ type settingsResponse struct {
 	CodexTelemetryEnabled              bool                             `json:"codex_telemetry_enabled"`
 	CodexUpstreamCookieLogEnabled      bool                             `json:"codex_upstream_cookie_log_enabled"`
 	CodexTelemetryTimingDebug          bool                             `json:"codex_telemetry_timing_debug"`
+	CodexTurnRateLimitRerollEnabled    bool                             `json:"codex_turn_rate_limit_reroll_enabled"`
 	UsageLogMode                       string                           `json:"usage_log_mode"`
 	UsageLogBatchSize                  int                              `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds       int                              `json:"usage_log_flush_interval_seconds"`
@@ -9681,6 +9682,7 @@ type updateSettingsReq struct {
 	CodexTelemetryEnabled               *bool                            `json:"codex_telemetry_enabled"`
 	CodexUpstreamCookieLogEnabled       *bool                            `json:"codex_upstream_cookie_log_enabled"`
 	CodexTelemetryTimingDebug           *bool                            `json:"codex_telemetry_timing_debug"`
+	CodexTurnRateLimitRerollEnabled     *bool                            `json:"codex_turn_rate_limit_reroll_enabled"`
 	UsageLogMode                        *string                          `json:"usage_log_mode"`
 	UsageLogBatchSize                   *int                             `json:"usage_log_batch_size"`
 	UsageLogFlushIntervalSeconds        *int                             `json:"usage_log_flush_interval_seconds"`
@@ -10555,6 +10557,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
+		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
 		CodexUpstreamCookieLogEnabled:       runtimeCfg.CodexUpstreamCookieLogEnabled,
 		UsageLogMode:                        h.db.GetUsageLogMode(),
 		UsageLogBatchSize:                   h.db.GetUsageLogBatchSize(),
@@ -11718,6 +11721,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		runtimeCfg.CodexTelemetryTimingDebug = *req.CodexTelemetryTimingDebug
 		log.Printf("设置已更新: codex_telemetry_timing_debug = %t", runtimeCfg.CodexTelemetryTimingDebug)
 	}
+	if req.CodexTurnRateLimitRerollEnabled != nil {
+		runtimeCfg.CodexTurnRateLimitRerollEnabled = *req.CodexTurnRateLimitRerollEnabled
+		log.Printf("设置已更新: codex_turn_rate_limit_reroll_enabled = %t", runtimeCfg.CodexTurnRateLimitRerollEnabled)
+	}
 	if req.StreamFlushPolicy != nil {
 		runtimeCfg.StreamFlushPolicy = proxy.NormalizeStreamFlushPolicy(*req.StreamFlushPolicy)
 		log.Printf("设置已更新: stream_flush_policy = %s", runtimeCfg.StreamFlushPolicy)
@@ -12155,6 +12162,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
+		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
 		UsageLogMode:                        usageLogMode,
 		UsageLogBatchSize:                   usageLogBatchSize,
 		UsageLogFlushIntervalSeconds:        usageLogFlushIntervalSeconds,
@@ -12632,6 +12640,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
 		CodexTelemetryEnabled:               runtimeCfg.CodexTelemetryEnabled,
 		CodexTelemetryTimingDebug:           runtimeCfg.CodexTelemetryTimingDebug,
+		CodexTurnRateLimitRerollEnabled:     runtimeCfg.CodexTurnRateLimitRerollEnabled,
 		CodexUpstreamCookieLogEnabled:       runtimeCfg.CodexUpstreamCookieLogEnabled,
 		UsageLogMode:                        usageLogMode,
 		UsageLogBatchSize:                   usageLogBatchSize,

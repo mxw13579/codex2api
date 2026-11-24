@@ -1749,6 +1749,9 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	applyDaybreakUsageModel(c, input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateInternalUsageMetaFromContext(c, input)
+	if input.TurnStateRewriteNote == "" && rootTurnIDRerolled(c) {
+		input.TurnStateRewriteNote = rootTurnIDRerollUsageNote
+	}
 	populateClientIPFromRequest(c, input)
 	populateUserAgentMetaFromRequest(c, input)
 	populateWsAcquireFromRequest(c, input)
@@ -6045,6 +6048,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
 					return
 				}
+				// 开关关闭或非 turn_rate_limit_exceeded 429 时原样返回，字节不变。
+				codexBody = maybeRerollRootTurnIDForRetry(c, codexBody, resp.StatusCode, errBody, account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
 				continue
 			}
 			if safePreflight != nil {
@@ -6814,6 +6819,8 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !h.waitBeforeRetryWithFirstTokenTimeout(c.Request.Context(), isFirstTokenTimeoutOutcome(outcome), retryOrdinal, retryLimit, resp) {
 				return
 			}
+			// WS 上游的错误帧与 HTTP SSE 的 response.failed 都在此处首包前重试。
+			codexBody = maybeRerollRootTurnIDForRetry(c, codexBody, outcome.logStatusCode, rootTurnRerollStreamFailure(terminalFailurePayload, outcome), account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
 			continue
 		}
 		if outcome.logStatusCode == http.StatusOK {
