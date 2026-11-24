@@ -1459,7 +1459,8 @@ func (db *DB) migrate(ctx context.Context) error {
 			models_list_read_max_bytes BIGINT NOT NULL DEFAULT 8388608,
 			codex_transient_429_cooldown_enabled BOOLEAN NOT NULL DEFAULT FALSE,
 			codex_transient_429_cooldown_generation BIGINT NOT NULL DEFAULT 0,
-			codex_turn_rate_limit_reroll_enabled BOOLEAN NOT NULL DEFAULT FALSE
+			codex_turn_rate_limit_reroll_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+			codex_turn_rate_limit_reroll_target TEXT NOT NULL DEFAULT 'root_turn_id'
 		);
 	CREATE TABLE IF NOT EXISTS api_key_model_request_counters (
 		api_key_id BIGINT NOT NULL,
@@ -1587,6 +1588,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_telemetry_timing_debug BOOLEAN DEFAULT FALSE;
 	ALTER TABLE system_settings ALTER COLUMN codex_telemetry_timing_debug SET DEFAULT FALSE;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_turn_rate_limit_reroll_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_turn_rate_limit_reroll_target TEXT NOT NULL DEFAULT 'root_turn_id';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_images_main_model TEXT DEFAULT '';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_log_mode VARCHAR(20) DEFAULT 'full';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS usage_log_batch_size INT DEFAULT 200;
@@ -2559,7 +2561,8 @@ type SystemSettings struct {
 	CodexTelemetryEnabled              bool
 	CodexUpstreamCookieLogEnabled      bool
 	CodexTelemetryTimingDebug          bool
-	CodexTurnRateLimitRerollEnabled    bool   // 默认关闭：turn_rate_limit_exceeded 429 重试前更换 root_turn_id
+	CodexTurnRateLimitRerollEnabled    bool   // 默认关闭：turn_rate_limit_exceeded 429 重试前改写 turn 标识（总开关）
+	CodexTurnRateLimitRerollTarget     string // 改写方式：root_turn_id（默认）/ turn_id，见 NormalizeCodexTurnRateLimitRerollTarget
 	CodexImagesMainModel               string // 空值沿用部署默认的生图文本驱动模型
 	UsageLogMode                       string
 	UsageLogBatchSize                  int
@@ -2891,6 +2894,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(codex_oauth_keepalive_enabled, false),
 		       COALESCE(codex_telemetry_timing_debug, false),
 		       COALESCE(codex_turn_rate_limit_reroll_enabled, false),
+		       COALESCE(NULLIF(TRIM(codex_turn_rate_limit_reroll_target), ''), 'root_turn_id'),
 		       COALESCE(auto_reset_credits_on_exhaustion_enabled, false),
 		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
 		       COALESCE(codex_ws_busy_overflow_slots, 4)
@@ -2984,6 +2988,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexOAuthKeepaliveEnabled,
 		&s.CodexTelemetryTimingDebug,
 		&s.CodexTurnRateLimitRerollEnabled,
+		&s.CodexTurnRateLimitRerollTarget,
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots,
 		&s.CodexWSBusyOverflowSlots,
@@ -3001,6 +3006,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		return nil, err
 	}
 	s.SiteName = NormalizeSiteName(s.SiteName)
+	s.CodexTurnRateLimitRerollTarget = NormalizeCodexTurnRateLimitRerollTarget(s.CodexTurnRateLimitRerollTarget)
 	s.SiteLogo = strings.TrimSpace(s.SiteLogo)
 	s.TestContent = strings.TrimSpace(s.TestContent)
 	if s.TestContent == "" {
@@ -3279,9 +3285,10 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots,
 					codex_ws_busy_overflow_slots,
-					codex_turn_rate_limit_reroll_enabled
+					codex_turn_rate_limit_reroll_enabled,
+					codex_turn_rate_limit_reroll_target
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132)
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3409,7 +3416,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					auto_reset_credits_on_exhaustion_enabled = EXCLUDED.auto_reset_credits_on_exhaustion_enabled,
 					codex_ws_downstream_keepalive_slots = EXCLUDED.codex_ws_downstream_keepalive_slots,
 					codex_ws_busy_overflow_slots = EXCLUDED.codex_ws_busy_overflow_slots,
-					codex_turn_rate_limit_reroll_enabled = EXCLUDED.codex_turn_rate_limit_reroll_enabled
+					codex_turn_rate_limit_reroll_enabled = EXCLUDED.codex_turn_rate_limit_reroll_enabled,
+					codex_turn_rate_limit_reroll_target = EXCLUDED.codex_turn_rate_limit_reroll_target
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3469,7 +3477,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.PreservePromptFilterCustomPatterns,
 		s.PreservePromptFilterReviewAPIKey, NormalizeCodexWSDownstreamKeepaliveSlots(s.CodexWSDownstreamKeepaliveSlots),
 		NormalizeCodexWSBusyOverflowSlots(s.CodexWSBusyOverflowSlots),
-		s.CodexTurnRateLimitRerollEnabled)
+		s.CodexTurnRateLimitRerollEnabled,
+		NormalizeCodexTurnRateLimitRerollTarget(s.CodexTurnRateLimitRerollTarget))
 	return err
 }
 
@@ -3568,6 +3577,33 @@ func normalizeRetryIntervalMSDB(ms int) int {
 		return 30000
 	}
 	return ms
+}
+
+const (
+	// CodexTurnRateLimitRerollTargetRootTurnID 只换 client_metadata.root_turn_id（1.0.24 行为，默认）。
+	CodexTurnRateLimitRerollTargetRootTurnID = "root_turn_id"
+	// CodexTurnRateLimitRerollTargetTurnID 把 body 两处与 X-Codex-Turn-Metadata 头里的 turn_id
+	// 一致换成同一个新值，root_turn_id 不动。
+	CodexTurnRateLimitRerollTargetTurnID = "turn_id"
+)
+
+// NormalizeCodexTurnRateLimitRerollTarget 归一化 turn_rate_limit 429 重试改写方式，
+// 空值/未知值一律回落到 root_turn_id。
+func NormalizeCodexTurnRateLimitRerollTarget(target string) string {
+	if strings.EqualFold(strings.TrimSpace(target), CodexTurnRateLimitRerollTargetTurnID) {
+		return CodexTurnRateLimitRerollTargetTurnID
+	}
+	return CodexTurnRateLimitRerollTargetRootTurnID
+}
+
+// IsValidCodexTurnRateLimitRerollTarget 供管理端写入校验：空值视为默认，其余只接受两个枚举值。
+func IsValidCodexTurnRateLimitRerollTarget(target string) bool {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "", CodexTurnRateLimitRerollTargetRootTurnID, CodexTurnRateLimitRerollTargetTurnID:
+		return true
+	default:
+		return false
+	}
 }
 
 // NormalizeTransportRetryPolicy 归一化传输错误重试策略,空/未知值回落到 rotate(换号,旧行为)。

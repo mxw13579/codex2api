@@ -1454,6 +1454,9 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 		req.Header.Set("Originator", Originator)
 	}
 	applyCodexAllowedForwardHeaders(req, downstreamHeaders)
+	// turn_rate_limit 429 的 turn_id 改法：透传之后、指纹收敛之前覆盖出站 turn metadata
+	// 头里的 turn_id，未发生改写时为空操作。
+	ApplyCodexTurnIDHeaderOverride(req.Context(), req.Header)
 	// 会话级 beta-features:真实 Codex 每个 /responses 请求、WS 握手与 compact 都带
 	// x-codex-beta-features,默认恰为 remote_compaction_v2(codex-rs
 	// build_model_client_beta_features_header,无实验特性默认开启)。下游声明的原样

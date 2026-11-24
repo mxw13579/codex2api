@@ -37,6 +37,9 @@ func TestIsCodexTurnRateLimitExceeded(t *testing.T) {
 		{"ws response.failed", 429, `{"type":"response.failed","response":{"status":"failed","status_code":429,"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded"}}}`, true},
 		{"status_details", 429, `{"type":"response.failed","response":{"status_details":{"error":{"code":"turn_rate_limit_exceeded"}}}}`, true},
 		{"case and space", 429, `{"error":{"code":" Turn_Rate_Limit_Exceeded "}}`, true},
+		{"top-level code", 429, `{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}`, true},
+		{"detail code", 429, `{"detail":{"code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`, true},
+		{"detail string only", 429, `{"detail":"turn_rate_limit_exceeded"}`, false},
 		{"other 429 code", 429, `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}`, false},
 		{"message only", 429, `{"error":{"message":"turn_rate_limit_exceeded: Codex is at capacity"}}`, false},
 		{"non-429 status", 503, `{"error":{"code":"turn_rate_limit_exceeded"}}`, false},
@@ -125,16 +128,16 @@ func TestMaybeRerollRootTurnIDForRetryRespectsSwitch(t *testing.T) {
 
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings { s.CodexTurnRateLimitRerollEnabled = false; return s })
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	if got := maybeRerollRootTurnIDForRetry(c, body, 429, failure, 1, 2, "http"); !bytes.Equal(got, body) || rootTurnIDRerolled(c) {
+	if got := maybeRerollTurnRateLimitForRetry(c, body, 429, failure, 1, 2, "http"); !bytes.Equal(got, body) || (turnRateLimitRerollNote(c) == rootTurnIDRerollUsageNote) {
 		t.Fatal("disabled switch must keep body unchanged")
 	}
 
 	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings { s.CodexTurnRateLimitRerollEnabled = true; return s })
-	if got := maybeRerollRootTurnIDForRetry(c, body, 429, []byte(`{"error":{"code":"rate_limit_exceeded"}}`), 1, 2, "http"); !bytes.Equal(got, body) || rootTurnIDRerolled(c) {
+	if got := maybeRerollTurnRateLimitForRetry(c, body, 429, []byte(`{"error":{"code":"rate_limit_exceeded"}}`), 1, 2, "http"); !bytes.Equal(got, body) || (turnRateLimitRerollNote(c) == rootTurnIDRerollUsageNote) {
 		t.Fatal("other 429 codes must not trigger a rewrite")
 	}
-	got := maybeRerollRootTurnIDForRetry(c, body, 429, failure, 1, 2, "http")
-	if bytes.Equal(got, body) || !rootTurnIDRerolled(c) {
+	got := maybeRerollTurnRateLimitForRetry(c, body, 429, failure, 1, 2, "http")
+	if bytes.Equal(got, body) || !(turnRateLimitRerollNote(c) == rootTurnIDRerollUsageNote) {
 		t.Fatal("enabled switch must rewrite and mark the request")
 	}
 }

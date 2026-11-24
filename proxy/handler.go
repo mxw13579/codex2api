@@ -1749,8 +1749,8 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	applyDaybreakUsageModel(c, input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateInternalUsageMetaFromContext(c, input)
-	if input.TurnStateRewriteNote == "" && rootTurnIDRerolled(c) {
-		input.TurnStateRewriteNote = rootTurnIDRerollUsageNote
+	if input.TurnStateRewriteNote == "" {
+		input.TurnStateRewriteNote = turnRateLimitRerollNote(c)
 	}
 	populateClientIPFromRequest(c, input)
 	populateUserAgentMetaFromRequest(c, input)
@@ -5705,6 +5705,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
+		// turn_rate_limit 429 的 turn_id 改法：此前重试生成的新 turn_id 随每次尝试带入，
+		// 出站时覆盖 X-Codex-Turn-Metadata 头（下游入站头 downstreamHeaders 不动）。
+		upstreamCtx = withCodexTurnIDHeaderOverride(upstreamCtx, c)
 		lastUpstreamCancel = upstreamCancel
 		ttftGuard := newFirstTokenTimeoutGuard(firstTokenTimeoutForRequest(currentFirstTokenTimeout(), bodySignalCompact), upstreamCancel)
 		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图产生大体积
@@ -6049,7 +6052,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					return
 				}
 				// 开关关闭或非 turn_rate_limit_exceeded 429 时原样返回，字节不变。
-				codexBody = maybeRerollRootTurnIDForRetry(c, codexBody, resp.StatusCode, errBody, account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
+				codexBody = maybeRerollTurnRateLimitForRetry(c, codexBody, resp.StatusCode, errBody, account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
 				continue
 			}
 			if safePreflight != nil {
@@ -6545,6 +6548,9 @@ func (h *Handler) Responses(c *gin.Context) {
 						// stay inside the fold and become a synthetic response.incomplete;
 						// encrypted reasoning must never participate in account rotation.
 						rctx = WithPayloadRuleIdentity(rctx, attemptIdentity)
+						// 续想轮 body 源自本次尝试已改写的 upstreamBody，出站头同样要带上
+						// turn_id 改法的覆盖值，否则 body 与 X-Codex-Turn-Metadata 头不一致。
+						rctx = withCodexTurnIDHeaderOverride(rctx, c)
 						lastUpstreamCancel = rcancel
 						roundResp, roundErr := executeCodexResponsesRequest(rctx, account, roundBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 						// 续想轮同样消耗账号额度：成功开轮后同步上游用量头，
@@ -6820,7 +6826,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				return
 			}
 			// WS 上游的错误帧与 HTTP SSE 的 response.failed 都在此处首包前重试。
-			codexBody = maybeRerollRootTurnIDForRetry(c, codexBody, outcome.logStatusCode, rootTurnRerollStreamFailure(terminalFailurePayload, outcome), account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
+			codexBody = maybeRerollTurnRateLimitForRetry(c, codexBody, outcome.logStatusCode, rootTurnRerollStreamFailure(terminalFailurePayload, outcome), account.ID(), attempt+2, rootTurnRerollTransport(useWebsocket))
 			continue
 		}
 		if outcome.logStatusCode == http.StatusOK {
