@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/codex2api/internal/version"
+	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -58,13 +59,14 @@ func newHealthHandler(counts func() (available int, total int, complete bool), p
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"status":               "ok",
-			"build_version":        version.Current(),
-			"available":            available,
-			"total":                total,
-			"counts_complete":      countsComplete,
-			"drain_mode_supported": drainModeSignalsSupported,
-			"draining":             draining,
+			"status":                         "ok",
+			"build_version":                  version.Current(),
+			"codex_identity_v2_from_unix_ms": proxy.CodexIdentityV2FromUnixMilli(),
+			"available":                      available,
+			"total":                          total,
+			"counts_complete":                countsComplete,
+			"drain_mode_supported":           drainModeSignalsSupported,
+			"draining":                       draining,
 		})
 	}
 }

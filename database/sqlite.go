@@ -243,6 +243,12 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 			created_at INTEGER NOT NULL,
 			PRIMARY KEY (api_key_id, rule_id, request_id)
 		);`,
+		`CREATE TABLE IF NOT EXISTS api_key_scope_unaudited_usage (
+			api_key_id INTEGER NOT NULL, account_id INTEGER NOT NULL, created_at TIMESTAMP NOT NULL,
+			total_tokens INTEGER NOT NULL, user_billed REAL NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_scope_unaudited_key_time ON api_key_scope_unaudited_usage(api_key_id, created_at);`,
+		`CREATE INDEX IF NOT EXISTS idx_scope_unaudited_time ON api_key_scope_unaudited_usage(created_at);`,
 		`CREATE TABLE IF NOT EXISTS api_key_scope_counters (
 			api_key_id INTEGER NOT NULL,
 			scope_type TEXT NOT NULL,
@@ -679,12 +685,14 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "usage_probe_concurrency", "INTEGER DEFAULT 16"},
 		{"system_settings", "usage_probe_responses_fallback_enabled", "INTEGER DEFAULT 1"},
 		{"system_settings", "recovery_probe_interval_minutes", "INTEGER DEFAULT 30"},
+		{"system_settings", "background_quiet_hours", "TEXT DEFAULT '[]'"},
 		{"system_settings", "admin_secret", "TEXT DEFAULT ''"},
 		{"system_settings", "auto_clean_full_usage", "INTEGER DEFAULT 0"},
 		{"system_settings", "auto_clean_error", "INTEGER DEFAULT 0"},
 		{"system_settings", "auto_clean_expired", "INTEGER DEFAULT 0"},
 		{"system_settings", "lazy_mode", "INTEGER DEFAULT 0"},
 		{"system_settings", "codex_oauth_keepalive_enabled", "INTEGER DEFAULT 0"},
+		{"system_settings", "claude_oauth_keepalive_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "proxy_pool_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "fast_scheduler_enabled", "INTEGER DEFAULT 0"},
 		{"system_settings", "scheduler_engine", "TEXT DEFAULT ''"},
