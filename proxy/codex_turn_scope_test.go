@@ -447,7 +447,23 @@ func scopeUpstreamServer(t *testing.T, account *auth.Account, response string) c
 
 // assertScopedOutbound 断言三处载体都等于原值派生一次的结果；turn_only 下
 // root/parent 原样，consistent 下按同一映射派生。
+// 这些路径都应当发出 X-Codex-Turn-Metadata 头：头为空直接失败。确实不发头的场景
+// （如 WS 复用连接不再握手）改用 assertScopedOutboundBodyOnly 显式声明。
 func assertScopedOutbound(t *testing.T, label, mode string, accountID int64, header string, body []byte) {
+	t.Helper()
+	if header == "" {
+		t.Fatalf("%s: outbound %s header missing", label, codexTurnMetadataHeader)
+	}
+	assertScopedCarriers(t, label, mode, accountID, header, body, true)
+}
+
+// assertScopedOutboundBodyOnly 只断言请求体两处载体，供确实不发 turn metadata 头的场景使用。
+func assertScopedOutboundBodyOnly(t *testing.T, label, mode string, accountID int64, body []byte) {
+	t.Helper()
+	assertScopedCarriers(t, label, mode, accountID, "", body, false)
+}
+
+func assertScopedCarriers(t *testing.T, label, mode string, accountID int64, header string, body []byte, checkHeader bool) {
 	t.Helper()
 	wantTurn := scopedCodexTurnID(accountID, scopeTurnID)
 	wantRoot, wantParent := scopeTurnID, scopeParentID
@@ -458,7 +474,7 @@ func assertScopedOutbound(t *testing.T, label, mode string, accountID int64, hea
 		"embedded": gjson.Parse(scopeEmbedded(body)),
 		"flat":     gjson.GetBytes(body, "client_metadata"),
 	}
-	if header != "" {
+	if checkHeader {
 		carriers["header"] = gjson.Parse(header)
 	}
 	for name, carrier := range carriers {
@@ -572,5 +588,76 @@ func TestTurnScopeExecuteRequestWebsocketStub(t *testing.T) {
 			_ = resp.Body.Close()
 			assertScopedOutbound(t, "ws", mode, account.ID(), handshake, frame)
 		})
+	}
+}
+
+// 性质：同一份输入、同一个账号下，把 turn_only / consistent 输出里的派生值换回原值后，
+// 请求头值、内嵌 metadata、请求体三处都必须与 off 的输出逐字节相等——派生只动 turn
+// 标识这几个值，其余一切（含键序）与 off 一致。
+func TestTurnScopeOutputEqualsOffAfterRestoringDerivedValues(t *testing.T) {
+	type fixture struct {
+		name   string
+		header string
+		body   []byte
+	}
+	embeddedBody := func(metadata string, flat string) []byte {
+		return []byte(`{"model":"gpt-5.5","input":"hi","client_metadata":{"session_id":"sess-scope",` + flat + `"x-codex-turn-metadata":` + fmt.Sprintf("%q", metadata) + `,"tail":"z"}}`)
+	}
+	childMeta := `{"turn_id":"` + scopeOtherID + `","root_turn_id":"` + scopeTurnID + `","parent_turn_id":"` + scopeParentID + `","session_id":"sess-scope","turn_started_at_unix_ms":1764000000001,"request_kind":"turn"}`
+	partialMeta := `{"session_id":"sess-scope","request_kind":"turn","turn_id":"` + scopeTurnID + `"}`
+	mixedMeta := `{"turn_id":"` + scopeTurnID + `","root_turn_id":"not-a-uuid","parent_turn_id":7,"session_id":"sess-scope"}`
+	fixtures := []fixture{
+		{"root turn", scopeTurnMetadata, scopeTurnBody},
+		{"child turn", childMeta, embeddedBody(childMeta, `"turn_id":"`+scopeOtherID+`","root_turn_id":"`+scopeTurnID+`","parent_turn_id":"`+scopeParentID+`",`)},
+		{"partial keys", partialMeta, embeddedBody(partialMeta, `"turn_id":"`+scopeTurnID+`",`)},
+		{"mixed types", mixedMeta, embeddedBody(mixedMeta, `"turn_id":"`+scopeTurnID+`","root_turn_id":"not-a-uuid",`)},
+		{"header only", scopeTurnMetadata, []byte(`{"model":"gpt-5.5","input":"hi"}`)},
+	}
+	originals := []string{scopeTurnID, scopeOtherID, scopeParentID}
+	restore := func(data string, accountID int64) string {
+		for _, original := range originals {
+			data = strings.ReplaceAll(data, scopedCodexTurnID(accountID, original), original)
+		}
+		return data
+	}
+	for _, fpMode := range []string{auth.CodexFingerprintModeSession, auth.CodexFingerprintModeFull, auth.CodexFingerprintModeSingleMachineMultiWindow, auth.CodexFingerprintModeDevice, auth.CodexFingerprintModeOff} {
+		for _, fx := range fixtures {
+			account := fingerprintAccount(t, fpMode)
+			downstream := codexClientHeaders(fx.header, "sess-scope")
+			setTurnScopeMode(t, database.CodexTurnIDScopeModeOff)
+			off := scopeConverge(t, account, downstream, fx.body)
+			if off.header == "" {
+				t.Fatalf("%s/%s: off produced no header", fpMode, fx.name)
+			}
+			if fpMode == auth.CodexFingerprintModeOff && (off.header != fx.header || !bytes.Equal(off.body, fx.body)) {
+				t.Fatalf("%s/%s: off with fingerprint off must equal the input", fpMode, fx.name)
+			}
+			for _, mode := range scopeModes {
+				setTurnScopeMode(t, mode)
+				got := scopeConverge(t, account, downstream, fx.body)
+				label := fpMode + "/" + fx.name + "/" + mode
+				if restored := restore(got.header, account.ID()); restored != off.header {
+					t.Fatalf("%s header:\n got %s\nwant %s", label, restored, off.header)
+				}
+				if restored := restore(scopeEmbedded(got.body), account.ID()); restored != scopeEmbedded(off.body) {
+					t.Fatalf("%s embedded:\n got %s\nwant %s", label, restored, scopeEmbedded(off.body))
+				}
+				if restored := restore(string(got.body), account.ID()); restored != string(off.body) {
+					t.Fatalf("%s body:\n got %s\nwant %s", label, restored, off.body)
+				}
+				// 生效档位上确有派生发生（否则上面的相等是平凡成立）。
+				derived := got.header != off.header
+				switch fpMode {
+				case auth.CodexFingerprintModeDevice, auth.CodexFingerprintModeOff:
+					if derived || !bytes.Equal(got.body, off.body) {
+						t.Fatalf("%s: %s account must not derive", label, fpMode)
+					}
+				default:
+					if !derived {
+						t.Fatalf("%s: expected the header turn_id to be derived", label)
+					}
+				}
+			}
+		}
 	}
 }

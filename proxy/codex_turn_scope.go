@@ -38,8 +38,16 @@ import (
 const turnScopeOff = database.CodexTurnIDScopeModeOff
 
 // codexTurnIDScopeMode 读取当前派生方式；空值/未知值按 off 处理。
+//
+// 每个上游请求会调用数次（off 下也是），因此直接读已发布的设置快照、只归一化这一个
+// 字段，不走 CurrentRuntimeSettings（后者每次整份归一化、要解析 UA 配置 JSON）。
+// 快照未初始化时按 off 处理。
 func codexTurnIDScopeMode() string {
-	return database.NormalizeCodexTurnIDScopeMode(CurrentRuntimeSettings().CodexTurnIDScopeMode)
+	settings, ok := runtimeSettings.Load().(RuntimeSettings)
+	if !ok {
+		return database.CodexTurnIDScopeModeOff
+	}
+	return database.NormalizeCodexTurnIDScopeMode(settings.CodexTurnIDScopeMode)
 }
 
 // codexTurnScopeModeFor 返回对这组收敛目标值生效的派生方式：开关关闭、收敛未启用或
