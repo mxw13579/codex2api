@@ -79,6 +79,9 @@ type RuntimeSettings struct {
 	CodexTurnRateLimitRerollEnabled bool
 	// CodexTurnRateLimitRerollTarget 改写方式：root_turn_id（默认，1.0.24 行为）/ turn_id。
 	CodexTurnRateLimitRerollTarget string
+	// CodexTurnIDScopeMode turn 标识按上游账号派生：off（默认）/ consistent / turn_only，
+	// 见 codex_turn_scope.go。
+	CodexTurnIDScopeMode string
 	// CodexImagesMainModel 为空时沿用环境变量或内置生图文本驱动模型。
 	CodexImagesMainModel  string
 	StreamFlushPolicy     string
@@ -200,6 +203,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		CodexTelemetryTimingDebug:        false,
 		CodexTurnRateLimitRerollEnabled:  false,
 		CodexTurnRateLimitRerollTarget:   database.CodexTurnRateLimitRerollTargetRootTurnID,
+		CodexTurnIDScopeMode:             database.CodexTurnIDScopeModeOff,
 		StreamFlushPolicy:                defaultStreamFlushPolicy,
 		StreamFlushIntervalMS:            defaultStreamFlushIntervalMS,
 		FirstTokenMode:                   defaultFirstTokenMode,
@@ -380,6 +384,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexTelemetryTimingDebug = settings.CodexTelemetryTimingDebug
 		next.CodexTurnRateLimitRerollEnabled = settings.CodexTurnRateLimitRerollEnabled
 		next.CodexTurnRateLimitRerollTarget = database.NormalizeCodexTurnRateLimitRerollTarget(settings.CodexTurnRateLimitRerollTarget)
+		next.CodexTurnIDScopeMode = database.NormalizeCodexTurnIDScopeMode(settings.CodexTurnIDScopeMode)
 		next.CodexImagesMainModel = settings.CodexImagesMainModel
 		next.StreamFlushPolicy = settings.StreamFlushPolicy
 		next.StreamFlushIntervalMS = settings.StreamFlushIntervalMS

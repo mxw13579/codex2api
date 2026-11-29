@@ -631,6 +631,8 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// 指纹收敛在 WS/HTTP 分叉前统一改写请求体，两条上游路径共享结果；请求头侧的
 	// 收敛（ApplyCodexFingerprintHeaders）从同一份「账号 + 下游头」推导，取值一致。
 	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
+	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
+	observeCodexTurnScope(account, requestBody, headers)
 	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers)
 	// 账号绑定时区：改写 environment_context 的时区/日期，与指纹收敛一样在分叉前统一处理。
 	requestBody = ApplyCodexTimezoneToBody(requestBody, account, time.Now())
@@ -1331,6 +1333,8 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	// 必须用 prepareCodexResponsesLiteTransport 之后的 headers（它可能返回克隆），
 	// 与下方 applyCodexRequestHeaders 取同一份下游头，两处推导结果才一致。
 	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
+	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
+	observeCodexTurnScope(account, requestBody, headers)
 	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers)
 	requestBody = ApplyCodexTimezoneToBody(requestBody, account, time.Now())
 	existingCacheKey := strings.TrimSpace(gjson.GetBytes(requestBody, "prompt_cache_key").String())

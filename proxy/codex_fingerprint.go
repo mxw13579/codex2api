@@ -35,6 +35,8 @@ import (
 //     session_id 是两套独立身份，开启收敛后两者取值不同属预期。
 //   - turn_id / turn_started_at_unix_ms：客户端逐轮随机值，不标识设备或会话；
 //     重算反而会让头与体、turn_id 与其时间戳彼此不一致，本身就是特征。
+//     例外：codex_turn_id_scope_mode 开启时 turn 标识按账号派生（见 codex_turn_scope.go），
+//     头与体各自从原值确定性推导而保持一致，v7 的时间戳位保留，turn_started_at_unix_ms 仍不动。
 //   - 客户端未携带的字段：只改写已存在的键，绝不新增，避免改变 metadata 的形状。
 //     该规则同样适用于请求头——出站只覆盖下游确实发过的标识头，不凭空补发。
 
@@ -410,6 +412,11 @@ func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamH
 		body = setExistingJSONString(body, "client_metadata.session_id", ids.sessionID)
 		body = setExistingJSONString(body, "client_metadata.thread_id", ids.threadID)
 		body = setExistingJSONString(body, "client_metadata.x-codex-window-id", ids.windowID)
+		// turn 标识按账号派生（默认 off，为空操作）。与下方内嵌 metadata、请求头
+		// X-Codex-Turn-Metadata 各自从原值派生，取值一致。
+		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
+			body = scopeCodexTurnBodyFields(body, ids.accountID, mode)
+		}
 	}
 
 	// client_metadata 里可能内嵌一份 turn metadata JSON 字符串，同样要收敛。
@@ -461,6 +468,13 @@ func rewriteCodexTurnMetadataJSON(raw string, ids *codexFingerprintIDs) (string,
 		if rewritten, ok := convergeFingerprintLineageMetadata(raw, ids); ok {
 			raw = rewritten
 			changed = true
+		}
+		// turn 标识按账号派生（默认 off，为空操作），见 codex_turn_scope.go。
+		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
+			if rewritten, ok := scopeCodexTurnMetadataJSON(raw, ids.accountID, mode); ok {
+				raw = rewritten
+				changed = true
+			}
 		}
 	}
 	if scrubbed, ok := scrubCodexWorkspaces(raw, ids.accountID); ok {

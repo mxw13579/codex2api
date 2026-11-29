@@ -3,9 +3,11 @@ package proxy
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/jsondepth"
 	"github.com/tidwall/gjson"
 )
@@ -47,7 +49,7 @@ func newCodexAnalyticsEvent(profile codexTelemetryProfile, eventType string, par
 
 // buildCodexTelemetryProfile 从请求与客户端指纹构建本轮遥测上下文。
 func buildCodexTelemetryProfile(client codexTelemetryClient, input codexTelemetryRequest) codexTelemetryProfile {
-	metadata := codexTurnMetadata(input.body, input.headers)
+	metadata := codexTurnMetadata(input.body, input.headers, client.account)
 	convergedSession, convergedThread := ConvergedCodexSessionIdentity(client.account, input.headers)
 	// 不用 ResolveSessionID 的本地亲和键：它可能是下游 X-Codex2API-Affinity-Key 之类
 	// 从不上行的私有标识；遥测里的 session_id 只能取真正发往上游的身份。
@@ -71,13 +73,17 @@ func buildCodexTelemetryProfile(client codexTelemetryClient, input codexTelemetr
 }
 
 // codexTurnMetadata 读取请求体或请求头中的 turn metadata。
-func codexTurnMetadata(body []byte, headers map[string][]string) gjson.Result {
+//
+// 请求体是执行器改写之后的那份，内嵌 metadata 里的 turn 标识已按账号派生过，
+// 直接使用、不再派生；请求头是下游原值，按与出站请求头相同的规则补上 turn 标识
+// 派生（codex_turn_id_scope_mode），使上报值与实际发给上游的一致。
+func codexTurnMetadata(body []byte, headers http.Header, account *auth.Account) gjson.Result {
 	raw := gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata")
 	if raw.Type == gjson.String && jsondepth.Valid(raw.String()) {
 		return gjson.Parse(raw.String())
 	}
 	if value := strings.TrimSpace(firstHeaderValue(headers, codexTurnMetadataHeader)); jsondepth.Valid(value) {
-		return gjson.Parse(value)
+		return gjson.Parse(scopeCodexTurnMetadataHeaderValue(value, account, headers))
 	}
 	return gjson.Result{}
 }
