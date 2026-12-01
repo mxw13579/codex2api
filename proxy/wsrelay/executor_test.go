@@ -77,13 +77,22 @@ func TestPrepareWebsocketHeadersUsesConfiguredDefaultsAndBetaFeatures(t *testing
 	}
 }
 
-// TestPrepareWebsocketHeadersUsesProjectAttestation 验证 WS 证明仅由本项目生成。
+// TestPrepareWebsocketHeadersUsesProjectAttestation 验证 WS 证明默认关闭，显式开启时仅由本项目生成。
 func TestPrepareWebsocketHeadersUsesProjectAttestation(t *testing.T) {
 	exec := NewExecutor()
 	acc := &auth.Account{DBID: 42, AccountID: "42", CustomHeaders: map[string]string{
 		"X-Oai-Attestation": "v1.account-override",
 	}}
 
+	defaultOff := exec.prepareWebsocketHeaders(context.Background(), "token-123", acc, "42", "session-123", "api-key-1", nil, http.Header{
+		"User-Agent":        {"codex-tui/0.164.0 (Windows 11; x86_64) unknown"},
+		"X-Oai-Attestation": []string{"v1.real-devicecheck-token"},
+	}, nil, "")
+	if got := defaultOff.Get("X-Oai-Attestation"); got != "" {
+		t.Fatalf("default X-Oai-Attestation = %q, want empty", got)
+	}
+
+	t.Setenv("CODEX_ENABLE_GENERATED_ATTESTATION", "true")
 	withToken := exec.prepareWebsocketHeaders(context.Background(), "token-123", acc, "42", "session-123", "api-key-1", nil, http.Header{
 		"User-Agent":        {"codex-tui/0.164.0 (Windows 11; x86_64) unknown"},
 		"X-Oai-Attestation": []string{"v1.real-devicecheck-token"},
@@ -225,8 +234,8 @@ func TestPrepareWebsocketHeadersHonorsForcedGeneratedUserAgent(t *testing.T) {
 	if got != proxy.ProfileForAccount(account.DBID).UserAgent {
 		t.Fatalf("User-Agent = %q, want real account profile %q", got, proxy.ProfileForAccount(account.DBID).UserAgent)
 	}
-	if !strings.HasPrefix(got, "codex-tui/") || !strings.Contains(got, " (") {
-		t.Fatalf("User-Agent = %q, want generated full codex-tui profile", got)
+	if !strings.HasPrefix(got, "codex_cli_rs/") || !strings.Contains(got, " (") {
+		t.Fatalf("User-Agent = %q, want generated full codex_cli_rs profile", got)
 	}
 	if version := headers.Get("Version"); version != proxy.LatestCodexCLIVersionForHeaders() {
 		t.Fatalf("Version = %q, want %q", version, proxy.LatestCodexCLIVersionForHeaders())

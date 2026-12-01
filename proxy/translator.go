@@ -2676,10 +2676,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		repairResponsesToolCallPairing(body)
 	}
 
-	// 7. 删除 Codex 不支持的字段
-	// stream_options.reasoning_summary_delivery 是 Codex 客户端已知选项
-	// (sequential_cutoff，openai/codex#31306)，剥离后按子字段原样转发 (issue #905)。
-	delivery := takeResponsesReasoningSummaryDelivery(body)
+	// 7. 删除 Codex 不支持的字段（对齐 sub2api，stream_options 一律剥离）
 	// 注意：prompt_cache_retention 上游(HTTP 与 WS 路径)均不接受，会返回
 	// 400 Unsupported parameter，因此在此一并剥离，executor / wsrelay 层也各自兜底删除。
 	// 顶层 type 是 Responses WS 事件信封字段(response.create)，native WS ingress 会
@@ -2696,9 +2693,6 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		"prompt_cache_retention", "safety_identifier", "type",
 	} {
 		delete(body, field)
-	}
-	if delivery != "" {
-		body["stream_options"] = map[string]any{"reasoning_summary_delivery": delivery}
 	}
 	if !opts.preservePreviousResponseID {
 		delete(body, "previous_response_id")

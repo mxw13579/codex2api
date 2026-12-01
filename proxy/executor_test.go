@@ -505,12 +505,22 @@ func TestApplyCodexRequestHeadersAppliesAccountCustomHeadersLast(t *testing.T) {
 	}
 }
 
-// TestApplyCodexRequestHeadersUsesProjectAttestation 验证证明仅由本项目生成。
+// TestApplyCodexRequestHeadersUsesProjectAttestation 验证证明默认关闭，显式开启时仅由本项目生成。
 func TestApplyCodexRequestHeadersUsesProjectAttestation(t *testing.T) {
 	acc := &auth.Account{DBID: 42, AccountID: "acct-42", CustomHeaders: map[string]string{
 		"X-Oai-Attestation": "v1.account-override",
 	}}
 
+	defaultOff, _ := http.NewRequest(http.MethodPost, "https://example.com/v1/responses", nil)
+	applyCodexRequestHeaders(defaultOff, acc, "token-123", "cache-key-1", "api-key-1", nil, http.Header{
+		"User-Agent":        {"codex-tui/0.164.0 (Windows 11; x86_64) unknown"},
+		"X-Oai-Attestation": []string{"v1.real-devicecheck-token"},
+	})
+	if got := defaultOff.Header.Get("X-Oai-Attestation"); got != "" {
+		t.Fatalf("default X-Oai-Attestation = %q, want empty", got)
+	}
+
+	t.Setenv("CODEX_ENABLE_GENERATED_ATTESTATION", "true")
 	withToken, _ := http.NewRequest(http.MethodPost, "https://example.com/v1/responses", nil)
 	applyCodexRequestHeaders(withToken, acc, "token-123", "cache-key-1", "api-key-1", nil, http.Header{
 		"User-Agent":        {"codex-tui/0.164.0 (Windows 11; x86_64) unknown"},
@@ -1413,8 +1423,8 @@ func TestOpenAIResponsesExecutorsDoNotLeakGoDefaultUserAgent(t *testing.T) {
 			if got.path != wantPath {
 				t.Fatalf("path = %q, want %q", got.path, wantPath)
 			}
-			if got.ua == "" || got.ua == "Go-http-client/2.0" || !strings.HasPrefix(got.ua, "codex-tui/") {
-				t.Fatalf("%s User-Agent = %q, want codex-tui and not Go default", wantPath, got.ua)
+			if got.ua == "" || got.ua == "Go-http-client/2.0" || !strings.HasPrefix(got.ua, "codex_cli_rs/") {
+				t.Fatalf("%s User-Agent = %q, want codex_cli_rs and not Go default", wantPath, got.ua)
 			}
 			if got.version != latestCodexCLIVersion {
 				t.Fatalf("%s Version = %q, want %q", wantPath, got.version, latestCodexCLIVersion)
@@ -2139,7 +2149,7 @@ func TestExecuteRequestHTTPStripsTopLevelEnvelopeType(t *testing.T) {
 	}
 }
 
-func TestApplyCodexRequestHeadersForwardsCodexExclude(t *testing.T) {
+func TestApplyCodexRequestHeadersStripsCodexExclude(t *testing.T) {
 	account := &auth.Account{DBID: 42, AccountID: "acct-42"}
 	cases := []struct {
 		name       string
@@ -2149,25 +2159,25 @@ func TestApplyCodexRequestHeadersForwardsCodexExclude(t *testing.T) {
 		wantExists bool
 	}{
 		{
-			name:       "default tools and usage attribution",
+			name:       "default tools and usage attribution stripped",
 			downstream: http.Header{CodexExcludeHeader: {"tools,usage.attribution"}},
 			account:    account,
-			want:       "tools,usage.attribution",
-			wantExists: true,
+			want:       "",
+			wantExists: false,
 		},
 		{
-			name:       "tools only",
+			name:       "tools only stripped",
 			downstream: http.Header{CodexExcludeHeader: {"tools"}},
 			account:    account,
-			want:       "tools",
-			wantExists: true,
+			want:       "",
+			wantExists: false,
 		},
 		{
-			name:       "multiple values joined",
+			name:       "multiple values stripped",
 			downstream: http.Header{CodexExcludeHeader: {"tools", "usage.attribution"}},
 			account:    account,
-			want:       "tools,usage.attribution",
-			wantExists: true,
+			want:       "",
+			wantExists: false,
 		},
 		{
 			name:       "omitted stays omitted",
@@ -2177,14 +2187,7 @@ func TestApplyCodexRequestHeadersForwardsCodexExclude(t *testing.T) {
 			wantExists: false,
 		},
 		{
-			name:       "whitespace only stays omitted",
-			downstream: http.Header{CodexExcludeHeader: {"   "}},
-			account:    account,
-			want:       "",
-			wantExists: false,
-		},
-		{
-			name:       "account custom header overrides downstream",
+			name:       "account custom header still applies when explicitly configured",
 			downstream: http.Header{CodexExcludeHeader: {"tools,usage.attribution"}},
 			account:    &auth.Account{DBID: 42, AccountID: "acct-42", CustomHeaders: map[string]string{"x-codex-exclude": "tools"}},
 			want:       "tools",
@@ -2212,7 +2215,7 @@ func TestApplyCodexRequestHeadersForwardsCodexExclude(t *testing.T) {
 	}
 }
 
-func TestExecuteRequestHTTPForwardsCodexExcludeHeader(t *testing.T) {
+func TestExecuteRequestHTTPStripsCodexExcludeHeader(t *testing.T) {
 	previousResin := resinCfg.Load()
 	t.Cleanup(func() { resinCfg.Store(previousResin) })
 
@@ -2236,18 +2239,8 @@ func TestExecuteRequestHTTPForwardsCodexExcludeHeader(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	resp, err = ExecuteRequest(context.Background(), account, body, "", "", "sk-local", nil, http.Header{}, false)
-	if err != nil {
-		t.Fatalf("ExecuteRequest(without exclude) error = %v", err)
-	}
-	resp.Body.Close()
-
 	first := <-headerCh
-	if got := first.Get(CodexExcludeHeader); got != "tools,usage.attribution" {
-		t.Fatalf("first request %s = %q, want tools,usage.attribution", CodexExcludeHeader, got)
-	}
-	second := <-headerCh
-	if _, exists := second[CodexExcludeHeader]; exists {
-		t.Fatalf("second request unexpectedly forwarded %s: %v", CodexExcludeHeader, second[CodexExcludeHeader])
+	if _, exists := first[CodexExcludeHeader]; exists {
+		t.Fatalf("first request unexpectedly forwarded %s: %v", CodexExcludeHeader, first[CodexExcludeHeader])
 	}
 }

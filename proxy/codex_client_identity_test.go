@@ -281,6 +281,7 @@ func TestSyncCodexClientVersionsSharedRunSurvivesFirstCallerCancel(t *testing.T)
 }
 
 func TestLiveAttestationIgnoresSuppliedHeaders(t *testing.T) {
+	t.Setenv("CODEX_ENABLE_GENERATED_ATTESTATION", "true")
 	handler := NewHandler(nil, nil, &config.Config{AdminSecret: "secret"}, nil)
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v1/live", nil)
 	err := handler.applyLiveUpstreamHeaders(req, liveUpstreamHeaderInput{
@@ -336,6 +337,7 @@ func TestLiveAttestationMacFailureUsesToken(t *testing.T) {
 	codexAttestationService = attestation.NewService(func(context.Context) (attestation.NativeResult, error) {
 		return attestation.NativeResult{}, errors.New("native runtime unavailable")
 	})
+	t.Setenv("CODEX_ENABLE_GENERATED_ATTESTATION", "true")
 	handler := NewHandler(nil, nil, nil, nil)
 	req, _ := http.NewRequest(http.MethodPost, "https://example.com/v1/live", nil)
 	err := handler.applyLiveUpstreamHeaders(req, liveUpstreamHeaderInput{

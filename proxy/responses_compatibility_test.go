@@ -47,7 +47,7 @@ func TestValidateCodexRelayResponsesCompatibility(t *testing.T) {
 		{"nullable metadata", `"metadata":null`, ""},
 		{"native text verbosity", `"text":{"verbosity":"low"}`, ""},
 		{"preserved tools", `"tools":[],"reasoning":{"effort":"high"}`, ""},
-		{"preserved delivery", `"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}`, ""},
+		{"stripped delivery", `"stream_options":{"reasoning_summary_delivery":"sequential_cutoff"}`, "stream_options"},
 		{"non-string delivery", `"stream_options":{"reasoning_summary_delivery":true}`, "stream_options"},
 		{"null delivery", `"stream_options":{"reasoning_summary_delivery":null}`, "stream_options"},
 		{"other stream option", `"stream_options":{"include_usage":true}`, "stream_options"},

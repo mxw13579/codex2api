@@ -432,9 +432,6 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 			headers.Set(name, value)
 		}
 	}
-	if exclude := proxy.CodexExcludeHeaderValue(ginHeaders); exclude != "" {
-		headers.Set(proxy.CodexExcludeHeader, exclude)
-	}
 	// turn_rate_limit 429 的 turn_id 改法：透传之后、指纹收敛之前覆盖出站 turn metadata
 	// 头里的 turn_id（未发生改写时为空操作）。握手头只在新建连接时发送。
 	proxy.ApplyCodexTurnIDHeaderOverride(ctx, headers)

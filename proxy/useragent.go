@@ -34,12 +34,12 @@ type ClientProfile struct {
 const (
 	latestCodexClientName          = "codex-tui"
 	latestCodexCLIVersion          = "0.170.0"
-	latestCodexCLIUserAgentPrefix  = "codex-tui/" + latestCodexCLIVersion
+	latestCodexCLIUserAgentPrefix  = "codex_cli_rs/" + latestCodexCLIVersion
 	defaultCodexUserAgentOSName    = "Mac OS"
 	defaultCodexUserAgentOSVersion = "15.5.0"
 	defaultCodexUserAgentArch      = "arm64"
 	defaultCodexUserAgentTerminal  = "xterm-256color"
-	defaultCodexCLIUserAgent       = latestCodexCLIUserAgentPrefix + " (Mac OS 15.5.0; arm64) xterm-256color (codex-tui; " + latestCodexCLIVersion + ")"
+	defaultCodexCLIUserAgent       = latestCodexCLIUserAgentPrefix + " (Ubuntu 22.4.0; x86_64) xterm-256color"
 )
 
 type CodexUserAgentConfig struct {
@@ -595,7 +595,7 @@ func replaceCodexUserAgentVersion(userAgent, version string) string {
 }
 
 func codexProfileUserAgent(osName, osVersion, arch, terminal string) string {
-	return formatCodexUserAgent(latestCodexClientName, latestCodexCLIVersion, osName, osVersion, arch, terminal)
+	return fmt.Sprintf("codex_cli_rs/%s (%s %s; %s) %s", latestCodexCLIVersion, osName, osVersion, arch, terminal)
 }
 
 func matchCodexClientHeaderPrefixes(value string, prefixes []string) bool {

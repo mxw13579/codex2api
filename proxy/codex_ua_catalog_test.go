@@ -302,7 +302,7 @@ func TestPreviewCodexUserAgentConfig(t *testing.T) {
 	}
 
 	empty, err := PreviewCodexUserAgentConfig(`{}`, "", nil)
-	if err != nil || empty.Persona == nil || !strings.HasPrefix(empty.Persona.UserAgent, "codex-tui/") {
+	if err != nil || empty.Persona == nil || !strings.HasPrefix(empty.Persona.UserAgent, "codex_cli_rs/") {
 		t.Fatalf("empty config preview = %+v, err %v", empty, err)
 	}
 	if _, err := PreviewCodexUserAgentConfig(`{"client_kind":"nope"}`, "", nil); err == nil {

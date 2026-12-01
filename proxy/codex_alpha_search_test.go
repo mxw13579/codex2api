@@ -35,7 +35,7 @@ func TestCodexAlphaSearchHandler_PassesThroughRequestAndResponse(t *testing.T) {
 		if got := r.Header.Get("Originator"); got != Originator {
 			t.Errorf("Originator = %q, want %q", got, Originator)
 		}
-		if !strings.HasPrefix(r.Header.Get("User-Agent"), "codex-") {
+		if !strings.HasPrefix(r.Header.Get("User-Agent"), "codex_cli_rs/") && !strings.HasPrefix(r.Header.Get("User-Agent"), "codex-") {
 			t.Errorf("User-Agent = %q, want codex client UA", r.Header.Get("User-Agent"))
 		}
 		w.Header().Set("Content-Type", "application/json")

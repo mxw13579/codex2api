@@ -34,13 +34,15 @@ func ApplyCodexAttestation(ctx context.Context, input CodexAttestationInput) err
 		return nil
 	}
 	setCodexAttestation(input.Headers, "")
-	// The official TUI has no built-in hardware attestation provider. Do not
-	// manufacture desktop display/language signals when emulating that client.
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("CODEX_DISABLE_GENERATED_ATTESTATION")), "true") {
-		return nil
-	}
 	if input.FrozenValue != nil {
 		setCodexAttestation(input.Headers, *input.FrozenValue)
+		return nil
+	}
+	// 默认不生成伪造的 X-Oai-Attestation（对齐 sub2api，避免在 Linux 容器里发出
+	// error_code=4/1 的桌面证明头）；仅当显式设置 CODEX_ENABLE_GENERATED_ATTESTATION=true
+	// 且未设置 CODEX_DISABLE_GENERATED_ATTESTATION=true 时才启用。
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("CODEX_ENABLE_GENERATED_ATTESTATION")), "true") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("CODEX_DISABLE_GENERATED_ATTESTATION")), "true") {
 		return nil
 	}
 	if input.Account == nil {

@@ -390,7 +390,7 @@ func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBoun
 // Codex 上游常量
 const (
 	CodexBaseURL                     = "https://chatgpt.com/backend-api/codex"
-	Originator                       = "codex-tui"
+	Originator                       = "codex_cli_rs"
 	codexResponsesLiteHeader         = "X-OpenAI-Internal-Codex-Responses-Lite"
 	codexResponsesLiteWSMetadataPath = "client_metadata.ws_request_header_x_openai_internal_codex_responses_lite"
 )
@@ -408,7 +408,6 @@ var codexAllowedForwardHeaders = []string{
 	"X-Codex-Turn-Metadata",
 	"X-Client-Request-Id",
 	"X-Codex-Beta-Features",
-	CodexExcludeHeader,
 	codexResponsesLiteHeader,
 }
 
@@ -1419,13 +1418,7 @@ func applyCodexAllowedForwardHeaders(req *http.Request, downstreamHeaders http.H
 		return
 	}
 	for _, name := range codexAllowedForwardHeaders {
-		var value string
-		if name == CodexExcludeHeader {
-			value = CodexExcludeHeaderValue(downstreamHeaders)
-		} else {
-			value = strings.TrimSpace(downstreamHeaders.Get(name))
-		}
-		if value != "" {
+		if value := strings.TrimSpace(downstreamHeaders.Get(name)); value != "" {
 			req.Header.Set(name, value)
 		}
 	}

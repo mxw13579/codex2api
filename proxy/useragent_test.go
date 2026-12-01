@@ -10,16 +10,13 @@ func TestClientProfilesUseLatestCodexCLI(t *testing.T) {
 		t.Fatal("clientProfiles should not be empty")
 	}
 
-	wantUA := "codex-tui/" + latestCodexCLIVersion
+	wantUA := "codex_cli_rs/" + latestCodexCLIVersion
 	for _, profile := range clientProfiles {
 		if profile.Version != latestCodexCLIVersion {
 			t.Fatalf("clientProfiles should only use latest Codex CLI %s, got %s", latestCodexCLIVersion, profile.Version)
 		}
 		if !strings.Contains(profile.UserAgent, wantUA) {
 			t.Fatalf("%s profile has mismatched User-Agent: %q", latestCodexCLIVersion, profile.UserAgent)
-		}
-		if !strings.Contains(profile.UserAgent, " (codex-tui; "+latestCodexCLIVersion+")") {
-			t.Fatalf("%s profile is missing official trailing client marker: %q", latestCodexCLIVersion, profile.UserAgent)
 		}
 	}
 }

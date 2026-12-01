@@ -104,6 +104,7 @@ func TestLiveCreateForwardsSDPAndLocation(t *testing.T) {
 	c, rec := liveTestContext(t, http.MethodPost, "/v1/live", body, &database.APIKeyRow{
 		ID: 11, Limits: database.APIKeyLimits{AllowLive: true},
 	})
+	t.Setenv("CODEX_ENABLE_GENERATED_ATTESTATION", "true")
 	c.Request.Header.Set(liveAttestationHeader, `{"v":1,"s":0,"t":"generated"}`)
 	c.Request.Header.Set("User-Agent", "codex-tui/0.164.0 (Windows 11; x86_64) unknown")
 	handler.LiveCreate(c)
