@@ -53,7 +53,9 @@ func buildCodexTelemetryProfile(client codexTelemetryClient, input codexTelemetr
 	convergedSession, convergedThread := ConvergedCodexSessionIdentity(client.account, input.headers)
 	// 不用 ResolveSessionID 的本地亲和键：它可能是下游 X-Codex2API-Affinity-Key 之类
 	// 从不上行的私有标识；遥测里的 session_id 只能取真正发往上游的身份。
-	sessionID := firstNonEmptyString(convergedSession, gjson.GetBytes(input.body, "client_metadata.session_id").String(), metadata.Get("session_id").String(), input.sessionID)
+	// 回落到 input.sessionID 时，与出站会话头一样在出站边界按账号再派生一次
+	// （ScopeCodexSessionIDForAccount）；input.sessionID 本身仍是未派生的本地值。
+	sessionID := firstNonEmptyString(convergedSession, gjson.GetBytes(input.body, "client_metadata.session_id").String(), metadata.Get("session_id").String(), ScopeCodexSessionIDForAccount(client.account, input.sessionID))
 	threadID := firstNonEmptyString(convergedThread, gjson.GetBytes(input.body, "client_metadata.thread_id").String(), metadata.Get("thread_id").String(), sessionID)
 	if sessionID == "" {
 		sessionID = NewUpstreamSessionUUID()

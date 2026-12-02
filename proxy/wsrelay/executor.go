@@ -143,6 +143,31 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 
 	headerSessionID := resolveHandshakeSessionID(sessionID, poolRouteKey, wsBody)
 
+	// 出站边界：帧体 prompt_cache_key 与握手会话头按上游账号再派生一次。
+	// headerSessionID / sessionID 保持原值，下面的连接池键（baseKey、poolSessionID、
+	// 续链参数）一律用原值，连接分区方式不变。
+	// 客户端缓存键就是它的会话标识时（ExecuteRequest 判定，经 ctx 传入），帧体缓存键
+	// 与握手会话头改取收敛后的 session-id，与 HTTP 路径取值相同；只作用于显式会话请求。
+	aligned := ""
+	if !proxy.IsStatelessWebsocketSessionID(sessionID) {
+		aligned = proxy.CodexAlignedCacheKeyFromContext(ctx)
+	}
+	if cacheKey := gjson.GetBytes(wsBody, "prompt_cache_key").String(); cacheKey != "" {
+		outbound := aligned
+		if outbound == "" {
+			outbound = proxy.ScopeCodexSessionIDForAccount(account, cacheKey)
+		}
+		wsBody = jsonbody.SetString(wsBody, "prompt_cache_key", outbound)
+	}
+	outboundHeaderSessionID := headerSessionID
+	if outboundHeaderSessionID != "" {
+		if aligned != "" {
+			outboundHeaderSessionID = aligned
+		} else {
+			outboundHeaderSessionID = proxy.ScopeCodexSessionIDForAccount(account, outboundHeaderSessionID)
+		}
+	}
+
 	// 构建 WebSocket URL
 	httpURL := proxy.CodexBaseURL + CodexWsEndpoint
 	wsURL, err := buildWebsocketURL(httpURL)
@@ -158,7 +183,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// 准备请求头
 	// 跨账号回声守卫在握手头装配末尾剥离已知来自其他账号的 turn state。
 	affinityKey := proxy.CodexTurnStateAffinityKeyFromContext(ctx)
-	headers, err := e.prepareWebsocketHeadersChecked(ctx, accessToken, account, accountIDStr, headerSessionID, apiKey, deviceCfg, ginHeaders, wsBody, affinityKey)
+	headers, err := e.prepareWebsocketHeadersChecked(ctx, accessToken, account, accountIDStr, outboundHeaderSessionID, apiKey, deviceCfg, ginHeaders, wsBody, affinityKey)
 	if err != nil {
 		return nil, err
 	}
@@ -444,7 +469,7 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	// 指纹收敛：在透传之后覆盖客户端原值，在账号自定义头之前保留运维覆盖优先级。
 	// 握手头是逐连接冻结的，复用连接沿用建连时的取值；收敛值按账号恒定，正好与
 	// 这一语义相容。off 档为空操作。
-	proxy.ApplyCodexFingerprintHeaders(headers, account, ginHeaders)
+	proxy.ApplyCodexFingerprintHeaders(headers, account, ginHeaders, apiKey)
 
 	// Account ID
 	if accountID != "" {

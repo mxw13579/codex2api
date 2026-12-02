@@ -24,6 +24,62 @@ CODEX_ACCOUNT_INSTALLATION_IDS={"1":"11111111-1111-4111-8111-111111111111","2":"
 
 对配置了安装 ID 的账号，最终出站装配会移除独立的 `X-Codex-Installation-Id` 请求头。安装 ID 位于请求体 metadata 内；`x-codex-turn-metadata` 头中的 JSON 投影保留安装 ID，但排除体积较大的 `tool_namespaces_info`，完整信息仍在请求体中。WebSocket 的 turn state 留在每个 `response.create` 帧中，不放进握手头。
 
+## 未固定账号的安装 ID 派生范围
+
+未在上面配置固定安装 ID 的账号，在指纹模式 `single_machine_multi_window` 下，安装 ID 按 `CODEX_INSTALLATION_ID_SCOPE` 选择的范围处理：
+
+| 取值 | 行为 |
+| --- | --- |
+| `account_source`（未设置时的默认值） | 按「上游账号 + 客户端原值」派生（UUIDv4），不含下游 Key。同一终端用户的同一会话经不同下游 Key（例如按模型分 Key 的前置网关）进来时，在同一账号上得到同一个安装 ID，与 `session-id` / `prompt_cache_key` 跨 Key 相同保持一致。 |
+| `key_account_source` | 按「下游 Key + 上游账号 + 客户端原值」派生（UUIDv4）。同一终端用户经不同下游 Key 进来时得到不同的安装 ID。 |
+| `account` | 旧行为：每个上游账号一个恒定的安装 ID。 |
+
+两种派生范围的共同点：同一账号上的不同终端用户（原值不同）得到不同的安装 ID，同一终端用户换到另一个账号也得到不同的值，相同输入跨请求、跨重启、HTTP/WS 恒定。两者种子不同，即使下游 Key 为空也不会得到相同的值。
+
+- 只改写客户端确实发过的位置（turn metadata 的 `installation_id`、`client_metadata.x-codex-installation-id`、`client_metadata.installation_id`、下游发了的 `X-Codex-Installation-Id` 头），每个位置用该位置自己的原值派生；原值为空的位置保持原样，不会补写。
+- `key_account_source` 下，下游 Key 以其 Bearer 值的哈希参与派生（原文不进入种子）；没有下游 Key 的内部请求按 Key 为空处理。
+- 显式配置的固定安装 ID 仍然最优先。
+- 只在 `single_machine_multi_window` 档生效。`device` / `session` / `full` 档始终是每个账号一个固定的安装 ID（三种取值都一样）：这三档的 WebSocket 复用连接不按终端用户分区，握手头冻结的安装 ID 必须对同一连接上的所有用户都成立。
+
+```dotenv
+# 仅影响 single_machine_multi_window 档：account_source（默认）| key_account_source | account
+CODEX_INSTALLATION_ID_SCOPE=
+```
+
+启动时读取一次，非法值拒绝启动；实际生效值写在启动日志和 `/health` 的 `codex_installation_id_scope` 中。
+
+## TLS 会话缓存范围
+
+```dotenv
+# transport（默认）| global
+CODEX_TLS_SESSION_CACHE_SCOPE=
+```
+
+Go 标准 TLS 与 uTLS 的会话缓存都按服务器名取票据。全进程共用一个缓存时，经 B 账号代理发起的握手会出示经 A 账号代理拿到的会话票据（ClientHello 带 `pre_shared_key`），等于把不同账号、不同出口的连接在 TLS 层串在一起。
+
+| 取值 | 行为 |
+| --- | --- |
+| `transport`（未设置时的默认值） | 每个标准 transport、每个 uTLS RoundTripper 实例各有一个自己的会话缓存（容量 8）。连接池按「账号 + 代理 + 用途」分 transport，所以会话恢复只发生在同一账号、同一代理、同一用途内；同一账号自己的重连仍走 resumption。transport 被池淘汰 / 轮转后，新 transport 的第一次握手是完整握手。 |
+| `global` | 旧行为：所有标准 transport 共用一个缓存，所有 uTLS 连接共用另一个缓存。 |
+
+只改缓存的归属，不改 TLS 的其他参数（套件、扩展、ALPN、是否发会话票据扩展）。uTLS 使用的 Chrome 指纹（utls v1.8.2 的 `HelloChrome_Auto`）不带 `pre_shared_key` 扩展，对 TLS 1.3 服务端本来就不做会话恢复，它的会话缓存只在 TLS 1.2（`session_ticket` 扩展）上起作用。WebSocket 上游拨号不使用这两个缓存。启动时读取一次，非法值拒绝启动；实际生效值写在启动日志和 `/health` 的 `codex_tls_session_cache_scope` 中。
+
+## 网页端订阅同步
+
+```dotenv
+# off（默认）| on
+CODEX_SUBSCRIPTION_WEB_SYNC=
+```
+
+`GET https://chatgpt.com/backend-api/subscriptions?account_id=…` 是网页端端点，官方 Codex 客户端不调用。它有两个自动触发点：wham 用量探针成功后按需补订阅到期时间（`MaybeSyncSubscriptionExpiry`，导入预热、用量探针、批量测试都会经过），以及陈旧到期时间被清理（推断已续费）后的立即确认（`OnStaleSubscriptionCleared`）。
+
+| 取值 | 行为 |
+| --- | --- |
+| `off`（未设置时的默认值） | 两个自动触发点都不发请求，也不写 `subscription_checked_at`、不改订阅来源 / 同步状态。令牌里自带到期时间的账号照常显示（来源 `jwt`）；令牌不带到期时间的账号（如 Business）到期时间保持未知。 |
+| `on` | 旧行为。 |
+
+管理面板上手动「刷新订阅」（直接调用同步）在两种取值下都可用、行为不变。启动时读取一次，非法值拒绝启动；实际生效值写在启动日志和 `/health` 的 `codex_subscription_web_sync` 中。
+
 ## 关闭自动生成的证明
 
 ```dotenv

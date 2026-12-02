@@ -124,6 +124,8 @@ func TestQueryChatGPTSubscription_FallsBackToJWTWorkspaceID(t *testing.T) {
 // TestMaybeSyncSubscriptionExpiry_SyncsAndThrottles 验证：付费套餐 + 到期时间缺失时
 // 从网页端同步 active_until 到内存与 DB；同一账号在节流间隔内不重复请求。
 func TestMaybeSyncSubscriptionExpiry_SyncsAndThrottles(t *testing.T) {
+	// 自动同步默认关闭（CODEX_SUBSCRIPTION_WEB_SYNC=off）；这里验证 on 时的旧行为。
+	configureSubscriptionWebSyncForTest(t, "on")
 	ctx := context.Background()
 	activeUntil := time.Now().Add(20 * 24 * time.Hour).UTC().Truncate(time.Second)
 	var requests atomic.Int64
@@ -175,6 +177,7 @@ func TestMaybeSyncSubscriptionExpiry_SyncsAndThrottles(t *testing.T) {
 // TestMaybeSyncSubscriptionExpiry_SkipsPastActiveUntil 验证：上游返回已过去的
 // active_until（宽限期/降级中）不写入，避免与陈旧值清理逻辑互相打架。
 func TestMaybeSyncSubscriptionExpiry_SkipsPastActiveUntil(t *testing.T) {
+	configureSubscriptionWebSyncForTest(t, "on")
 	ctx := context.Background()
 	past := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"strings"
 
 	"github.com/codex2api/auth"
+	"github.com/tidwall/gjson"
 )
 
 // Codex 会话标识头保真。
@@ -155,4 +157,57 @@ func ApplyCodexSessionHeaders(outbound http.Header, account *auth.Account, fallb
 	// 否则等于同时发新旧两套会话头，比只发旧的更可疑。
 	outbound.Del(codexLegacySessionIDHeader)
 	outbound.Del(codexConversationIDHeader)
+}
+
+type codexAlignedCacheKeyContextKey struct{}
+
+// codexSessionAlignedCacheKey 在「客户端的缓存键就是它的会话标识」时返回出站
+// prompt_cache_key 应取的值——收敛后的 session-id（与出站 session-id 头逐位相同）；
+// 不满足时返回空串，由调用方沿用按账号派生的缓存键。
+//
+//   - rawHeaders / rawBody：指纹预处理之前的下游头与请求体，用来按 handler 同样的
+//     规则（ResolveExplicitSessionID）取显式会话原值 raw。
+//   - preparedHeaders：PrepareCodexFingerprintHeaders 之后的头，与出站头改写取同一份
+//     输入，用来取客户端自报的会话标识和收敛后的 session。
+//
+// 只在单机多窗口档生效：只有该档的收敛 session 由客户端会话逐个派生、并且就是出站
+// session-id 头。session / full 档的收敛 session 是账号级恒定值（同账号所有下游用户
+// 共用），拿它当缓存键会让不同用户共用一份缓存前缀，因此不适用。
+func codexSessionAlignedCacheKey(account *auth.Account, rawHeaders http.Header, rawBody []byte, preparedHeaders http.Header) string {
+	if account == nil || account.EffectiveCodexFingerprintMode() != auth.CodexFingerprintModeSingleMachineMultiWindow {
+		return ""
+	}
+	raw := ResolveExplicitSessionID(rawHeaders, rawBody)
+	if raw == "" {
+		return ""
+	}
+	clientSession, _ := extractClientCodexIdentity(preparedHeaders)
+	if clientSession == "" || clientSession != raw {
+		return ""
+	}
+	// 客户端自带的缓存键与会话标识不同（会话头优先于它成为 raw）时不对齐：
+	// 客户端本来就让两者不等，出站也保持不等。
+	if clientKey := strings.TrimSpace(gjson.GetBytes(rawBody, "prompt_cache_key").String()); clientKey != "" && clientKey != clientSession {
+		return ""
+	}
+	converged, _ := ConvergedCodexSessionIdentity(account, preparedHeaders)
+	return converged
+}
+
+// withCodexAlignedCacheKey 把 codexSessionAlignedCacheKey 的结果交给 WS 执行器。
+func withCodexAlignedCacheKey(ctx context.Context, key string) context.Context {
+	if key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, codexAlignedCacheKeyContextKey{}, key)
+}
+
+// CodexAlignedCacheKeyFromContext 返回 ExecuteRequest 判定的「与会话标识相等」的出站
+// 缓存键；为空表示沿用按账号派生的缓存键。只用于出站取值，不参与任何本地键。
+func CodexAlignedCacheKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	key, _ := ctx.Value(codexAlignedCacheKeyContextKey{}).(string)
+	return key
 }

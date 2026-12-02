@@ -59,6 +59,36 @@ type codexFingerprintIDs struct {
 	sessionID      string
 	threadID       string
 	windowID       string
+	// anchorMilli 是账号入池时间（毫秒，不可用时为 0），作派生标识时间戳的锚点。
+	anchorMilli int64
+	// installationPinned 为 true 表示 installationID 来自账号上显式配置的固定值
+	// （CODEX_ACCOUNT_INSTALLATION_IDS 或账号自定义头），所有位置都用它、不做派生。
+	installationPinned bool
+	// installationKey 是下游 Key 的稳定标识（见 codexInstallationKeyIdentity），
+	// 由改写点（ApplyCodexFingerprintHeaders / ApplyCodexFingerprintToBody）填入。
+	installationKey string
+}
+
+// installationIDFor 返回某个位置的出站安装标识；original 是该位置自己的原值。
+// 返回空串表示该位置保持原样（不写入）。
+//   - 账号配置了固定值、CODEX_INSTALLATION_ID_SCOPE=account，或档位不是单机多窗口：
+//     账号级恒定值（旧行为）。device / session / full 档的 WS 复用连接池不按终端用户
+//     分区，握手头冻结的安装标识必须对同一连接上的所有用户都成立。
+//   - key_account_source：按「下游 Key + 上游账号 + 原值」派生 v4。
+//   - account_source：按「上游账号 + 原值」派生 v4（不含下游 Key）。
+//     两者原值为空时都不写。
+func (ids *codexFingerprintIDs) installationIDFor(original string) string {
+	if ids.installationPinned || ids.mode != auth.CodexFingerprintModeSingleMachineMultiWindow {
+		return ids.installationID
+	}
+	switch CodexInstallationIDScope() {
+	case CodexInstallationIDScopeAccount:
+		return ids.installationID
+	case CodexInstallationIDScopeAccountSource:
+		return deriveAccountSourceCodexInstallationID(ids.accountID, original)
+	default:
+		return deriveScopedCodexInstallationID(ids.installationKey, ids.accountID, original)
+	}
 }
 
 // deriveStableCodexUUID 从种子确定性派生一个 UUIDv4 格式的字符串：同一种子恒定返回
@@ -116,7 +146,14 @@ const (
 // 叠加一个由种子派生的有界偏移，使 session / thread / window 及不同线程的时间戳互不
 // 相同而仍聚集在账号存在期附近。全程只依赖账号加入时间和种子，不引入 time.Now，因此
 // 保持"同种子恒定、无需落库"的性质。
+//
+// 启用时间戳规则（cutoff > 0）且入池时间可用时改为规则 2 的锚定时刻（入池时间取整到
+// 整点后再往前一小时内，即 [入池时间-2h, 入池时间]），
+// 避免新入池账号的派生时间戳落在未来；cutoff = 0 时与旧实现逐位相同。
 func codexIdentityUnixMilli(account *auth.Account, seed string) int64 {
+	if ms, ok := codexIdentityAnchoredUnixMilli(seed, accountIdentityAnchorMilli(account)); ok {
+		return ms
+	}
 	base := account.AddedAt.Load() / int64(time.Millisecond)
 	if base <= 0 {
 		base = codexIdentityFallbackEpochMilli
@@ -182,10 +219,13 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 		return nil
 	}
 
+	installationID, pinned := resolveConvergedInstallationIDPinned(account, accountID)
 	ids := &codexFingerprintIDs{
-		mode:           mode,
-		accountID:      accountID,
-		installationID: resolveConvergedInstallationID(account, accountID),
+		mode:               mode,
+		accountID:          accountID,
+		installationID:     installationID,
+		installationPinned: pinned,
+		anchorMilli:        accountIdentityAnchorMilli(account),
 	}
 	if ids.installationID == "" {
 		return nil
@@ -210,8 +250,8 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 			}
 			return nil
 		}
-		ids.sessionID = singleMachineIdentity(accountID, clientSession)
-		ids.threadID = singleMachineIdentity(accountID, clientThread)
+		ids.sessionID = singleMachineIdentity(accountID, ids.anchorMilli, clientSession)
+		ids.threadID = singleMachineIdentity(accountID, ids.anchorMilli, clientThread)
 		ids.windowID = ids.threadID + ":0"
 		return ids
 	}
@@ -220,20 +260,29 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 	ids.threadID = ids.sessionID
 	if mode == auth.CodexFingerprintModeSession {
 		clientSessionID, clientThreadID := extractClientCodexIdentity(downstreamHeaders)
-		var threadSeed string
+		var threadSeed, threadOriginal string
 		switch {
 		case clientThreadID != "" && clientSessionID != "" && clientThreadID != clientSessionID:
 			// 子代理 / 多窗口：真实 thread 与 session 不同。仍按会话派生会把
 			// 多条线程收成一条，X-Client-Request-Id（实测恒等于 thread-id）
 			// 跟着塌缩后，上游按线程查找 previous_response_id 就会 400（#541）。
 			threadSeed = fmt.Sprintf("codex2api:codex-thread-id:v2:%d:%s", accountID, clientThreadID)
+			threadOriginal = clientThreadID
 		case clientSessionID != "":
 			threadSeed = fmt.Sprintf("codex2api:codex-thread-id:v1:%d:%s", accountID, clientSessionID)
+			threadOriginal = clientSessionID
 		case clientThreadID != "":
 			threadSeed = fmt.Sprintf("codex2api:codex-thread-id:v1:%d:%s", accountID, clientThreadID)
+			threadOriginal = clientThreadID
 		}
 		if threadSeed != "" {
-			ids.threadID = deriveStableCodexUUIDv7(threadSeed, codexIdentityUnixMilli(account, threadSeed))
+			// 客户端原值是近期 UUIDv7 时保留其创建时间，否则按账号入池时间锚定
+			// （cutoff = 0 时与旧实现逐位相同）。
+			threadMilli, ok := codexIdentitySourceUnixMilli(threadOriginal)
+			if !ok {
+				threadMilli = codexIdentityUnixMilli(account, threadSeed)
+			}
+			ids.threadID = deriveStableCodexUUIDv7(threadSeed, threadMilli)
 		}
 	}
 	ids.windowID = ids.threadID + ":0"
@@ -245,17 +294,24 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 // 真实设备标识上，且该值本来就会覆盖出站头（自定义头最后应用），这里一并采用可
 // 保证请求头与 metadata 中的取值一致。
 func resolveConvergedInstallationID(account *auth.Account, accountID int64) string {
+	installationID, _ := resolveConvergedInstallationIDPinned(account, accountID)
+	return installationID
+}
+
+// resolveConvergedInstallationIDPinned 同 resolveConvergedInstallationID，另报告取值
+// 是否来自显式配置的固定值。
+func resolveConvergedInstallationIDPinned(account *auth.Account, accountID int64) (string, bool) {
 	if pinned := configuredCodexInstallationID(account); pinned != "" {
-		return pinned
+		return pinned, true
 	}
 	for name, value := range account.GetCustomHeaders() {
 		if strings.EqualFold(strings.TrimSpace(name), codexInstallationIDHeader) {
 			if pinned := strings.TrimSpace(value); pinned != "" {
-				return pinned
+				return pinned, true
 			}
 		}
 	}
-	return deriveStableCodexUUID(fmt.Sprintf("codex2api:codex-install-id:v1:%d", accountID))
+	return deriveStableCodexUUID(fmt.Sprintf("codex2api:codex-install-id:v1:%d", accountID)), false
 }
 
 // extractClientCodexSessionID 取下游客户端的原始会话标识。
@@ -290,7 +346,9 @@ func extractClientCodexSessionID(headers http.Header) string {
 // downstreamHeaders 用于判断这次请求是否真的来自 Codex 客户端：非 Codex 下游
 // （普通 OpenAI SDK 等）不会补发 x-codex-* 头，否则等于给一个本来没有 Codex 特征的
 // 请求伪造出半套客户端特征，比不发更可疑。
-func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, downstreamHeaders http.Header) {
+//
+// apiKey 是下游 Key（Authorization Bearer 值），参与安装标识的派生。
+func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, downstreamHeaders http.Header, apiKey string) {
 	if outbound == nil {
 		return
 	}
@@ -298,6 +356,7 @@ func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, d
 	if ids == nil {
 		return
 	}
+	ids.installationKey = codexInstallationKeyIdentity(apiKey)
 
 	if raw := strings.TrimSpace(outbound.Get(codexTurnMetadataHeader)); raw != "" {
 		if rewritten, changed := rewriteCodexTurnMetadataJSON(raw, ids); changed {
@@ -320,7 +379,11 @@ func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, d
 	// 只覆盖下游确实发过的标识头。实测真实 Codex CLI 只发 x-codex-window-id，
 	// 从不发 x-codex-installation-id（installation_id 只存在于 turn metadata JSON 里）：
 	// 无条件补发等于给请求添一个真实客户端不会有的头，与收敛目标相反。
-	overrideExistingHeader(outbound, downstreamHeaders, codexInstallationIDHeader, ids.installationID)
+	// 安装标识头用下游该头自己的原值派生（只覆盖下游确实发过的头）。
+	if downstreamHeaders != nil {
+		overrideExistingHeader(outbound, downstreamHeaders, codexInstallationIDHeader,
+			ids.installationIDFor(downstreamHeaders.Get(codexInstallationIDHeader)))
+	}
 	overrideExistingHeader(outbound, downstreamHeaders, codexWindowIDHeader, ids.windowID)
 	// x-codex-parent-thread-id 与 metadata 里的 parent_thread_id 必须报同一个值：
 	// 真实客户端这两处是同一份快照的两个投影（responses_metadata.rs
@@ -394,18 +457,24 @@ func extractClientCodexIdentity(headers http.Header) (sessionID, threadID string
 
 // ApplyCodexFingerprintToBody 收敛请求体 client_metadata 中的设备指纹。
 // 请求体没有 client_metadata 时原样返回。
-func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamHeaders http.Header) []byte {
+//
+// apiKey 是下游 Key（Authorization Bearer 值），参与安装标识的派生。
+func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamHeaders http.Header, apiKey string) []byte {
 	ids := resolveCodexFingerprintIDs(account, downstreamHeaders)
 	if ids == nil {
 		return body
 	}
+	ids.installationKey = codexInstallationKeyIdentity(apiKey)
 	if !gjson.GetBytes(body, "client_metadata").IsObject() {
 		return body
 	}
 
-	body = setExistingJSONString(body, "client_metadata.x-codex-installation-id", ids.installationID)
+	// 每个位置用该位置自己的原值派生安装标识。
+	body = setExistingJSONString(body, "client_metadata.x-codex-installation-id",
+		ids.installationIDFor(gjson.GetBytes(body, "client_metadata.x-codex-installation-id").String()))
 	if ids.mode == auth.CodexFingerprintModeSingleMachineMultiWindow {
-		body = setExistingJSONString(body, "client_metadata.installation_id", ids.installationID)
+		body = setExistingJSONString(body, "client_metadata.installation_id",
+			ids.installationIDFor(gjson.GetBytes(body, "client_metadata.installation_id").String()))
 		body = rewriteSingleMachineBodyLineage(body, ids)
 	}
 	if ids.mode != auth.CodexFingerprintModeDevice {
@@ -438,7 +507,7 @@ func rewriteCodexTurnMetadataJSON(raw string, ids *codexFingerprintIDs) (string,
 	if ids == nil || !jsondepth.Valid(raw) {
 		return raw, false
 	}
-	updates := [][2]string{{"installation_id", ids.installationID}}
+	updates := [][2]string{{"installation_id", ids.installationIDFor(gjson.Get(raw, "installation_id").String())}}
 	if ids.mode != auth.CodexFingerprintModeDevice {
 		updates = append(updates,
 			[2]string{"session_id", ids.sessionID},
@@ -512,7 +581,7 @@ var codexLineageMetadataPaths = []string{
 // 窗口在不同账号下会派生出相同占位值，上游据此就能把两个账号关联到同一个人。
 //
 // 只改写已存在且非空的字符串键，不新增、不改变 metadata 形状。
-func convergeCodexLineageMetadata(raw string, accountID int64) (string, bool) {
+func convergeCodexLineageMetadata(raw string, accountID, anchorMilli int64) (string, bool) {
 	changed := false
 	for _, path := range codexLineageMetadataPaths {
 		existing := gjson.Get(raw, path)
@@ -523,7 +592,7 @@ func convergeCodexLineageMetadata(raw string, accountID int64) (string, bool) {
 		if original == "" {
 			continue
 		}
-		converged := convergeCodexLineageValue(accountID, path, original)
+		converged := convergeCodexLineageValue(accountID, anchorMilli, path, original)
 		if converged == original {
 			continue
 		}
@@ -540,9 +609,11 @@ func convergeCodexLineageMetadata(raw string, accountID int64) (string, bool) {
 // convergeCodexLineageValue 为单个谱系标识派生收敛值。key 参与种子，因此同一个
 // 原始 UUID 出现在不同字段上会得到不同结果——上游据此无法把"某人的父线程"和
 // "某人的上下文窗口"认作同一个对象。
-func convergeCodexLineageValue(accountID int64, key, original string) string {
+//
+// 时间戳按统一规则取（见 codexIdentityUnixMilliFor）；cutoff = 0 时与旧实现逐位相同。
+func convergeCodexLineageValue(accountID, anchorMilli int64, key, original string) string {
 	seed := fmt.Sprintf("codex2api:codex-lineage:v1:%s:%d:%s", key, accountID, original)
-	return deriveStableCodexUUIDv7(seed, seededIdentityUnixMilli(seed))
+	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
 }
 
 // scrubCodexWorkspaces 抹掉 turn metadata 里的工作区身份。

@@ -45,6 +45,17 @@ func TestCodexIdentityTimeConfiguration(t *testing.T) {
 			t.Fatalf("valid value %q rejected: %v", value, err)
 		}
 	}
+	t.Setenv(codexIdentityV2FromEnv, "")
+	if err := ConfigureCodexIdentityTimeFromEnv(); err != nil || CodexIdentityV2FromUnixMilli() != codexIdentityDefaultCutoffMilli {
+		t.Fatalf("unset cutoff = %d (%v), want default %d", CodexIdentityV2FromUnixMilli(), err, codexIdentityDefaultCutoffMilli)
+	}
+	if codexIdentityDefaultCutoffMilli != 1_738_281_600_000 { // 2025-01-31T00:00:00Z
+		t.Fatalf("default cutoff moved: %d", codexIdentityDefaultCutoffMilli)
+	}
+	t.Setenv(codexIdentityV2FromEnv, "0")
+	if err := ConfigureCodexIdentityTimeFromEnv(); err != nil || CodexIdentityV2FromUnixMilli() != 0 {
+		t.Fatalf("explicit 0 must disable: %d (%v)", CodexIdentityV2FromUnixMilli(), err)
+	}
 	previous := CodexIdentityV2FromUnixMilli()
 	for _, value := range []string{"tomorrow", "-1", "281474976710656", "9223372036854775808", "1794897411219.5"} {
 		t.Setenv(codexIdentityV2FromEnv, value)
@@ -61,16 +72,17 @@ func TestCodexIdentityTimeLegacyGoldenAndBoundary(t *testing.T) {
 	// Captured from the pre-upgrade account C wire probe, not calculated by
 	// the new implementation. This existing conversation must keep its ID.
 	const legacy = "01947252-285f-706c-b1fc-de83a71b52aa"
-	configureIdentityTimeForTest(t, "")
-	if got := singleMachineIdentity(4, identityTimeFixture); got != legacy {
+	// 空值现在是默认开启；显式 0 才是旧行为开关。
+	configureIdentityTimeForTest(t, "0")
+	if got := singleMachineIdentity(4, 0, identityTimeFixture); got != legacy {
 		t.Fatalf("disabled mapping = %s, want captured %s", got, legacy)
 	}
 	configureIdentityTimeForTest(t, strconv.FormatInt(identityTimeFixtureMilli+1, 10))
-	if got := singleMachineIdentity(4, identityTimeFixture); got != legacy {
+	if got := singleMachineIdentity(4, 0, identityTimeFixture); got != legacy {
 		t.Fatalf("pre-cutover conversation changed: %s", got)
 	}
 	configureIdentityTimeForTest(t, strconv.FormatInt(identityTimeFixtureMilli, 10))
-	got := singleMachineIdentity(4, identityTimeFixture)
+	got := singleMachineIdentity(4, 0, identityTimeFixture)
 	if got == legacy || got == identityTimeFixture || identityTimeMillis(t, got) != identityTimeFixtureMilli {
 		t.Fatalf("cutover millisecond not time-preserving and isolated: %s", got)
 	}
@@ -78,7 +90,7 @@ func TestCodexIdentityTimeLegacyGoldenAndBoundary(t *testing.T) {
 	if err := ConfigureCodexIdentityTimeFromEnv(); err != nil {
 		t.Fatal(err)
 	}
-	if singleMachineIdentity(4, identityTimeFixture) != got {
+	if singleMachineIdentity(4, 0, identityTimeFixture) != got {
 		t.Fatal("identity changed after configuration reload")
 	}
 }
@@ -89,7 +101,7 @@ func TestCodexIdentityTimeOpaqueAndSharedHelpersStayLegacy(t *testing.T) {
 	badVariant[8] = 0x01
 	for _, original := range []string{"ses_opaque", "", "00000000-0000-4000-8000-000000000001", badVariant.String()} {
 		seed := fmt.Sprintf("api-key:9:%s", original)
-		if got := deriveCodexIdentityUUIDv7(seed, original); got != DeriveStableSessionUUIDv7(seed) {
+		if got := deriveCodexIdentityUUIDv7(seed, original, 0); got != DeriveStableSessionUUIDv7(seed) {
 			t.Fatalf("opaque/non-v7 identity changed: %q", original)
 		}
 	}
@@ -108,18 +120,18 @@ func TestCodexIdentityTimeAccountAndAPIKeyIsolationConcurrent(t *testing.T) {
 	configureIdentityTimeForTest(t, "1")
 	var wg sync.WaitGroup
 	for accountID := int64(1); accountID <= 4; accountID++ {
-		want := singleMachineIdentity(accountID, identityTimeFixture)
+		want := singleMachineIdentity(accountID, 0, identityTimeFixture)
 		if identityTimeMillis(t, want) != identityTimeFixtureMilli {
 			t.Fatal("source time changed")
 		}
 		for other := int64(1); other < accountID; other++ {
-			if singleMachineIdentity(other, identityTimeFixture) == want {
+			if singleMachineIdentity(other, 0, identityTimeFixture) == want {
 				t.Fatal("different accounts share identity")
 			}
 		}
 		for i := 0; i < 16; i++ {
 			wg.Go(func() {
-				if got := singleMachineIdentity(accountID, identityTimeFixture); got != want {
+				if got := singleMachineIdentity(accountID, 0, identityTimeFixture); got != want {
 					t.Errorf("concurrent identity drift: %s != %s", got, want)
 				}
 			})
@@ -145,7 +157,7 @@ func TestCodexIdentityTimeMixedGenerationTopologyAndCarriers(t *testing.T) {
 	body := []byte(`{"prompt_cache_key":"custom-cache","previous_response_id":"resp_owned","client_metadata":` + metadata + `}`)
 	body, _ = sjson.SetBytes(body, "client_metadata.x-codex-turn-metadata", metadata)
 	originalHeaders := headers.Clone()
-	outBody := ApplyCodexFingerprintToBody(body, a, headers)
+	outBody := ApplyCodexFingerprintToBody(body, a, headers, "key")
 	req, _ := http.NewRequest(http.MethodPost, "https://example.test/responses", nil)
 	applyCodexRequestHeaders(req, a, "token", "custom-cache", "key", nil, headers)
 	outMetadata := gjson.Parse(req.Header.Get(codexTurnMetadataHeader))
@@ -173,7 +185,7 @@ func TestCodexIdentityTimeMixedGenerationTopologyAndCarriers(t *testing.T) {
 	}
 	// Earlier fingerprint modes retain their existing context identity policy.
 	ids := &codexFingerprintIDs{accountID: a.ID(), mode: auth.CodexFingerprintModeSession}
-	if convergeFingerprintLineageValue(ids, "context_window_id", contextID) != convergeCodexLineageValue(a.ID(), "context_window_id", contextID) {
+	if convergeFingerprintLineageValue(ids, "context_window_id", contextID) != convergeCodexLineageValue(a.ID(), 0, "context_window_id", contextID) {
 		t.Fatal("legacy fingerprint mode changed")
 	}
 }

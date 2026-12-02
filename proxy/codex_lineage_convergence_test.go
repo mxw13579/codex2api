@@ -72,16 +72,16 @@ func TestConvergeLineageMetadataReplacesDownstreamIdentities(t *testing.T) {
 }
 
 func TestConvergeLineageMetadataIsDeterministicAndAccountScoped(t *testing.T) {
-	first := convergeCodexLineageValue(1, "context_window_id", lineageContextWindowID)
-	if second := convergeCodexLineageValue(1, "context_window_id", lineageContextWindowID); second != first {
+	first := convergeCodexLineageValue(1, 0, "context_window_id", lineageContextWindowID)
+	if second := convergeCodexLineageValue(1, 0, "context_window_id", lineageContextWindowID); second != first {
 		t.Fatalf("同输入两次派生不一致: %q vs %q", first, second)
 	}
 	// 换账号必须换值，否则上游能把两个账号关联到同一个下游用户。
-	if other := convergeCodexLineageValue(2, "context_window_id", lineageContextWindowID); other == first {
+	if other := convergeCodexLineageValue(2, 0, "context_window_id", lineageContextWindowID); other == first {
 		t.Fatalf("跨账号撞值 %q，同一下游用户在两个账号下可被关联", first)
 	}
 	// 同一个原始 UUID 出现在不同字段上也不该派生出同值。
-	if sameValue := convergeCodexLineageValue(1, "parent_thread_id", lineageContextWindowID); sameValue == first {
+	if sameValue := convergeCodexLineageValue(1, 0, "parent_thread_id", lineageContextWindowID); sameValue == first {
 		t.Fatalf("跨字段撞值 %q", first)
 	}
 }
@@ -134,7 +134,7 @@ func TestParentThreadIDHeaderMatchesMetadata(t *testing.T) {
 
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", lineageTurnMetadata())
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	headerValue := outbound.Get("X-Codex-Parent-Thread-Id")
 	if headerValue == "" {
@@ -160,7 +160,7 @@ func TestParentThreadIDHeaderNotFabricated(t *testing.T) {
 
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", lineageTurnMetadata())
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	if got := outbound.Get("X-Codex-Parent-Thread-Id"); got != "" {
 		t.Fatalf("X-Codex-Parent-Thread-Id = %q, want unset", got)

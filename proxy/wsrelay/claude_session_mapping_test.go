@@ -76,7 +76,8 @@ func TestMessagesCodexMappingSessionCacheIsolation(t *testing.T) {
 				}
 				store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 2})
 				t.Cleanup(store.Stop)
-				store.AddAccount(&auth.Account{DBID: 913421, AccessToken: "test-token", Status: auth.StatusReady})
+				account := &auth.Account{DBID: 913421, AccessToken: "test-token", Status: auth.StatusReady}
+				store.AddAccount(account)
 				store.SetModelMapping(`{"claude-sonnet-4-6-custom":"gpt-5.6-sol"}`)
 				handler := proxy.NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 				runtime := previousRuntime
@@ -142,8 +143,9 @@ func TestMessagesCodexMappingSessionCacheIsolation(t *testing.T) {
 							t.Fatalf("mapped model = %q, want %q", got, tc.upstream)
 						}
 						cacheKey := gjson.GetBytes(frame, "prompt_cache_key").String()
-						if want := proxy.IsolateCodexSessionID(apiKeyID, session); cacheKey != want {
-							t.Fatalf("prompt_cache_key = %q, want API-key-isolated session %q", cacheKey, want)
+						// 出站缓存键 = API Key 隔离后的会话值再按上游账号派生。
+						if want := proxy.ScopeCodexSessionIDForAccount(account, proxy.IsolateCodexSessionID(apiKeyID, session)); cacheKey != want {
+							t.Fatalf("prompt_cache_key = %q, want account-scoped API-key-isolated session %q", cacheKey, want)
 						}
 						return cacheKey
 					case <-ctx.Done():

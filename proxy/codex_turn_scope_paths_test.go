@@ -154,7 +154,7 @@ func TestTurnScopeWebsocketFallbackToHTTP(t *testing.T) {
 				handshake := http.Header{}
 				handshake.Set(codexTurnMetadataHeader, headers.Get(codexTurnMetadataHeader))
 				ApplyCodexTurnIDHeaderOverride(ctx, handshake)
-				ApplyCodexFingerprintHeaders(handshake, account, headers)
+				ApplyCodexFingerprintHeaders(handshake, account, headers, "")
 				recorder.add(scopeAttempt{accountID: account.AccountID, transport: "ws", header: handshake.Get(codexTurnMetadataHeader), body: requestBody})
 				return nil, errors.New("websocket send error: websocket: close 1009 (message too big)")
 			}

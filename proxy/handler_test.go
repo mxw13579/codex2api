@@ -1605,19 +1605,24 @@ func TestResponsesHTTPIngressFallsBackToHTTPWhenForcedWebsocketMessageTooBig(t *
 	if got := <-httpLiteHeaders; got != "true" {
 		t.Fatalf("HTTP fallback Lite header = %q, want true", got)
 	}
-	expectedUpstreamID := resolveUpstreamSessionID(0, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, false)
-	httpSessionID := <-httpSessionIDs
-	httpCacheKey := <-httpCacheKeys
-	if httpSessionID != expectedUpstreamID || httpCacheKey != expectedUpstreamID {
-		t.Fatalf("HTTP fallback upstream identity = header %q body %q, want header-independent seed %q", httpSessionID, httpCacheKey, expectedUpstreamID)
-	}
-	if localAffinityID := resolveDownstreamAffinityID(req.Header); httpSessionID == localAffinityID || httpCacheKey == localAffinityID {
-		t.Fatalf("local affinity id leaked into HTTP fallback: local=%q header=%q body=%q", localAffinityID, httpSessionID, httpCacheKey)
-	}
 	wsAccountID := <-wsAccountIDs
 	httpAccountID := <-httpAccountIDs
 	if httpAccountID != fmt.Sprint(wsAccountID) {
 		t.Fatalf("HTTP fallback account = %q, want same leased WS account %d", httpAccountID, wsAccountID)
+	}
+	servingAccount := primary
+	if wsAccountID == secondary.ID() {
+		servingAccount = secondary
+	}
+	// 出站值 = 与请求头无关的会话种子，再在出站边界按上游账号派生一次。
+	expectedUpstreamID := ScopeCodexSessionIDForAccount(servingAccount, resolveUpstreamSessionID(0, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, false))
+	httpSessionID := <-httpSessionIDs
+	httpCacheKey := <-httpCacheKeys
+	if httpSessionID != expectedUpstreamID || httpCacheKey != expectedUpstreamID {
+		t.Fatalf("HTTP fallback upstream identity = header %q body %q, want account-scoped header-independent seed %q", httpSessionID, httpCacheKey, expectedUpstreamID)
+	}
+	if localAffinityID := resolveDownstreamAffinityID(req.Header); httpSessionID == localAffinityID || httpCacheKey == localAffinityID {
+		t.Fatalf("local affinity id leaked into HTTP fallback: local=%q header=%q body=%q", localAffinityID, httpSessionID, httpCacheKey)
 	}
 	if got := primary.ActiveRequests.Load(); got != 0 {
 		t.Fatalf("primary ActiveRequests after fallback = %d, want 0", got)

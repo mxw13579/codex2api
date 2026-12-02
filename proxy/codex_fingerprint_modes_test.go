@@ -27,7 +27,7 @@ func TestSingleMachineFingerprintTopologyAndCarriers(t *testing.T) {
 	h.Set(codexClientRequestIDHeader, "child")
 	body := []byte(`{"prompt_cache_key":"tenant-cache","previous_response_id":"resp-private","client_metadata":{"installation_id":"device","session_id":"root","thread_id":"child","parent_thread_id":"root","forked_from_thread_id":"root","x-codex-window-id":"child:0"}}`)
 	body, _ = sjson.SetBytes(body, "client_metadata.x-codex-turn-metadata", raw)
-	rewritten := ApplyCodexFingerprintToBody(body, a, h)
+	rewritten := ApplyCodexFingerprintToBody(body, a, h, "key")
 	req, _ := http.NewRequest(http.MethodPost, "https://example.test/responses", nil)
 	applyCodexRequestHeaders(req, a, "token", "tenant-cache", "key", nil, h)
 	m := gjson.Parse(req.Header.Get(codexTurnMetadataHeader))
@@ -85,7 +85,7 @@ func TestSingleMachineFingerprintMissingIdentityAndBodyFallback(t *testing.T) {
 		t.Fatal("mutated caller or lost body identity")
 	}
 	ids := resolveCodexFingerprintIDs(a, prepared)
-	if ids == nil || ids.threadID != singleMachineIdentity(a.ID(), "body-thread") {
+	if ids == nil || ids.threadID != singleMachineIdentity(a.ID(), accountIdentityAnchorMilli(a), "body-thread") {
 		t.Fatal("wrong identity")
 	}
 	for _, raw := range []string{`{}`, `{"client_metadata":null}`, `{"client_metadata":{"session_id":42}}`, `{"prompt_cache_key":"not-a-session"}`} {
@@ -93,7 +93,7 @@ func TestSingleMachineFingerprintMissingIdentityAndBodyFallback(t *testing.T) {
 			t.Fatalf("guessed identity from %s", raw)
 		}
 	}
-	if got := ApplyCodexFingerprintToBody([]byte(`{"input":"hello"}`), a, prepared); string(got) != `{"input":"hello"}` {
+	if got := ApplyCodexFingerprintToBody([]byte(`{"input":"hello"}`), a, prepared, ""); string(got) != `{"input":"hello"}` {
 		t.Fatal("invented metadata")
 	}
 	for _, mode := range []string{auth.CodexFingerprintModeSingleMachineMultiWindow} {
@@ -187,7 +187,7 @@ func testSingleMachineFingerprintHTTPAndCompactWire(t *testing.T, timePreserving
 			if timePreserving && identityTimeMillis(t, gotHeaders.Get("Thread-Id")) != identityTimeFixtureMilli+1 {
 				t.Fatal("actual upstream request lost source creation time")
 			}
-			if gjson.GetBytes(gotBody, "prompt_cache_key").String() != "private-cache" {
+			if gjson.GetBytes(gotBody, "prompt_cache_key").String() != ScopeCodexSessionIDForAccount(a, "private-cache") {
 				t.Fatalf("wire cache key differs: %s", gotBody)
 			}
 			if len(h) != 0 {

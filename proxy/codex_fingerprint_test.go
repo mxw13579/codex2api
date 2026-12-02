@@ -270,7 +270,7 @@ func TestApplyCodexFingerprintHeadersRewritesOnlyPresentTurnMetadataKeys(t *test
 	account := fingerprintAccount(t, auth.CodexFingerprintModeSession)
 	downstream := codexClientHeaders(raw, "client-session")
 
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	got := outbound.Get("X-Codex-Turn-Metadata")
 	ids := resolveCodexFingerprintIDs(account, downstream)
@@ -307,7 +307,7 @@ func TestApplyCodexFingerprintHeadersDeviceModeLeavesSessionFieldsAlone(t *testi
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", raw)
 
-	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeDevice), codexClientHeaders(raw, "client-session"))
+	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeDevice), codexClientHeaders(raw, "client-session"), "")
 
 	got := outbound.Get("X-Codex-Turn-Metadata")
 	if value := gjson.Get(got, "installation_id").String(); value == "client-install" {
@@ -332,7 +332,7 @@ func TestApplyCodexFingerprintHeadersNeverTouchesSessionIDHeader(t *testing.T) {
 	outbound.Set("Session_id", "upstream-isolated-id")
 	outbound.Set("X-Codex-Turn-Metadata", `{"session_id":"client-session"}`)
 
-	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeFull), codexClientHeaders(`{"session_id":"client-session"}`, "client-session"))
+	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeFull), codexClientHeaders(`{"session_id":"client-session"}`, "client-session"), "")
 
 	if got := outbound.Get("Session_id"); got != "upstream-isolated-id" {
 		t.Fatalf("Session_id = %q, want it left to resolveUpstreamSessionID", got)
@@ -348,7 +348,7 @@ func TestApplyCodexFingerprintHeadersSkipsNonCodexClients(t *testing.T) {
 	outbound := http.Header{}
 	plainSDKHeaders := http.Header{"User-Agent": []string{"OpenAI/Python 1.0"}}
 
-	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeSession), plainSDKHeaders)
+	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeSession), plainSDKHeaders, "")
 
 	if got := outbound.Get("X-Codex-Installation-Id"); got != "" {
 		t.Fatalf("X-Codex-Installation-Id = %q, want unset for a non-Codex downstream", got)
@@ -368,7 +368,7 @@ func TestApplyCodexFingerprintHeadersNeverAddsAbsentIdentityHeaders(t *testing.T
 	downstream := codexClientHeaders(`{"installation_id":"client-install"}`, "client-session")
 	outbound.Set("X-Codex-Turn-Metadata", downstream.Get("X-Codex-Turn-Metadata"))
 
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	if got := outbound.Get("X-Codex-Installation-Id"); got != "" {
 		t.Fatalf("X-Codex-Installation-Id = %q, want unset (downstream never sent it)", got)
@@ -391,7 +391,7 @@ func TestApplyCodexFingerprintHeadersOverridesPresentIdentityHeaders(t *testing.
 	downstream.Set("X-Codex-Window-Id", "client-window:0")
 	downstream.Set("X-Codex-Installation-Id", "client-install")
 
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	ids := resolveCodexFingerprintIDs(account, downstream)
 	if got := outbound.Get("X-Codex-Installation-Id"); got != ids.installationID {
@@ -409,7 +409,7 @@ func TestApplyCodexFingerprintOffModeIsNoop(t *testing.T) {
 	account := fingerprintAccount(t, auth.CodexFingerprintModeOff)
 	downstream := codexClientHeaders(raw, "client-session")
 
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 	if got := outbound.Get("X-Codex-Turn-Metadata"); got != raw {
 		t.Fatalf("turn metadata = %q, want %q unchanged", got, raw)
 	}
@@ -418,7 +418,7 @@ func TestApplyCodexFingerprintOffModeIsNoop(t *testing.T) {
 	}
 
 	body := []byte(`{"client_metadata":{"x-codex-installation-id":"client-install"}}`)
-	if got := ApplyCodexFingerprintToBody(body, account, downstream); string(got) != string(body) {
+	if got := ApplyCodexFingerprintToBody(body, account, downstream, ""); string(got) != string(body) {
 		t.Fatalf("body = %s, want %s unchanged", got, body)
 	}
 }
@@ -429,7 +429,7 @@ func TestApplyCodexFingerprintToBodyRewritesClientMetadata(t *testing.T) {
 	ids := resolveCodexFingerprintIDs(account, downstream)
 	body := []byte(`{"model":"gpt-5.6-codex","client_metadata":{"x-codex-installation-id":"client-install","session_id":"client-session","thread_id":"client-thread","x-codex-window-id":"client-window:0","x-codex-turn-metadata":"{\"installation_id\":\"client-install\",\"session_id\":\"client-session\",\"sandbox\":\"read-only\"}"}}`)
 
-	got := ApplyCodexFingerprintToBody(body, account, downstream)
+	got := ApplyCodexFingerprintToBody(body, account, downstream, "")
 
 	if value := gjson.GetBytes(got, "client_metadata.x-codex-installation-id").String(); value != ids.installationID {
 		t.Fatalf("client_metadata.x-codex-installation-id = %q, want %q", value, ids.installationID)
@@ -464,13 +464,13 @@ func TestApplyCodexFingerprintToBodyLeavesBodiesWithoutClientMetadata(t *testing
 	downstream := codexClientHeaders("", "client-session")
 
 	body := []byte(`{"model":"gpt-5.6-codex","input":[]}`)
-	if got := ApplyCodexFingerprintToBody(body, account, downstream); string(got) != string(body) {
+	if got := ApplyCodexFingerprintToBody(body, account, downstream, ""); string(got) != string(body) {
 		t.Fatalf("body = %s, want %s unchanged", got, body)
 	}
 
 	// client_metadata 存在但不含身份字段时不得新增字段。
 	partial := []byte(`{"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}}`)
-	if got := ApplyCodexFingerprintToBody(partial, account, downstream); string(got) != string(partial) {
+	if got := ApplyCodexFingerprintToBody(partial, account, downstream, ""); string(got) != string(partial) {
 		t.Fatalf("body = %s, want %s unchanged", got, partial)
 	}
 }
@@ -487,11 +487,11 @@ func TestCodexFingerprintHeaderAndBodyAgree(t *testing.T) {
 
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", raw)
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 	body := ApplyCodexFingerprintToBody(
 		[]byte(`{"client_metadata":{"x-codex-installation-id":"client-install","session_id":"client-session","thread_id":"client-thread","x-codex-window-id":"client-window:0"}}`),
-		account, downstream,
+		account, downstream, "",
 	)
 
 	headerMetadata := outbound.Get("X-Codex-Turn-Metadata")
@@ -529,7 +529,7 @@ func TestApplyCodexFingerprintHeadersIgnoresInvalidTurnMetadata(t *testing.T) {
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", "not-json")
 
-	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeSession), codexClientHeaders("not-json", "client-session"))
+	ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeSession), codexClientHeaders("not-json", "client-session"), "")
 
 	if got := outbound.Get("X-Codex-Turn-Metadata"); got != "not-json" {
 		t.Fatalf("turn metadata = %q, want it passed through unchanged", got)
@@ -565,7 +565,7 @@ func TestApplyCodexFingerprintSkipsRelayAccounts(t *testing.T) {
 	outbound := http.Header{}
 	outbound.Set("X-Codex-Turn-Metadata", raw)
 	downstream := codexClientHeaders(raw, "client-session")
-	ApplyCodexFingerprintHeaders(outbound, grok, downstream)
+	ApplyCodexFingerprintHeaders(outbound, grok, downstream, "")
 	if got := outbound.Get("X-Codex-Turn-Metadata"); got != raw {
 		t.Fatalf("grok turn metadata = %q, want %q unchanged", got, raw)
 	}
@@ -573,7 +573,7 @@ func TestApplyCodexFingerprintSkipsRelayAccounts(t *testing.T) {
 		t.Fatalf("grok X-Codex-Installation-Id = %q, want unset", got)
 	}
 	body := []byte(`{"client_metadata":{"x-codex-installation-id":"client-install"}}`)
-	if got := ApplyCodexFingerprintToBody(body, grok, downstream); string(got) != string(body) {
+	if got := ApplyCodexFingerprintToBody(body, grok, downstream, ""); string(got) != string(body) {
 		t.Fatalf("grok body = %s, want %s unchanged", got, body)
 	}
 }
@@ -648,7 +648,7 @@ func TestConvergedClientRequestIDFollowsClientIdentity(t *testing.T) {
 		outbound.Set("X-Client-Request-Id", "client-thread") // 白名单原样透传的结果
 		outbound.Set("X-Codex-Turn-Metadata", raw)
 
-		ApplyCodexFingerprintHeaders(outbound, account, downstream)
+		ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 		ids := resolveCodexFingerprintIDs(account, downstream)
 		if got := outbound.Get("X-Client-Request-Id"); got != ids.threadID {
@@ -666,7 +666,7 @@ func TestConvergedClientRequestIDFollowsClientIdentity(t *testing.T) {
 		outbound := http.Header{}
 		outbound.Set("X-Client-Request-Id", "client-session")
 
-		ApplyCodexFingerprintHeaders(outbound, account, downstream)
+		ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 		ids := resolveCodexFingerprintIDs(account, downstream)
 		if got := outbound.Get("X-Client-Request-Id"); got != ids.sessionID {
@@ -680,7 +680,7 @@ func TestConvergedClientRequestIDFollowsClientIdentity(t *testing.T) {
 		outbound := http.Header{}
 		outbound.Set("X-Client-Request-Id", "per-request-random-value")
 
-		ApplyCodexFingerprintHeaders(outbound, account, downstream)
+		ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
 		if got := outbound.Get("X-Client-Request-Id"); got != "per-request-random-value" {
 			t.Fatalf("X-Client-Request-Id = %q, want the client value preserved", got)
@@ -693,7 +693,7 @@ func TestConvergedClientRequestIDFollowsClientIdentity(t *testing.T) {
 		outbound := http.Header{}
 		outbound.Set("X-Client-Request-Id", "client-session")
 
-		ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeDevice), downstream)
+		ApplyCodexFingerprintHeaders(outbound, fingerprintAccount(t, auth.CodexFingerprintModeDevice), downstream, "")
 
 		if got := outbound.Get("X-Client-Request-Id"); got != "client-session" {
 			t.Fatalf("X-Client-Request-Id = %q, want untouched in device mode", got)
@@ -800,11 +800,11 @@ func TestCodexFingerprintLeavesNoOriginalIdentifierOutbound(t *testing.T) {
 	outbound.Set("X-Client-Request-Id", clientSessionUUID)
 
 	account := fingerprintAccount(t, auth.CodexFingerprintModeSession)
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 	body := ApplyCodexFingerprintToBody(
 		[]byte(`{"client_metadata":{"x-codex-installation-id":"`+clientInstallUUID+`","session_id":"`+clientSessionUUID+
 			`","thread_id":"`+clientSessionUUID+`","x-codex-window-id":"`+clientSessionUUID+`:0"}}`),
-		account, downstream,
+		account, downstream, "",
 	)
 
 	var outboundDump strings.Builder

@@ -91,11 +91,11 @@ func TestOfficialWireHTTPAndCompact(t *testing.T) {
 func TestOfficialWireInstallationWithoutConversation(t *testing.T) {
 	t.Setenv("CODEX_ACCOUNT_INSTALLATION_IDS", officialWirePins)
 	a := &auth.Account{DBID: 1, CodexFingerprintMode: auth.CodexFingerprintModeSingleMachineMultiWindow}
-	body := ApplyCodexFingerprintToBody([]byte(`{"client_metadata":{"x-codex-installation-id":"caller"}}`), a, nil)
+	body := ApplyCodexFingerprintToBody([]byte(`{"client_metadata":{"x-codex-installation-id":"caller"}}`), a, nil, "")
 	if gjson.GetBytes(body, "client_metadata.x-codex-installation-id").String() != configuredCodexInstallationID(a) || len(gjson.GetBytes(body, "client_metadata").Map()) != 1 {
 		t.Fatal("installation pin lost or fields added")
 	}
-	if got := string(ApplyCodexFingerprintToBody([]byte(`{"input":[]}`), a, nil)); got != `{"input":[]}` {
+	if got := string(ApplyCodexFingerprintToBody([]byte(`{"input":[]}`), a, nil, "")); got != `{"input":[]}` {
 		t.Fatal("metadata invented")
 	}
 }

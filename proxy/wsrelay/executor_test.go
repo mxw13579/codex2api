@@ -712,7 +712,7 @@ func TestSingleMachineFingerprintWebsocketBodyAndHeaders(t *testing.T) {
 	h.Set("Thread-Id", "child")
 	h.Set("X-Codex-Turn-Metadata", `{"session_id":"root","thread_id":"child","installation_id":"device","parent_thread_id":"root"}`)
 	body := []byte(`{"prompt_cache_key":"isolated-cache","client_metadata":{"session_id":"root","thread_id":"child"}}`)
-	rewritten := proxy.ApplyCodexFingerprintToBody(body, a, h)
+	rewritten := proxy.ApplyCodexFingerprintToBody(body, a, h, "")
 	e := NewExecutor()
 	out := e.prepareWebsocketHeaders(context.Background(), "token", a, "42", "isolated-cache", "key", nil, h, rewritten, "")
 	session, thread := proxy.ConvergedCodexSessionIdentity(a, h)

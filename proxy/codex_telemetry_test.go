@@ -498,7 +498,8 @@ func TestCodexTelemetryProfileIgnoresLocalAffinityKey(t *testing.T) {
 	headers := http.Header{}
 	headers.Set(downstreamAffinityHeader, "tenant-secret-42")
 	profile = buildCodexTelemetryProfile(profile.client, codexTelemetryRequest{account: profile.client.account, body: []byte(`{"model":"gpt-6-astra"}`), sessionID: "upstream-session", headers: headers})
-	if profile.sessionID != "upstream-session" || profile.threadID != "upstream-session" {
+	// 回落值与出站会话头一致：按账号派生后的 upstream-session。
+	if want := ScopeCodexSessionIDForAccount(profile.client.account, "upstream-session"); profile.sessionID != want || profile.threadID != want {
 		t.Fatalf("session identity = %q/%q, must not derive from local affinity key", profile.sessionID, profile.threadID)
 	}
 }

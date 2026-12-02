@@ -23,17 +23,9 @@ func TestSessionIdentityFingerprintReusableWebsocket(t *testing.T) {
 }
 
 func TestSessionIdentityTimePreservingReusableWebsocket(t *testing.T) {
-	// Register before Setenv so the environment is restored before reloading
-	// process configuration during cleanup.
-	t.Cleanup(func() {
-		if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
-			t.Error(err)
-		}
-	})
-	t.Setenv("CODEX_IDENTITY_V2_FROM_UNIX_MS", "1")
-	if err := proxy.ConfigureCodexIdentityTimeFromEnv(); err != nil {
-		t.Fatal(err)
-	}
+	// Restore the effective cutoff in force before the test, not a reload of the
+	// restored environment (the unconfigured process value differs from "unset").
+	setIdentityTimeEnvForTest(t, "1")
 	testSessionIdentityFingerprintReusableWebsocket(t, true)
 }
 
@@ -82,7 +74,7 @@ func testSessionIdentityFingerprintReusableWebsocket(t *testing.T, timePreservin
 	for i, thread := range []string{root, child, root} {
 		original := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":"test","prompt_cache_key":"private-cache","client_metadata":{"session_id":%q,"thread_id":%q}}`, root, thread))
 		headers := proxy.PrepareCodexFingerprintHeaders(account, nil, original)
-		body := proxy.ApplyCodexFingerprintToBody(original, account, headers)
+		body := proxy.ApplyCodexFingerprintToBody(original, account, headers, "")
 		response, err := executor.ExecuteRequestViaWebsocket(ctx, account, body, fmt.Sprintf("stateless-fixture-%d", i), "", "fixture-key", nil, headers, "fixture-key-pool")
 		if err != nil {
 			t.Fatal(err)
@@ -102,7 +94,7 @@ func testSessionIdentityFingerprintReusableWebsocket(t *testing.T, timePreservin
 				t.Fatalf("frame identity differs from its frozen handshake: session=%s thread=%s want=(%s,%s) body=%s",
 					frame.headers.Get("Session-Id"), frame.headers.Get("Thread-Id"), session, mappedThread, frame.body)
 			}
-			if gjson.GetBytes(frame.body, "prompt_cache_key").String() != "private-cache" {
+			if gjson.GetBytes(frame.body, "prompt_cache_key").String() != proxy.ScopeCodexSessionIDForAccount(account, "private-cache") {
 				t.Fatal("cache partition changed")
 			}
 			if timePreserving && uuid.MustParse(mappedThread).Time() != uuid.MustParse(thread).Time() {

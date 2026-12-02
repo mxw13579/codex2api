@@ -91,10 +91,13 @@ type utlsRoundTripper struct {
 	connections map[string]*utlsConn  // HTTP/2 连接池，按 host 索引
 	pending     map[string]*sync.Cond // 防止重复连接创建
 	dialer      xproxy.Dialer         // 底层拨号器（支持代理）
+	// sessionCache 是该实例握手用的 TLS 会话缓存，创建时确定、此后不变：默认每个实例
+	// 一个自己的缓存（同一实例的重连走 resumption），global 时为进程共用的 utlsSessionCache。
+	sessionCache utls.ClientSessionCache
 }
 
-// utlsSessionCache 在所有 uTLS 连接间共享 TLS 会话缓存，让重连走 TLS resumption。
-// 必须实例级共享（而非每次 new），否则缓存无法命中。
+// utlsSessionCache 是 CODEX_TLS_SESSION_CACHE_SCOPE=global（旧行为）时所有 uTLS 连接
+// 共用的 TLS 会话缓存。默认（transport）下每个 utlsRoundTripper 实例用自己的缓存。
 var utlsSessionCache = utls.NewLRUClientSessionCache(256)
 
 // NewUTLSTransport 创建使用 Chrome TLS 指纹的 RoundTripper
@@ -113,9 +116,10 @@ func NewUTLSTransport(proxyURL string) http.RoundTripper {
 	}
 
 	return &utlsRoundTripper{
-		connections: make(map[string]*utlsConn),
-		pending:     make(map[string]*sync.Cond),
-		dialer:      dialer,
+		connections:  make(map[string]*utlsConn),
+		pending:      make(map[string]*sync.Cond),
+		dialer:       dialer,
+		sessionCache: newUTLSSessionCache(),
 	}
 }
 
@@ -354,10 +358,10 @@ func (t *utlsRoundTripper) createConnection(host, addr string) (*http2.ClientCon
 		return nil, fmt.Errorf("TCP 连接失败: %w", err)
 	}
 
-	// 2. 配置 TLS（共享会话缓存，握手走 resumption 降低重连成本）
+	// 2. 配置 TLS（实例的会话缓存，重连握手走 resumption 降低成本）
 	tlsConfig := &utls.Config{
 		ServerName:         host,
-		ClientSessionCache: utlsSessionCache,
+		ClientSessionCache: t.sessionCache,
 	}
 
 	// 3. 使用 utls 握手（Chrome 指纹）

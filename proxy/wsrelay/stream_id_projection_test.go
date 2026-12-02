@@ -83,7 +83,7 @@ func TestWebsocketNamedLaneProjectionPreservesLocalIsolation(t *testing.T) {
 			if gjson.GetBytes(frame, "input.0.stream_id").String() != "nested-input" || gjson.GetBytes(frame, "tools.0.parameters.properties.stream_id.type").String() != "string" {
 				t.Fatalf("nested application/schema stream_id was removed: %s", frame)
 			}
-			if gjson.GetBytes(frame, "type").String() != "response.create" || !gjson.GetBytes(frame, "stream").Bool() || gjson.GetBytes(frame, "prompt_cache_key").String() != session {
+			if gjson.GetBytes(frame, "type").String() != "response.create" || !gjson.GetBytes(frame, "stream").Bool() || gjson.GetBytes(frame, "prompt_cache_key").String() != proxy.ScopeCodexSessionIDForAccount(account, session) {
 				t.Fatalf("projection changed the response envelope or session cache: %s", frame)
 			}
 		case <-ctx.Done():

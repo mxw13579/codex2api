@@ -112,6 +112,8 @@ Codex2API 采用三层配置架构：
 | `CODEX_PROXY_URL` | 否 | - | 全局代理 URL，适用于需要为所有 Codex 上游请求统一配置代理的场景 |
 | `USE_WEBSOCKET` | 否 | `false` | 旧版开关；未设置 `CODEX_UPSTREAM_TRANSPORT` 时，`true` 等价于 `CODEX_UPSTREAM_TRANSPORT=ws` |
 | `CODEX_TRANSPORT_MODE` | 否 | `standard` | Codex HTTP transport：默认标准 Go TLS；`utls_chrome` 可回滚旧 Chrome uTLS 行为 |
+| `CODEX_TLS_SESSION_CACHE_SCOPE` | 否 | `transport` | TLS 会话缓存范围：`transport` 每个 transport 实例一个缓存（只在同账号、同代理、同用途内会话恢复）；`global` 回到全进程共用。非法值拒绝启动，生效值见 `/health`。详见 `docs/CODEX_OFFICIAL_REQUESTS.md` |
+| `CODEX_SUBSCRIPTION_WEB_SYNC` | 否 | `off` | 网页端订阅端点 `/backend-api/subscriptions` 的自动同步：`off` 不在 wham 成功后 / 陈旧到期清理后自动发；`on` 回到旧行为。手动刷新订阅不受影响。非法值拒绝启动，生效值见 `/health` |
 | `CODEX_WS_SEND_USER_AGENT` | 否 | `true` | WS 握手是否发送 Codex `User-Agent`/`Version`；设为 `false` 可关闭 |
 | `CODEX_WS_USAGE_FRAME_PERSIST_SECONDS` | 否 | `30` | WS 逐帧用量快照落库的最小间隔（秒），正整数，重启生效。内存快照每帧更新；落库由每账号合并的异步 worker 执行，不阻塞上游响应流；跨自动暂停阈值、5pp 变化或 100% 时仍强制落库。大号池可按数据库承压调大 |
 | `CODEX_WS_USAGE_FRAME_INGEST` | 否 | `true` | 是否消费 WS 上游每轮及终态后连接级 `codex.rate_limits` / `codex.response.metadata` 配额帧；设为 `false` 时回退到 WHAM 探针与 HTTP 响应头，重启生效 |

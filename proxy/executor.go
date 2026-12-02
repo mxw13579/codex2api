@@ -259,8 +259,10 @@ func recyclePooledClientForAccount(account *auth.Account) {
 	recyclePooledClient(account, proxyURL)
 }
 
-// codexTLSSessionCache 在所有标准 transport 间共享 TLS 会话缓存，
-// 让重连(连接池 TTL 淘汰或 30s 空闲关闭后)走 TLS resumption(1-RTT)，降低重连握手成本。
+// codexTLSSessionCache 是 CODEX_TLS_SESSION_CACHE_SCOPE=global（旧行为）时所有标准
+// transport 共用的 TLS 会话缓存。默认（transport）下每个 transport 用自己的缓存
+// （见 newCodexStandardTLSSessionCache），重连仍在同一 transport 内走 TLS resumption，
+// 但不同账号 / 出口的 transport 之间不再互相出示会话票据。
 var codexTLSSessionCache = tls.NewLRUClientSessionCache(256)
 
 func newCodexStandardTransport(proxyURL string) http.RoundTripper {
@@ -273,7 +275,7 @@ func newCodexStandardTransport(proxyURL string) http.RoundTripper {
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
-	transport.TLSClientConfig.ClientSessionCache = codexTLSSessionCache
+	transport.TLSClientConfig.ClientSessionCache = newCodexStandardTLSSessionCache()
 	baseDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport.DialContext = baseDialer.DialContext
 	if err := auth.ConfigureTransportProxy(transport, proxyURL, baseDialer); err != nil {
@@ -543,7 +545,9 @@ func IsolateCodexSessionID(apiKeyID int64, raw string) string {
 	if raw == "" || apiKeyID <= 0 {
 		return raw
 	}
-	return deriveCodexIdentityUUIDv7(fmt.Sprintf("api-key:%d:%s", apiKeyID, raw), raw)
+	// 拿不到账号：anchorMilli 传 0。非 v7 原值得到旧占位时间戳，随后在出站边界
+	// 由 ScopeCodexSessionIDForAccount 换成按账号锚定的时间。
+	return deriveCodexIdentityUUIDv7(fmt.Sprintf("api-key:%d:%s", apiKeyID, raw), raw, 0)
 }
 
 // resolveUpstreamSessionID 决定传给上游的会话/缓存身份键。
@@ -629,10 +633,13 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	// 指纹收敛在 WS/HTTP 分叉前统一改写请求体，两条上游路径共享结果；请求头侧的
 	// 收敛（ApplyCodexFingerprintHeaders）从同一份「账号 + 下游头」推导，取值一致。
+	rawHeaders, rawBody := headers, requestBody
 	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
+	// 客户端缓存键 == 客户端会话标识时，出站缓存键取收敛后的 session-id（只用于出站取值）。
+	alignedCacheKey := codexSessionAlignedCacheKey(account, rawHeaders, rawBody, headers)
 	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
 	observeCodexTurnScope(account, requestBody, headers)
-	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers)
+	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers, apiKey)
 	// 账号绑定时区：改写 environment_context 的时区/日期，与指纹收敛一样在分叉前统一处理。
 	requestBody = ApplyCodexTimezoneToBody(requestBody, account, time.Now())
 	// Codex multi-agent v2 兼容层：仅在调用方显式安装状态、部署方开启开关、
@@ -732,7 +739,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 			return nil, err
 		}
 		recordTrace := beginUpstreamTrace(ctx, account, traceProxy, true)
-		resp, err := WebsocketExecuteFunc(ctx, account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers, poolRouteKey)
+		resp, err := WebsocketExecuteFunc(withCodexAlignedCacheKey(ctx, alignedCacheKey), account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers, poolRouteKey)
 		recordTrace(resp)
 		return resp, err
 	}
@@ -797,6 +804,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	cacheKey := existingCacheKey
 	if sessionID != "" {
 		cacheKey = sessionID
+	}
+	// 出站边界：缓存键与回落到它的会话头按上游账号再派生一次，同一下游会话换号后
+	// 上游看到的值不同。本地键（粘性、连接池）此前已用原值算好，不受影响。
+	// 客户端缓存键就是它的会话标识时，改取收敛后的 session-id，保持两者相等。
+	if cacheKey != "" {
+		cacheKey = outboundCodexCacheKey(account, cacheKey, sessionID, alignedCacheKey)
 		requestBody = jsonbody.SetString(requestBody, "prompt_cache_key", cacheKey)
 	}
 
@@ -1331,15 +1344,21 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	// 真实标识，上游看到「头说设备 A、体说设备 B」这种真实客户端不会有的矛盾。
 	// 必须用 prepareCodexResponsesLiteTransport 之后的 headers（它可能返回克隆），
 	// 与下方 applyCodexRequestHeaders 取同一份下游头，两处推导结果才一致。
+	rawHeaders, rawBody := headers, requestBody
 	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
+	alignedCacheKey := codexSessionAlignedCacheKey(account, rawHeaders, rawBody, headers)
 	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
 	observeCodexTurnScope(account, requestBody, headers)
-	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers)
+	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers, apiKey)
 	requestBody = ApplyCodexTimezoneToBody(requestBody, account, time.Now())
 	existingCacheKey := strings.TrimSpace(gjson.GetBytes(requestBody, "prompt_cache_key").String())
 	cacheKey := existingCacheKey
 	if sessionID != "" {
 		cacheKey = sessionID
+	}
+	// 出站边界：与 ExecuteRequest 相同，按上游账号再派生一次（或与会话标识对齐）。
+	if cacheKey != "" {
+		cacheKey = outboundCodexCacheKey(account, cacheKey, sessionID, alignedCacheKey)
 		requestBody = jsonbody.SetString(requestBody, "prompt_cache_key", cacheKey)
 	}
 
@@ -1499,7 +1518,7 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 	}
 	// 指纹收敛必须在白名单透传之后（覆盖客户端原值）、账号自定义头之前（运维显式
 	// 配置保持最终优先）。off 档为空操作。
-	ApplyCodexFingerprintHeaders(req.Header, account, downstreamHeaders)
+	ApplyCodexFingerprintHeaders(req.Header, account, downstreamHeaders, apiKey)
 	if accountID != "" {
 		req.Header.Set("Chatgpt-Account-Id", accountID)
 	}

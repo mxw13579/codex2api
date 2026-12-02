@@ -85,7 +85,7 @@ func (h *Handler) applyLiveUpstreamHeaders(req *http.Request, input liveUpstream
 		req.Header.Set("chatgpt-account-id", accountID)
 	}
 	applyCodexAllowedForwardHeaders(req, input.Downstream)
-	ApplyCodexFingerprintHeaders(req.Header, input.Account, input.Downstream)
+	ApplyCodexFingerprintHeaders(req.Header, input.Account, input.Downstream, input.APIKey)
 	applyAccountCustomHeaders(req, input.Account)
 	if input.Identity != nil {
 		input.Identity.apply(req.Header)

@@ -60,7 +60,7 @@ func TestOfficialWireReusableWebsocket(t *testing.T) {
 	for i, thread := range []string{"root", "child", "root"} {
 		original := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":"test","prompt_cache_key":"private-cache","client_metadata":{"x-codex-installation-id":"caller-device","x-codex-turn-state":"frame-routing-state","session_id":"root","thread_id":%q}}`, thread))
 		headers := proxy.PrepareCodexFingerprintHeaders(account, nil, original)
-		body := proxy.ApplyCodexFingerprintToBody(original, account, headers)
+		body := proxy.ApplyCodexFingerprintToBody(original, account, headers, "")
 		response, err := executor.ExecuteRequestViaWebsocket(ctx, account, body, fmt.Sprintf("stateless-fixture-%d", i), "", "fixture-key", nil, headers, "fixture-key-pool")
 		if err != nil {
 			t.Fatal(err)
@@ -86,7 +86,7 @@ func TestOfficialWireReusableWebsocket(t *testing.T) {
 				t.Fatalf("frame identity differs from its frozen handshake: session=%s thread=%s want=(%s,%s) body=%s",
 					frame.headers.Get("Session-Id"), frame.headers.Get("Thread-Id"), session, mappedThread, frame.body)
 			}
-			if gjson.GetBytes(frame.body, "prompt_cache_key").String() != "private-cache" {
+			if gjson.GetBytes(frame.body, "prompt_cache_key").String() != proxy.ScopeCodexSessionIDForAccount(account, "private-cache") {
 				t.Fatal("cache partition changed")
 			}
 		case <-ctx.Done():

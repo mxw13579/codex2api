@@ -67,6 +67,18 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("Codex identity UUIDv7 time cutoff: %d (0 = legacy)", proxy.CodexIdentityV2FromUnixMilli())
+	if err := proxy.ConfigureCodexInstallationIDScopeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex installation ID scope: %s (account_source = default | key_account_source | account; single_machine_multi_window only)", proxy.CodexInstallationIDScope())
+	if err := proxy.ConfigureCodexTLSSessionCacheScopeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex TLS session cache scope: %s (transport | global)", proxy.CodexTLSSessionCacheScope())
+	if err := proxy.ConfigureCodexSubscriptionWebSyncFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex subscription web sync (automatic): %s (off | on; manual sync unaffected)", proxy.CodexSubscriptionWebSync())
 	if err := proxy.ValidateCodexInstallationPins(); err != nil {
 		log.Fatal(err)
 	}

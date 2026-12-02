@@ -69,7 +69,7 @@ func TestOfficialWireWebsocketLoginIsolation(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			original := []byte(fmt.Sprintf(`{"model":"gpt-6-luna","input":"test","client_metadata":{"x-codex-installation-id":%q,"session_id":%q,"thread_id":%q}}`, caller, caller, caller))
 			headers := proxy.PrepareCodexFingerprintHeaders(account, nil, original)
-			body := proxy.ApplyCodexFingerprintToBody(original, account, headers)
+			body := proxy.ApplyCodexFingerprintToBody(original, account, headers, "")
 			resp, err := executor.ExecuteRequestViaWebsocket(ctx, account, body, fmt.Sprintf("login-isolation-%d-%s", id, caller), "", caller, nil, headers, caller)
 			if err != nil {
 				cancel()

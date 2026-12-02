@@ -14,28 +14,30 @@ import (
 // singleMachineIdentity deliberately uses one namespace for thread references:
 // a child's parent_thread_id must equal the parent's rewritten thread_id.
 // It is independent of request timing, account token refreshes and concurrency.
-func singleMachineIdentity(accountID int64, original string) string {
+//
+// anchorMilli 是账号入池时间（毫秒），原值不是近期 UUIDv7 时用作时间戳锚点。
+func singleMachineIdentity(accountID, anchorMilli int64, original string) string {
 	if original == "" {
 		return ""
 	}
 	seed := fmt.Sprintf("codex2api:single-machine-identity:v1:%d:%s", accountID, original)
-	return deriveCodexIdentityUUIDv7(seed, original)
+	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
 }
 
 func convergeFingerprintLineageValue(ids *codexFingerprintIDs, key, original string) string {
 	if ids.mode == auth.CodexFingerprintModeSingleMachineMultiWindow {
 		if key != "context_window_id" {
-			return singleMachineIdentity(ids.accountID, original)
+			return singleMachineIdentity(ids.accountID, ids.anchorMilli, original)
 		}
 		seed := fmt.Sprintf("codex2api:codex-lineage:v1:%s:%d:%s", key, ids.accountID, original)
-		return deriveCodexIdentityUUIDv7(seed, original)
+		return deriveCodexIdentityUUIDv7(seed, original, ids.anchorMilli)
 	}
-	return convergeCodexLineageValue(ids.accountID, key, original)
+	return convergeCodexLineageValue(ids.accountID, ids.anchorMilli, key, original)
 }
 
 func convergeFingerprintLineageMetadata(raw string, ids *codexFingerprintIDs) (string, bool) {
 	if ids.mode != auth.CodexFingerprintModeSingleMachineMultiWindow {
-		return convergeCodexLineageMetadata(raw, ids.accountID)
+		return convergeCodexLineageMetadata(raw, ids.accountID, ids.anchorMilli)
 	}
 	changed := false
 	for _, key := range codexLineageMetadataPaths {

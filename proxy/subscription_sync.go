@@ -427,8 +427,14 @@ func SyncSubscriptionExpiry(ctx context.Context, store *auth.Store, account *aut
 // MaybeSyncSubscriptionExpiry 按需从网页端同步权威订阅到期时间（best-effort）：
 // 仅付费套餐且到期时间未知/临近/已过时才发起，带节流；失败只记日志不影响调用方。
 // 返回是否更新了到期时间。
+//
+// 这是自动触发点：CODEX_SUBSCRIPTION_WEB_SYNC=off（默认）时直接返回，不发请求、
+// 不记录尝试时间、不改订阅元数据。
 func MaybeSyncSubscriptionExpiry(ctx context.Context, store *auth.Store, account *auth.Account, proxyURL string) bool {
 	if store == nil || account == nil {
+		return false
+	}
+	if !codexSubscriptionAutoSyncEnabled() {
 		return false
 	}
 	if !account.NeedsSubscriptionExpiryProbe(time.Now(), subscriptionProbeMinInterval) {
@@ -439,9 +445,13 @@ func MaybeSyncSubscriptionExpiry(ctx context.Context, store *auth.Store, account
 
 // 陈旧到期时间被清理（推断已续费）后立即发起一次权威同步，把 pending 尽快落成
 // confirmed。异步执行；同一账号在途时不重复发起。
+// 这是自动触发点：CODEX_SUBSCRIPTION_WEB_SYNC=off（默认）时不发起。
 func init() {
 	auth.OnStaleSubscriptionCleared = func(store *auth.Store, account *auth.Account) {
 		if store == nil || account == nil {
+			return
+		}
+		if !codexSubscriptionAutoSyncEnabled() {
 			return
 		}
 		// 测试进程里没有替换订阅端点时不要真去打 chatgpt.com。

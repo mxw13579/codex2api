@@ -119,12 +119,12 @@ func scopeConverge(t *testing.T, account *auth.Account, downstream http.Header, 
 	outbound := http.Header{}
 	outbound.Set(codexTurnMetadataHeader, downstream.Get(codexTurnMetadataHeader))
 	before := downstream.Get(codexTurnMetadataHeader)
-	ApplyCodexFingerprintHeaders(outbound, account, downstream)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 	if downstream.Get(codexTurnMetadataHeader) != before {
 		t.Fatal("downstream headers must not be modified")
 	}
 	input := append([]byte(nil), body...)
-	out := ApplyCodexFingerprintToBody(input, account, downstream)
+	out := ApplyCodexFingerprintToBody(input, account, downstream, "")
 	if !bytes.Equal(input, body) {
 		t.Fatal("input body slice was mutated")
 	}
@@ -315,7 +315,7 @@ func TestTelemetryProfileReportsOutboundTurnIDs(t *testing.T) {
 			}
 
 			headerOnly := []byte(`{"model":"gpt-5.5","client_metadata":{"session_id":"sess-scope"}}`)
-			fallback := buildCodexTelemetryProfile(client, codexTelemetryRequest{account: account, body: ApplyCodexFingerprintToBody(headerOnly, account, downstream), headers: downstream})
+			fallback := buildCodexTelemetryProfile(client, codexTelemetryRequest{account: account, body: ApplyCodexFingerprintToBody(headerOnly, account, downstream, ""), headers: downstream})
 			if fallback.turnID != wantTurn || fallback.rootTurnID != wantRoot {
 				t.Fatalf("header fallback: turn=%s root=%s, want %s %s", fallback.turnID, fallback.rootTurnID, wantTurn, wantRoot)
 			}
@@ -577,7 +577,7 @@ func TestTurnScopeExecuteRequestWebsocketStub(t *testing.T) {
 				h := http.Header{}
 				h.Set(codexTurnMetadataHeader, headers.Get(codexTurnMetadataHeader))
 				ApplyCodexTurnIDHeaderOverride(ctx, h)
-				ApplyCodexFingerprintHeaders(h, a, headers)
+				ApplyCodexFingerprintHeaders(h, a, headers, "")
 				handshake = h.Get(codexTurnMetadataHeader)
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
 			}
