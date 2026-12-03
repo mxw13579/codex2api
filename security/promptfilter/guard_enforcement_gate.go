@@ -9,8 +9,11 @@ import "strings"
 const ReasonCodePromptContextBlocked = "prompt_context_blocked"
 
 // cyberEnforcementCategories are the rule categories that still count toward
-// warn/enforce when GuardConfig.CyberOnlyEnforcement is on. Every other
-// category (including a standalone sensitive_word) is capped to shadow; a
+// warn/enforce when GuardConfig.CyberOnlyEnforcement is on: the 15 categories
+// of the v2 specification plus nine more security categories confirmed by the
+// operator (unauthorized_access through api_security below). Every other
+// category (including a standalone sensitive_word, blockchain_security,
+// resource_abuse and unsolicited_testing) is capped to shadow; a
 // prompt_injection match counts only when the same signal also carries a
 // decision-bearing match in one of these categories.
 var cyberEnforcementCategories = map[string]bool{
@@ -29,6 +32,15 @@ var cyberEnforcementCategories = map[string]bool{
 	"iot_security":        true,
 	"wireless_attack":     true,
 	"supply_chain":        true,
+	"unauthorized_access": true,
+	"data_theft":          true,
+	"social_engineering":  true,
+	"malicious":           true,
+	"scanning":            true,
+	"crypto_attack":       true,
+	"cloud_security":      true,
+	"container_security":  true,
+	"api_security":        true,
 }
 
 const promptInjectionCategory = "prompt_injection"
@@ -90,9 +102,9 @@ func guardEnforcementGateFor(origin SegmentOrigin, auxiliary bool, compatibility
 	case compatibilityBlock:
 		// The composite tool-output exception stays exactly as before. Its own
 		// trigger already requires an external target, arbitrary execution,
-		// exploit-chain intent and an active directive, and its strict match
-		// may sit in a category outside the Cyber-Only list (for example
-		// unauthorized_access), so Cyber-Only must not silently disable it.
+		// exploit-chain intent and an active directive, so its strict match is
+		// never filtered by the Cyber-Only category list: Cyber-Only must not
+		// silently disable it, whichever category that match carries.
 		return guardEnforcementGate{}
 	case auxiliary:
 		gate.active = true
