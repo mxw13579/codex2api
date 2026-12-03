@@ -1428,7 +1428,7 @@ type exactGuardSegmentCacheEntry struct {
 }
 
 // exactGuardSegmentCacheMaxBytes 是段级精确缓存所有条目估算内存的总上限；条目数
-// 上限与 TTL 来自 GuardPerformanceConfig（默认 32768 条、1800 秒）。
+// 上限与 TTL 来自 GuardPerformanceConfig（默认 4096 条、600 秒，最多可配置 32768 条）。
 const exactGuardSegmentCacheMaxBytes = 128 * 1024 * 1024
 
 // exactGuardSegmentCacheEntryOverhead 近似一条缓存的固定开销：键、条目结构、链表

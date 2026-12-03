@@ -176,13 +176,22 @@ func TestExactSegmentCacheEnforcesByteLimit(t *testing.T) {
 	}
 }
 
+// The serialized defaults stay at 4096 entries / 600 seconds so that the NewAPI
+// rule_version of default-based configurations matches d482b408; 32768 / 1800
+// is reached by explicit configuration and survives normalization.
 func TestDefaultExactSegmentCacheLimits(t *testing.T) {
 	performance := DefaultGuardConfig().Performance
-	if performance.ExactSegmentCacheEntries != 32768 || performance.ExactSegmentCacheTTLSeconds != 1800 {
-		t.Fatalf("default segment cache = %d entries / %ds, want 32768 / 1800s", performance.ExactSegmentCacheEntries, performance.ExactSegmentCacheTTLSeconds)
+	if performance.ExactSegmentCacheEntries != 4096 || performance.ExactSegmentCacheTTLSeconds != 600 {
+		t.Fatalf("default segment cache = %d entries / %ds, want 4096 / 600s", performance.ExactSegmentCacheEntries, performance.ExactSegmentCacheTTLSeconds)
 	}
-	if normalized := NormalizeGuardConfig(GuardConfig{}).Performance; normalized.ExactSegmentCacheEntries != 32768 || normalized.ExactSegmentCacheTTLSeconds != 1800 {
+	if normalized := NormalizeGuardConfig(GuardConfig{}).Performance; normalized.ExactSegmentCacheEntries != 4096 || normalized.ExactSegmentCacheTTLSeconds != 600 {
 		t.Fatalf("normalized empty segment cache = %d / %d", normalized.ExactSegmentCacheEntries, normalized.ExactSegmentCacheTTLSeconds)
+	}
+	explicit := DefaultGuardConfig()
+	explicit.Performance.ExactSegmentCacheEntries = 32768
+	explicit.Performance.ExactSegmentCacheTTLSeconds = 1800
+	if normalized := NormalizeGuardConfig(explicit).Performance; normalized.ExactSegmentCacheEntries != 32768 || normalized.ExactSegmentCacheTTLSeconds != 1800 {
+		t.Fatalf("explicit 32768 / 1800 segment cache normalized to %d / %d", normalized.ExactSegmentCacheEntries, normalized.ExactSegmentCacheTTLSeconds)
 	}
 	if exactGuardSegmentCacheMaxBytes != 128*1024*1024 {
 		t.Fatalf("segment cache byte limit = %d", exactGuardSegmentCacheMaxBytes)

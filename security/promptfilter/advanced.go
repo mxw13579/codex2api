@@ -486,9 +486,13 @@ func DefaultGuardConfig() GuardConfig {
 		DefaultProfile:   GuardProfileBalanced,
 		ProviderProfiles: map[string]string{},
 		Performance: GuardPerformanceConfig{
-			ExactSegmentCacheEnabled:    true,
-			ExactSegmentCacheEntries:    32768,
-			ExactSegmentCacheTTLSeconds: 1800,
+			ExactSegmentCacheEnabled: true,
+			// 段缓存默认值保持 4096 条 / 600 秒：这两个字段参与 MarshalAdvancedConfig，
+			// 进而决定 NewAPI 决策的 rule_version / decision_id / 签名，改默认值会让
+			// 依赖默认值的配置与旧版本不一致。线上需要更大的缓存时显式配置
+			// exact_segment_cache_entries=32768、exact_segment_cache_ttl_seconds=1800。
+			ExactSegmentCacheEntries:    4096,
+			ExactSegmentCacheTTLSeconds: 600,
 			// Compatibility defaults intentionally mirror the pre-budget
 			// MaxTextLength behavior. Fresh installs and the explicit recommended
 			// preset use the tighter, source-specific values above.
