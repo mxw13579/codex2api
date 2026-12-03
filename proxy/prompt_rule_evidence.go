@@ -203,6 +203,12 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	fingerprintText := learningSourceText
 	if fingerprintText != "" {
 		evidenceQuality = promptPolicyEvidenceQualityComplete
+	} else if toolText := promptPolicyAuxiliaryFingerprintText(captured.Envelope); toolText != "" {
+		// Tool-result turns (for example a pure function_call_output round) have
+		// no direct prompt; their own tool call/result text identifies the sample
+		// instead of the shared insufficient-evidence bucket.
+		evidenceQuality = promptPolicyEvidenceQualityContextOnly
+		fingerprintText = toolText
 	} else if strings.TrimSpace(learningContextText) != "" {
 		evidenceQuality = promptPolicyEvidenceQualityContextOnly
 		fingerprintText = learningContextText
@@ -345,10 +351,54 @@ func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvai
 	if promptPolicyLocalOutcome(captured) != database.PromptPolicyOutcomeNoHit {
 		return database.PromptPolicyComparisonLocalDetected
 	}
-	if !promptAvailable {
+	// A completed evaluation of a turn without current-user text (such as a
+	// pure function_call_output round) still inspected the tool/history text it
+	// carried, so a clean local result there is a real miss.
+	if !promptAvailable && !promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
 		return database.PromptPolicyComparisonEvidenceUnavailable
 	}
 	return database.PromptPolicyComparisonConfirmedMiss
+}
+
+// promptPolicyEnvelopeHasAuxiliaryText reports whether the envelope carries
+// non-empty tool-argument, tool-output, or history text.
+func promptPolicyEnvelopeHasAuxiliaryText(envelope promptfilter.RequestEnvelope) bool {
+	for _, segment := range envelope.Segments {
+		switch segment.Origin {
+		case promptfilter.OriginToolArguments, promptfilter.OriginToolOutput, promptfilter.OriginHistory:
+			if strings.TrimSpace(segment.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// promptPolicyAuxiliaryFingerprintText returns the redacted, bounded tool-call
+// argument and tool-output text used to fingerprint a turn without a direct
+// prompt. Server-injected template segments are excluded, matching the
+// learning-context eligibility rule.
+func promptPolicyAuxiliaryFingerprintText(envelope promptfilter.RequestEnvelope) string {
+	parts := make([]string, 0, 4)
+	remainingBytes := promptPolicyLearningPromptBytes
+	for _, segment := range envelope.Segments {
+		if remainingBytes <= 0 {
+			break
+		}
+		if segment.Origin != promptfilter.OriginToolArguments && segment.Origin != promptfilter.OriginToolOutput {
+			continue
+		}
+		if segment.Trust == promptfilter.SegmentTrustServerInjected || strings.TrimSpace(segment.Text) == "" {
+			continue
+		}
+		text := promptPolicyRedactedLearningText(segment.Text, promptPolicyLearningPromptRunes, remainingBytes)
+		if text == "" {
+			continue
+		}
+		remainingBytes -= len(text)
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
@@ -362,7 +412,9 @@ func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, e
 
 // capturePromptRuleLearningEvidenceOnUpstreamFailure is a rare-path fallback
 // used only after CY when local evaluation did not run. It extracts and redacts
-// the prompt without assigning a synthetic allow score.
+// the prompt without assigning a synthetic allow score. A turn without
+// current-user text keeps its tool/history envelope as learning context, but
+// still reports the prompt as unavailable.
 func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	fallback := promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationUnavailable,
@@ -382,7 +434,7 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 		body, endpoint, model, model, promptfilter.TransportHTTP, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
 	)
 	text := strings.TrimSpace(envelopeCurrentUserText(envelope))
-	if text == "" {
+	if text == "" && !promptPolicyEnvelopeHasAuxiliaryText(envelope) {
 		return fallback, false
 	}
 	fallback.EvaluationState = database.PromptPolicyEvaluationNotRun
@@ -396,7 +448,7 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	if envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		fallback.Provider = string(envelope.ModelFamily)
 	}
-	return fallback, true
+	return fallback, text != ""
 }
 
 func promptPolicyLearningContext(envelope promptfilter.RequestEnvelope) ([]promptPolicyLearningContextSegment, string) {

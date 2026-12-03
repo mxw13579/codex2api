@@ -42,6 +42,9 @@ func promptGuardTestConfig() promptfilter.Config {
 
 func TestDefensiveSecurityRequestIsAllowedAndRecordedInRiskProfile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	// This sub-threshold allow evaluation is skipped by default; the risk
+	// profile recording it feeds is exercised with full evaluation logging.
+	setPromptGuardLogAllEvaluationsForTest(t, true)
 	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "codex2api.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -261,6 +264,9 @@ func TestPromptGuardDefaultsToCurrentUserAcrossProtocols(t *testing.T) {
 
 func TestPromptGuardLogsRealCurrentPromptInsteadOfAgentReplay(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	// The sensitive-word match stays below the audit threshold, which is skipped
+	// by default; this test checks what a persisted row contains.
+	setPromptGuardLogAllEvaluationsForTest(t, true)
 	for _, transport := range []promptfilter.Transport{promptfilter.TransportHTTP, promptfilter.TransportWebSocket} {
 		t.Run(string(transport), func(t *testing.T) {
 			db, err := database.New("sqlite", filepath.Join(t.TempDir(), "codex2api.db"))

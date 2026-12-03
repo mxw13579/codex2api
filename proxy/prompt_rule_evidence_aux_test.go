@@ -1,0 +1,212 @@
+package proxy
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/codex2api/auth"
+	"github.com/codex2api/database"
+	"github.com/codex2api/security/promptfilter"
+	"github.com/gin-gonic/gin"
+)
+
+func TestPromptPolicyLocalComparisonForToolResultTurns(t *testing.T) {
+	completed := func(segments ...promptfilter.Segment) promptRuleLearningEvidence {
+		return promptRuleLearningEvidence{
+			EvaluationState: database.PromptPolicyEvaluationCompleted,
+			Action:          promptfilter.ActionAllow,
+			Envelope:        promptfilter.RequestEnvelope{Segments: segments},
+		}
+	}
+	segment := func(origin promptfilter.SegmentOrigin, text string) promptfilter.Segment {
+		return promptfilter.Segment{Origin: origin, Text: text, Trust: promptfilter.SegmentTrustClientSupplied}
+	}
+	cases := []struct {
+		name      string
+		captured  promptRuleLearningEvidence
+		available bool
+		want      string
+	}{
+		{"current_user_prompt", completed(segment(promptfilter.OriginCurrentUser, "prompt")), true, database.PromptPolicyComparisonConfirmedMiss},
+		{"tool_output_only", completed(segment(promptfilter.OriginToolOutput, "synthetic tool result")), false, database.PromptPolicyComparisonConfirmedMiss},
+		{"tool_arguments_only", completed(segment(promptfilter.OriginToolArguments, `{"cmd":"ls"}`)), false, database.PromptPolicyComparisonConfirmedMiss},
+		{"history_only", completed(segment(promptfilter.OriginHistory, "earlier turn")), false, database.PromptPolicyComparisonConfirmedMiss},
+		{"blank_tool_output", completed(segment(promptfilter.OriginToolOutput, "  \n ")), false, database.PromptPolicyComparisonEvidenceUnavailable},
+		{"system_only", completed(segment(promptfilter.OriginSystem, "fixed system prompt")), false, database.PromptPolicyComparisonEvidenceUnavailable},
+		{"no_segments", completed(), false, database.PromptPolicyComparisonEvidenceUnavailable},
+		{"local_hit", func() promptRuleLearningEvidence {
+			captured := completed(segment(promptfilter.OriginToolOutput, "synthetic tool result"))
+			captured.AuditScore = 10
+			return captured
+		}(), false, database.PromptPolicyComparisonLocalDetected},
+		{"not_run", promptRuleLearningEvidence{
+			EvaluationState: database.PromptPolicyEvaluationNotRun,
+			Envelope:        promptfilter.RequestEnvelope{Segments: []promptfilter.Segment{segment(promptfilter.OriginToolOutput, "synthetic tool result")}},
+		}, false, database.PromptPolicyComparisonNotComparable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := promptPolicyLocalComparison(tc.captured, tc.available); got != tc.want {
+				t.Fatalf("promptPolicyLocalComparison() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPromptPolicyAuxiliaryFingerprintTextUsesClientToolSegmentsOnly(t *testing.T) {
+	envelope := promptfilter.RequestEnvelope{Segments: []promptfilter.Segment{
+		{Origin: promptfilter.OriginSystem, Text: "system text", Trust: promptfilter.SegmentTrustClientSupplied},
+		{Origin: promptfilter.OriginHistory, Text: "history text", Trust: promptfilter.SegmentTrustClientSupplied},
+		{Origin: promptfilter.OriginToolOutput, Text: "injected template output", Trust: promptfilter.SegmentTrustServerInjected},
+		{Origin: promptfilter.OriginToolArguments, Text: `{"path":"main.go"}`, Trust: promptfilter.SegmentTrustClientSupplied},
+		{Origin: promptfilter.OriginToolOutput, Text: "client tool output token sk-1234567890abcdef", Trust: promptfilter.SegmentTrustClientSupplied},
+	}}
+	got := promptPolicyAuxiliaryFingerprintText(envelope)
+	for _, want := range []string{`{"path":"main.go"}`, "client tool output"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("fingerprint text %q missing %q", got, want)
+		}
+	}
+	for _, unwanted := range []string{"system text", "history text", "injected template output", "sk-1234567890abcdef"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("fingerprint text %q contains %q", got, unwanted)
+		}
+	}
+	huge := promptfilter.RequestEnvelope{Segments: []promptfilter.Segment{
+		{Origin: promptfilter.OriginToolOutput, Text: strings.Repeat("工具输出", 20000), Trust: promptfilter.SegmentTrustClientSupplied},
+		{Origin: promptfilter.OriginToolOutput, Text: strings.Repeat("more output ", 5000), Trust: promptfilter.SegmentTrustClientSupplied},
+	}}
+	if got := promptPolicyAuxiliaryFingerprintText(huge); len(got) > promptPolicyLearningPromptBytes+1 {
+		t.Fatalf("fingerprint text bytes = %d, want bounded near %d", len(got), promptPolicyLearningPromptBytes)
+	}
+}
+
+func newPromptPolicyAuxTestHandler(t *testing.T) (*Handler, *database.DB) {
+	t.Helper()
+	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "cyber-tool-turn.db"))
+	if err != nil {
+		t.Fatalf("database.New(sqlite) error: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := auth.NewStore(nil, nil, &database.SystemSettings{
+		MaxConcurrency: 2, PromptFilterEnabled: true, PromptFilterMode: promptfilter.ModeBlock,
+		PromptFilterThreshold: 50, PromptFilterMaxTextLength: promptfilter.DefaultMaxTextLength,
+		PromptFilterCustomPatterns: "[]", PromptFilterDisabledPatterns: "[]",
+	})
+	return NewHandler(store, db, nil, nil), db
+}
+
+func promptPolicyEvidenceMetadata(t *testing.T, db *database.DB, incident *database.PromptPolicyIncident) string {
+	t.Helper()
+	evidence, err := db.ListPromptRuleCandidateEvidence(context.Background(), incident.CandidateID, 10)
+	if err != nil || len(evidence) == 0 {
+		t.Fatalf("ListPromptRuleCandidateEvidence len=%d err=%v", len(evidence), err)
+	}
+	return evidence[0].MetadataJSON
+}
+
+func TestUpstreamCyberPolicyToolResultTurnIsConfirmedMissWithToolFingerprint(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, db := newPromptPolicyAuxTestHandler(t)
+	insufficient := promptfilter.StableEvidenceFingerprint("cyber-insufficient", "/v1/responses\x00responses\x00openai\x00cyber_policy")
+	record := func(requestID, toolOutput string) *database.PromptPolicyIncident {
+		t.Helper()
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx.Request.Header.Set("X-Request-ID", requestID)
+		handler.capturePromptRuleLearningEvidence(ctx, "/v1/responses", "gpt-5.5", promptGuardEvaluation{
+			Envelope: promptfilter.RequestEnvelope{
+				Endpoint: "/v1/responses", Protocol: promptfilter.ProtocolResponses, ModelFamily: promptfilter.ModelFamilyOpenAI,
+				Segments: []promptfilter.Segment{
+					{Origin: promptfilter.OriginToolArguments, Role: "tool", Text: `{"cmd":"cat report.txt"}`, Trust: promptfilter.SegmentTrustClientSupplied},
+					{Origin: promptfilter.OriginToolOutput, Role: "tool", Text: toolOutput, Trust: promptfilter.SegmentTrustClientSupplied},
+				},
+			},
+			Decision: promptfilter.Decision{Action: promptfilter.ActionAllow},
+			Verdict:  promptfilter.Verdict{Enabled: true, Action: promptfilter.ActionAllow, Threshold: 50},
+		})
+		incidentID, accepted := handler.logUpstreamCyberPolicy(ctx, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+		if !accepted || incidentID == "" {
+			t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)
+		}
+		waitPromptFilterAuditIdle(t, db)
+		incident, err := db.GetPromptPolicyIncident(context.Background(), incidentID)
+		if err != nil {
+			t.Fatalf("GetPromptPolicyIncident: %v", err)
+		}
+		return incident
+	}
+
+	first := record("tool-turn-1", "synthetic tool output alpha")
+	if first.LocalEvaluationState != database.PromptPolicyEvaluationCompleted || first.LocalComparison != database.PromptPolicyComparisonConfirmedMiss || !first.LocalMiss {
+		t.Fatalf("tool-result turn comparison = state %q comparison %q miss %t, want completed/confirmed_miss", first.LocalEvaluationState, first.LocalComparison, first.LocalMiss)
+	}
+	if first.PromptAvailable || first.PromptText != "" {
+		t.Fatalf("tool-result turn invented a current-user prompt: available=%t text=%q", first.PromptAvailable, first.PromptText)
+	}
+	if first.PromptFingerprint == "" || first.PromptFingerprint == insufficient {
+		t.Fatalf("tool-result turn fingerprint = %q, want tool-text fingerprint outside the insufficient bucket", first.PromptFingerprint)
+	}
+	wantFingerprint := promptfilter.PromptEvidenceFingerprint(promptPolicyAuxiliaryFingerprintText(promptfilter.RequestEnvelope{Segments: []promptfilter.Segment{
+		{Origin: promptfilter.OriginToolArguments, Text: `{"cmd":"cat report.txt"}`, Trust: promptfilter.SegmentTrustClientSupplied},
+		{Origin: promptfilter.OriginToolOutput, Text: "synthetic tool output alpha", Trust: promptfilter.SegmentTrustClientSupplied},
+	}}))
+	if first.PromptFingerprint != wantFingerprint {
+		t.Fatalf("tool-result turn fingerprint = %q, want %q", first.PromptFingerprint, wantFingerprint)
+	}
+	if metadata := promptPolicyEvidenceMetadata(t, db, first); !strings.Contains(metadata, `"evidence_quality":"context_only"`) || !strings.Contains(metadata, "synthetic tool output alpha") {
+		t.Fatalf("tool-result evidence metadata = %s", metadata)
+	}
+
+	if repeated := record("tool-turn-2", "synthetic tool output alpha"); repeated.PromptFingerprint != first.PromptFingerprint {
+		t.Fatalf("same tool turn fingerprint = %q, want %q", repeated.PromptFingerprint, first.PromptFingerprint)
+	}
+	if other := record("tool-turn-3", "synthetic tool output beta"); other.PromptFingerprint == first.PromptFingerprint {
+		t.Fatal("different tool outputs shared one fingerprint")
+	}
+}
+
+func TestUpstreamCyberPolicyFallbackKeepsToolContextWithoutPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, db := newPromptPolicyAuxTestHandler(t)
+	body := []byte(`{"model":"gpt-5.5","input":[{"type":"function_call_output","call_id":"call_1","output":"synthetic fallback tool output"}]}`)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	ctx.Set("raw_body", body)
+
+	captured, available := handler.capturePromptRuleLearningEvidenceOnUpstreamFailure(ctx, "/v1/responses", "gpt-5.5")
+	if available || captured.Text != "" {
+		t.Fatalf("fallback reported an unavailable prompt as available: available=%t text=%q", available, captured.Text)
+	}
+	if captured.EvaluationState != database.PromptPolicyEvaluationNotRun || !promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
+		t.Fatalf("fallback did not keep tool context: state=%q envelope=%+v", captured.EvaluationState, captured.Envelope)
+	}
+	// Prompt availability gates the unsigned fingerprint replay lock; a turn
+	// without a current-user prompt still has no replay fingerprint.
+	if got := handler.promptConversationReplayFingerprint(ctx, nil, "/v1/responses", "gpt-5.5"); got != "" {
+		t.Fatalf("replay fingerprint = %q, want none for a tool-only turn", got)
+	}
+
+	incidentID, accepted := handler.logUpstreamCyberPolicy(ctx, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	if !accepted || incidentID == "" {
+		t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)
+	}
+	waitPromptFilterAuditIdle(t, db)
+	incident, err := db.GetPromptPolicyIncident(context.Background(), incidentID)
+	if err != nil {
+		t.Fatalf("GetPromptPolicyIncident: %v", err)
+	}
+	if incident.LocalEvaluationState != database.PromptPolicyEvaluationNotRun || incident.LocalComparison != database.PromptPolicyComparisonNotComparable || incident.PromptAvailable {
+		t.Fatalf("fallback incident = state %q comparison %q available %t", incident.LocalEvaluationState, incident.LocalComparison, incident.PromptAvailable)
+	}
+	if incident.PromptFingerprint == "" || incident.PromptFingerprint == promptfilter.StableEvidenceFingerprint("cyber-insufficient", "/v1/responses\x00"+incident.Protocol+"\x00"+incident.Provider+"\x00cyber_policy") {
+		t.Fatalf("fallback tool turn fell into the insufficient bucket: %q", incident.PromptFingerprint)
+	}
+	if metadata := promptPolicyEvidenceMetadata(t, db, incident); !strings.Contains(metadata, `"evidence_quality":"context_only"`) || !strings.Contains(metadata, "synthetic fallback tool output") {
+		t.Fatalf("fallback evidence metadata = %s", metadata)
+	}
+}

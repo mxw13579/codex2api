@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -730,15 +729,15 @@ func (db *DB) InsertPromptFilterLog(ctx context.Context, input *PromptFilterLogI
 			NewAPIRequestID: input.NewAPIRequestID, NewAPIDecisionID: input.NewAPIDecisionID, SessionHash: input.SessionHash,
 			ClientIPHash: input.ClientIPHash,
 		}
-		signal, ok := promptRiskSignalForLog(logItem)
-		if !ok {
-			signal = promptRiskSignal{SourceType: promptRiskSourceLog, SourceID: strconv.FormatInt(id, 10), CreatedAt: createdAt}
-		}
-		signal.NewAPIUserName = input.NewAPIUserName
-		signal.NewAPIUserEmail = input.NewAPIUserEmail
-		signal.NewAPIUserGroup = input.NewAPIUserGroup
-		if err := insertPromptRiskSignal(ctx, tx, signal); err != nil {
-			return err
+		// A log without a risk signal produces no risk events or identity; only
+		// rows that carry a signal record a prompt_risk_event_sources entry.
+		if signal, ok := promptRiskSignalForLog(logItem); ok {
+			signal.NewAPIUserName = input.NewAPIUserName
+			signal.NewAPIUserEmail = input.NewAPIUserEmail
+			signal.NewAPIUserGroup = input.NewAPIUserGroup
+			if err := insertPromptRiskSignal(ctx, tx, signal); err != nil {
+				return err
+			}
 		}
 		if err := reconcileStoredPromptPolicyIncidentFromShadowTx(ctx, tx, input); err != nil {
 			return err

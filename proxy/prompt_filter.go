@@ -215,7 +215,24 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 			return
 		}
 	}
+	// Allowed evaluations without score, warn/block suggestion, or audit-level
+	// evidence are counted instead of persisted, and repeated auxiliary shadow
+	// hits are persisted once per session/origin/rule set within the TTL.
+	logAll := promptGuardLogAllEvaluations()
+	if !logAll && promptGuardEvaluationLogSkippable(source, verdict, decision) {
+		promptfilter.IncSkippedLog()
+		return
+	}
 	auditContext := h.capturePromptFilterAuditContext(c)
+	var shadowClaim promptGuardShadowLogClaim
+	if !logAll && promptGuardAuxiliaryShadowHit(source, verdict, decision) {
+		claim, admitted := claimPromptGuardShadowLog(auditContext.SessionHash, verdict, decision, time.Now())
+		if !admitted {
+			promptfilter.IncSkippedLog()
+			return
+		}
+		shadowClaim = claim
+	}
 	if verdict.Action == promptfilter.ActionBlock && decision != nil && auditContext.NewAPIPolicyStatus == "verified" {
 		if cached, exists := c.Get(newAPIPolicyMetaContextKey); exists {
 			if policyContext, ok := cached.(verifiedNewAPIPolicyContext); ok {
@@ -237,6 +254,7 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	}
 	input := h.buildPromptFilterLogInput(auditContext, endpoint, model, source, errorCode, verdict, decision, envelope, logMatches)
 	if input == nil {
+		shadowClaim.release()
 		return
 	}
 	priority := database.PromptFilterLogPriorityLow
@@ -246,7 +264,9 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	// Audit persistence must never delay account selection, upstream connect, or
 	// first-token forwarding. Saturation is observable through DB queue metrics
 	// and deliberately has no synchronous fallback.
-	_ = h.db.EnqueuePromptFilterLog(input, priority)
+	if !h.db.EnqueuePromptFilterLog(input, priority) {
+		shadowClaim.release()
+	}
 }
 
 type promptFilterAuditContext struct {
