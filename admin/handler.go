@@ -34,6 +34,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/bancapture"
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/internal/openaiidentity"
 	"github.com/codex2api/internal/version"
@@ -71,6 +72,7 @@ type Handler struct {
 
 	promptRequestRecording bool
 	promptTraceExporter    *promptTraceExporter
+	banCapture             *bancapture.Manager
 
 	codexUsageRefreshRunning atomic.Bool
 
@@ -1355,6 +1357,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/ops/errors", h.GetOpsErrorLogs)
 	api.GET("/ops/errors/export", h.ExportOpsErrorLogs)
 	api.GET("/ops/errors/summary", h.GetOpsErrorSummary)
+	h.registerBanCaptureRoutes(api)
 	api.GET("/settings", h.GetSettings)
 	api.PUT("/settings", h.UpdateSettings)
 	api.GET("/settings/codex-user-agent/catalog", h.GetCodexUserAgentCatalog)

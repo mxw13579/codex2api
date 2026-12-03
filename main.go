@@ -23,6 +23,7 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/config"
 	"github.com/codex2api/database"
+	"github.com/codex2api/internal/bancapture"
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/wsrelay"
@@ -597,6 +598,32 @@ func main() {
 	}
 	adminHandler.StartPromptIntelligence(backgroundCtx)
 	adminHandler.StartIntelligenceChecks(backgroundCtx, deviceCfg)
+
+	// 封号行车记录仪与定向抓包：每号默认保留最近 10 分钟 / 512MB 滚动窗口，
+	// 仅确认封号时固化落盘（普通 401 不落盘），归档默认 7 天自动销毁（后台可调）。
+	banCaptureCfg := bancapture.DefaultSettings()
+	{
+		bcCtx, bcCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if rawBC, bcErr := db.GetBanCaptureSettingsJSON(bcCtx); bcErr == nil && rawBC != "" {
+			if parsed, pErr := bancapture.ParseSettingsJSON(rawBC); pErr == nil {
+				banCaptureCfg = parsed
+			}
+		}
+		bcCancel()
+	}
+	banCaptureDir := bancapture.ResolveDefaultDir()
+	banCaptureMgr, bcInitErr := bancapture.NewManager(banCaptureDir, banCaptureCfg)
+	if bcInitErr != nil {
+		log.Printf("封号抓包器初始化失败（不影响主服务运行）: %v", bcInitErr)
+	} else {
+		proxy.SetBanCaptureManager(banCaptureMgr)
+		auth.SetDeactivatedWorkspaceObserver(proxy.NotifyBanCaptureFromWorkspaceDeactivation)
+		adminHandler.SetBanCaptureManager(banCaptureMgr)
+		banCaptureMgr.StartJanitor(backgroundCtx)
+		log.Printf("封号抓包器已就绪: dir=%s enabled=%v window=%dm per_account=%dMB retention=%dd",
+			banCaptureDir, banCaptureCfg.Enabled, banCaptureCfg.RollingWindowMinutes, banCaptureCfg.PerAccountMaxMB, banCaptureCfg.ArchiveRetentionDays)
+	}
+
 	adminHandler.RegisterRoutes(r)
 
 	// 管理后台前端静态文件
@@ -808,6 +835,11 @@ func main() {
 	// 所有请求入口和后台生产者停止后，再排空仍可能访问 Store、缓存或数据库的短任务。
 	if !db.DrainBackgroundTasks(2 * time.Second) {
 		log.Printf("部分后台任务未在关闭窗口内退出")
+	}
+	if banCaptureMgr != nil {
+		auth.SetDeactivatedWorkspaceObserver(nil)
+		proxy.SetBanCaptureManager(nil)
+		banCaptureMgr.Close()
 	}
 	proxy.CloseErrorLogger()
 	log.Println("已关闭")

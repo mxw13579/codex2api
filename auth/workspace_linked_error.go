@@ -10,6 +10,22 @@ import (
 
 const workspaceLinkedErrorDedupTTL = 60 * time.Second
 
+// DeactivatedWorkspaceObserver is notified whenever MarkDeactivatedWorkspace
+// marks a trigger account (and any same-workspace siblings) as deactivated.
+type DeactivatedWorkspaceObserver func(trigger *Account, linked []*Account, errorMsg string)
+
+var deactivatedWorkspaceObserver atomic.Pointer[DeactivatedWorkspaceObserver]
+
+// SetDeactivatedWorkspaceObserver installs an optional observer invoked on
+// confirmed workspace deactivation events (e.g., to freeze rolling ban captures).
+func SetDeactivatedWorkspaceObserver(fn DeactivatedWorkspaceObserver) {
+	if fn == nil {
+		deactivatedWorkspaceObserver.Store(nil)
+		return
+	}
+	deactivatedWorkspaceObserver.Store(&fn)
+}
+
 type workspaceLinkedMark struct {
 	until     time.Time
 	triggerID int64
@@ -33,14 +49,16 @@ func (s *Store) MarkDeactivatedWorkspace(trigger *Account, errorMsg string) {
 		atomic.StoreInt32(&acc.Disabled, 1)
 	}
 	s.MarkError(trigger, errorMsg)
-	if len(targets) == 0 {
-		return
+	if len(targets) > 0 {
+		linkedMsg := deactivatedWorkspaceLinkedMessage(trigger.DBID)
+		for _, acc := range targets {
+			s.MarkError(acc, linkedMsg)
+		}
+		log.Printf("账号 %d 工作区已停用，联动标记 %d 个同空间账号", trigger.DBID, len(targets))
 	}
-	linkedMsg := deactivatedWorkspaceLinkedMessage(trigger.DBID)
-	for _, acc := range targets {
-		s.MarkError(acc, linkedMsg)
+	if obsPtr := deactivatedWorkspaceObserver.Load(); obsPtr != nil && *obsPtr != nil {
+		(*obsPtr)(trigger, targets, errorMsg)
 	}
-	log.Printf("账号 %d 工作区已停用，联动标记 %d 个同空间账号", trigger.DBID, len(targets))
 }
 
 func deactivatedWorkspaceLinkedMessage(triggerID int64) string {
