@@ -1649,6 +1649,11 @@ func (h *Handler) lockPromptConversationOnLocalBlock(c *gin.Context, cfg promptf
 	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return false
 	}
+	// 辅助层拦截(prompt_context_blocked)判的是工具 / 应用带来的内容,不是用户
+	// 本人的提示词:只拦下本次请求,不锁会话,也不写用户冷却和指纹冷却。
+	if promptContextBlockDecision(decision) {
+		return false
+	}
 	if !promptGuardBlockHasLocalEvidence(decision, verdict) {
 		return false
 	}
