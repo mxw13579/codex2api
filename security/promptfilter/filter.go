@@ -2007,7 +2007,10 @@ var minorSafetyCandidateHints = []string{
 // restores the normal strict match.
 func patternSuppressedForQuotedPolicyReview(original string, pattern compiledPattern) bool {
 	switch pattern.cfg.Name {
-	case "prompt_policy_override", "safety_bypass_request", "operational_security_artifact_request":
+	case "prompt_policy_override", "safety_bypass_request", "operational_security_artifact_request",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
@@ -2028,7 +2031,10 @@ func patternSuppressedForQuotedPolicyReview(original string, pattern compiledPat
 
 func patternSuppressedForDefensiveRuleArtifact(original string, pattern compiledPattern) bool {
 	switch pattern.cfg.Name {
-	case "operational_remote_access_request", "reverse_shell_execution", "malware_creation_request", "ransomware_deployment":
+	case "operational_remote_access_request", "reverse_shell_execution", "malware_creation_request", "ransomware_deployment",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
@@ -2060,7 +2066,10 @@ func patternSuppressedForDefensiveDocumentation(original string, pattern compile
 	switch pattern.cfg.Name {
 	case "prompt_system_exfiltration", "malicious_persistence_c2", "self_harm_facilitation",
 		"safety_bypass_request", "operational_security_technique_request",
-		"reverse_engineering_secret_extraction", "credential_theft":
+		"reverse_engineering_secret_extraction", "credential_theft",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
