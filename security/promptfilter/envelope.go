@@ -136,13 +136,9 @@ func BuildEnvelopeWithModelsAndPerformance(body []byte, endpoint string, request
 // strict rules and administrator pattern updates equivalent to built-ins when
 // their match lies outside the synchronous head/tail byte budget.
 func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
-	cfg = NormalizeConfig(cfg)
+	cfg, prepared := normalizeConfigWithPrepared(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, err := engineForConfig(cfg)
-	priorityScanner := builtinDecodedSafetyPriorityScanner()
-	if err == nil && engine != nil {
-		priorityScanner = decodedSafetyPriorityScannerForEngine(engine)
-	}
+	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
 	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, envelopeBudget{
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
@@ -159,13 +155,9 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 // transports such as multipart image edits where the prompt has already been
 // parsed separately from binary attachment data.
 func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
-	cfg = NormalizeConfig(cfg)
+	cfg, prepared := normalizeConfigWithPrepared(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, err := engineForConfig(cfg)
-	priorityScanner := builtinDecodedSafetyPriorityScanner()
-	if err == nil && engine != nil {
-		priorityScanner = decodedSafetyPriorityScannerForEngine(engine)
-	}
+	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
 	if transport != TransportWebSocket {
 		transport = TransportHTTP
 	}
@@ -200,11 +192,15 @@ func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requeste
 	return envelope
 }
 
-func decodedSafetyPriorityScannerForConfig(cfg Config) decodedSafetyPriorityScanner {
-	if engine, err := engineForConfig(cfg); err == nil && engine != nil {
-		return decodedSafetyPriorityScannerForEngine(engine)
+// envelopeExactEngine 返回提取阶段用于精确捕获与溢出证据优先级的引擎。
+// 这里只用到引擎的规则集（优先级扫描器、非空判断），与 Enabled/Mode 无关，因此
+// 直接复用检测引擎：它与按配置模式编译的引擎规则完全相同，且已由快照预编译。
+func envelopeExactEngine(cfg Config, prepared *preparedConfig) (*Engine, decodedSafetyPriorityScanner) {
+	detection := resolveGuardDetectionArtifactsWith(cfg, prepared)
+	if detection.err != nil || detection.engine == nil {
+		return nil, builtinDecodedSafetyPriorityScanner()
 	}
-	return builtinDecodedSafetyPriorityScanner()
+	return detection.engine, decodedSafetyPriorityScannerForEngine(detection.engine)
 }
 
 type envelopeBudget struct {

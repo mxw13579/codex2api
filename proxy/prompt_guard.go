@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
@@ -185,6 +186,15 @@ type promptGuardEvaluation struct {
 	Envelope promptfilter.RequestEnvelope
 	Decision promptfilter.Decision
 	Verdict  promptfilter.Verdict
+	// localGuardElapsed 是本地判定管线的耗时（不含会话/附件扩展与模型复核），
+	// 只用于 [PromptGuard-Stats] 聚合统计。
+	localGuardElapsed time.Duration
+}
+
+// recordPromptGuardCheck 把一次同步检查计入 [PromptGuard-Stats]：耗时只统计请求
+// 结构提取与本地判定管线，不含 I/O 型扩展与模型复核；拦截按最终动作计。
+func recordPromptGuardCheck(envelopeElapsed time.Duration, evaluation promptGuardEvaluation) {
+	promptfilter.RecordGuardCheck(envelopeElapsed+evaluation.localGuardElapsed, evaluation.Decision.Action == promptfilter.ActionBlock)
 }
 
 func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
@@ -194,6 +204,7 @@ func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody
 
 func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter.Config, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
 	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
+	envelopeStartedAt := time.Now()
 	envelope := promptfilter.BuildEnvelopeWithModelsAndConfig(
 		rawBody,
 		endpoint,
@@ -202,6 +213,7 @@ func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter
 		transport,
 		cfg,
 	)
+	envelopeElapsed := time.Since(envelopeStartedAt)
 	applyPromptGuardProviderOverride(&envelope, cfg, trustedProfile, providerOverride, providerOverrideSet)
 	extensionErrors := make([]string, 0, 3)
 	var sessionPending *promptSessionCorrelationPending
@@ -217,6 +229,7 @@ func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter
 		}
 	}
 	evaluation := h.evaluatePromptGuardEnvelope(c, cfg, envelope, trustedProfile, profileOverride, modeOverride)
+	recordPromptGuardCheck(envelopeElapsed, evaluation)
 	if !adapterOnly && evaluation.Decision.ApplicationPromptKind == "" {
 		if err := h.commitPromptGuardSession(c, cfg, sessionPending, evaluation.Decision); err != nil {
 			extensionErrors = append(extensionErrors, "session_commit: "+err.Error())
@@ -234,6 +247,7 @@ func (h *Handler) evaluatePromptGuardText(c *gin.Context, text string, endpoint 
 func (h *Handler) evaluatePromptGuardTextWithConfig(c *gin.Context, cfg promptfilter.Config, text string, endpoint string, model string) promptGuardEvaluation {
 	signedBody := ingressRequestBody(c, nil)
 	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
+	envelopeStartedAt := time.Now()
 	envelope := promptfilter.BuildTextEnvelopeWithModelsAndConfig(
 		text,
 		endpoint,
@@ -242,6 +256,7 @@ func (h *Handler) evaluatePromptGuardTextWithConfig(c *gin.Context, cfg promptfi
 		promptfilter.TransportHTTP,
 		cfg,
 	)
+	envelopeElapsed := time.Since(envelopeStartedAt)
 	applyPromptGuardProviderOverride(&envelope, cfg, trustedProfile, providerOverride, providerOverrideSet)
 	extensionErrors := make([]string, 0, 2)
 	var sessionPending *promptSessionCorrelationPending
@@ -254,6 +269,7 @@ func (h *Handler) evaluatePromptGuardTextWithConfig(c *gin.Context, cfg promptfi
 		}
 	}
 	evaluation := h.evaluatePromptGuardEnvelope(c, cfg, envelope, trustedProfile, profileOverride, modeOverride)
+	recordPromptGuardCheck(envelopeElapsed, evaluation)
 	if !adapterOnly && evaluation.Decision.ApplicationPromptKind == "" {
 		if err := h.commitPromptGuardSession(c, cfg, sessionPending, evaluation.Decision); err != nil {
 			extensionErrors = append(extensionErrors, "session_commit: "+err.Error())
@@ -307,6 +323,7 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
+	guardStartedAt := time.Now()
 	decision := defaultPromptGuardPipeline.Evaluate(ctx, promptfilter.GuardRequest{
 		Envelope:        envelope,
 		Config:          cfg,
@@ -314,8 +331,11 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 		ProfileOverride: profileOverride,
 		ModeOverride:    modeOverride,
 	})
+	guardElapsed := time.Since(guardStartedAt)
 	if cfg.Enabled && decision.Mode == promptfilter.GuardModeOff && decision.ReasonCode != promptfilter.ReasonCodeAdapterUnclassified {
-		return h.evaluateLegacyPromptGuard(c, ctx, cfg, envelope, decision.Profile)
+		legacy := h.evaluateLegacyPromptGuard(c, ctx, cfg, envelope, decision.Profile)
+		legacy.localGuardElapsed = guardElapsed
+		return legacy
 	}
 	verdict := decision.LegacyVerdict()
 	verdict.Mode = legacyModeForPromptGuard(decision.Mode)
@@ -326,8 +346,11 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 	// auxiliary block using unrelated current-user text.
 	text := promptGuardAuditText(decision, envelope)
 	verdict.FullText = text
-	verdict.TextPreview = promptfilter.RedactedPreview(text, 500)
-	verdict.ExtractedChars = len([]rune(text))
+	// TextPreview 只用于落库（模型复核读取的是 reviewText，不读预览），改为在
+	// 判定结束后、确有可能落库时再按上限安全截断生成，见 promptGuardPreviewMayBePersisted。
+	// 先清掉检测器信号自带的分段预览，保证预览总是描述审计文本。
+	verdict.TextPreview = ""
+	verdict.ExtractedChars = utf8.RuneCountInString(text)
 	// Normal entry review receives the current user request. A narrowly qualified
 	// upstream-compatibility block instead reviews the exact auxiliary evidence;
 	// that result may add context, but it cannot clear the deterministic block or
@@ -378,7 +401,26 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 	verdict.Score = decision.Score
 	verdict.RawScore = decision.RawScore
 	verdict.Reason = decision.Reason
-	return promptGuardEvaluation{Config: cfg, Envelope: envelope, Decision: decision, Verdict: verdict}
+	if promptGuardPreviewMayBePersisted(decision, verdict) {
+		verdict.TextPreview = promptfilter.BoundedRedactedPreview(text, 500)
+	}
+	return promptGuardEvaluation{Config: cfg, Envelope: envelope, Decision: decision, Verdict: verdict, localGuardElapsed: guardElapsed}
+}
+
+// promptGuardPreviewMayBePersisted 是落库条件的超集：logPromptFilterVerdictWithDecision
+// 与 scheduleDeferredPromptGuardAudit 只在这些情况下才可能写入 TextPreview。干净放行
+// 且不落库的请求因此不再对全文跑脱敏正则。条件只会比实际落库更宽，不会漏掉需要
+// 预览的日志；命中、拦截、复核等审计证据仍随评估结果返回，与改前一致。
+func promptGuardPreviewMayBePersisted(decision promptfilter.Decision, verdict promptfilter.Verdict) bool {
+	if !verdict.Enabled {
+		return false
+	}
+	return len(verdict.Matched) > 0 ||
+		verdict.Action != promptfilter.ActionAllow ||
+		verdict.ReviewError != "" ||
+		verdict.Reviewed ||
+		promptFilterDecisionRequiresAudit(&decision) ||
+		decision.HasDeferredAudit()
 }
 
 func (h *Handler) scheduleDeferredPromptGuardAudit(c *gin.Context, endpoint string, model string, source string, errorCode string, evaluation promptGuardEvaluation) {

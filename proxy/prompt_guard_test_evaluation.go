@@ -71,6 +71,11 @@ func (h *Handler) EvaluatePromptGuardTextForTest(c *gin.Context, cfg promptfilte
 		"",
 		"",
 	)
+	// 实时请求只在可能落库时才生成预览；管理端规则测试始终返回完整预览，
+	// 与改前逐字一致（FullText 即审计文本原文）。
+	if evaluation.Verdict.TextPreview == "" && evaluation.Verdict.FullText != "" {
+		evaluation.Verdict.TextPreview = promptfilter.RedactedPreview(evaluation.Verdict.FullText, 500)
+	}
 
 	return PromptGuardTestEvaluation{
 		Verdict:  evaluation.Verdict,
