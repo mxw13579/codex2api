@@ -116,11 +116,9 @@ func (b *anthropicSearchStreamBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// codexResponsesBodyHasHostedWebSearch reports a Responses hosted search tool.
-// A custom function named web_search is not a hosted tool and stays untouched.
-func codexResponsesBodyHasHostedWebSearch(body []byte) bool {
+func codexResponsesToolsContainHostedWebSearch(tools gjson.Result) bool {
 	found := false
-	gjson.GetBytes(body, "tools").ForEach(func(_, tool gjson.Result) bool {
+	tools.ForEach(func(_, tool gjson.Result) bool {
 		if strings.HasPrefix(strings.TrimSpace(tool.Get("type").String()), "web_search") {
 			found = true
 			return false
@@ -130,13 +128,39 @@ func codexResponsesBodyHasHostedWebSearch(body []byte) bool {
 	return found
 }
 
-// executeCodexResponsesRequest sends a Codex Responses request. Hosted web_search
-// is executed through /alpha/search so the Codex backend never sees the metered
-// hosted tool it rejects. Bodies without that tool use the normal transport.
+// CodexBodyDeclaresHostedWebSearch reports whether a Responses request declares
+// a hosted web_search tool either at top-level tools[] or inside an input[]
+// additional_tools carrier item. A custom function named web_search returns false.
+func CodexBodyDeclaresHostedWebSearch(body []byte) bool {
+	if codexResponsesToolsContainHostedWebSearch(gjson.GetBytes(body, "tools")) {
+		return true
+	}
+	found := false
+	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
+		if strings.TrimSpace(item.Get("type").String()) == "additional_tools" &&
+			codexResponsesToolsContainHostedWebSearch(item.Get("tools")) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// codexResponsesBodyHasHostedWebSearch reports a top-level Responses hosted search tool.
+// A custom function named web_search is not a hosted tool and stays untouched.
+func codexResponsesBodyHasHostedWebSearch(body []byte) bool {
+	return codexResponsesToolsContainHostedWebSearch(gjson.GetBytes(body, "tools"))
+}
+
+// executeCodexResponsesRequest sends a Codex Responses request. In the default
+// native mode, hosted web_search passes through directly to Codex /responses.
+// Under CODEX_RESPONSES_WEB_SEARCH_MODE=bridge, hosted web_search is executed
+// through /alpha/search.
 func executeCodexResponsesRequest(ctx context.Context, account *auth.Account, body []byte, sessionID, proxyURL, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, websocket bool) (*http.Response, error) {
-	if !codexResponsesBodyHasHostedWebSearch(body) {
-		// 当轮不再声明托管搜索，但续链回放里仍可能有历史桥接调用：同样改成当前配置名
-		// （避开客户端自带工具名），不把旧名带到上游。
+	if CodexResponsesWebSearchMode() != CodexResponsesWebSearchModeBridge || !codexResponsesBodyHasHostedWebSearch(body) {
+		// 原生模式或当轮不再声明托管搜索，但续链回放里仍可能有历史桥接调用：同样改成
+		// 当前配置名（避开客户端自带工具名），不把旧名带到上游。
 		body = rewriteCodexSearchReplayForPlainRequest(body)
 		return ExecuteRequest(ctx, account, body, sessionID, proxyURL, apiKey, deviceCfg, headers, websocket)
 	}

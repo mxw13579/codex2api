@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,11 +29,9 @@ const (
 	scopeFixtureTinyID = "00000000-03e8-7abc-8def-0123456789ab"
 )
 
-// expectedScopedTurnID 独立复算 proxy 包的派生规则（规格见 codex_turn_scope.go），
-// 用来断言 WS 握手头与帧体上的值恰好是原值派生一次的结果。
 // expectedScopedTurnID 独立复算 turn 标识的派生值。v7：keep 下保留原值 48 位时间戳；
-// shift（默认）下取原值时间戳 − δ，δ = 60s + SHA-256("codex2api:identity-source-shift:v1:" +
-// 种子 + "\x00" + 原值) 前 8 字节 mod (2h − 60s)。
+// shift（默认）下取原值时间戳 − δ(accountID)，δ = 60s + SHA-256("codex2api:account-source-shift:v1:" +
+// strconv.FormatInt(accountID, 10)) 前 8 字节 mod (2h − 60s)。
 func expectedScopedTurnID(accountID int64, original string) string {
 	src := uuid.MustParse(original)
 	seed := fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", accountID, original)
@@ -44,7 +43,7 @@ func expectedScopedTurnID(accountID int64, original string) string {
 		if proxy.CodexIdentitySourceTime() == proxy.CodexIdentitySourceTimeShift {
 			var ts [8]byte
 			copy(ts[2:], src[:6])
-			shiftSum := sha256.Sum256([]byte("codex2api:identity-source-shift:v1:" + seed + "\x00" + original))
+			shiftSum := sha256.Sum256([]byte("codex2api:account-source-shift:v1:" + strconv.FormatInt(accountID, 10)))
 			delta := 60_000 + binary.BigEndian.Uint64(shiftSum[:8])%(7_200_000-60_000)
 			ms := binary.BigEndian.Uint64(ts[:])
 			if ms >= delta {

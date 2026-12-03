@@ -19,11 +19,45 @@ const (
 	codexWebSearchFunctionNameMaxLen  = 64
 	// codexWebSearchFunctionDescription 不带任何产品名或网关名。
 	codexWebSearchFunctionDescription = "Search the web and return relevant sources. Use the returned sources to answer with links."
+
+	codexResponsesWebSearchModeEnv = "CODEX_RESPONSES_WEB_SEARCH_MODE"
+	// CodexResponsesWebSearchModeNative（默认）：Codex /responses 路径直接透传官方托管
+	// {"type":"web_search"} 给上游，不再改写成函数工具走 /alpha/search 桥接。
+	CodexResponsesWebSearchModeNative = "native"
+	// CodexResponsesWebSearchModeBridge 退回旧行为：Codex /responses 路径也使用函数桥接。
+	CodexResponsesWebSearchModeBridge = "bridge"
 )
 
 var codexWebSearchFunctionNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-var codexWebSearchFunctionNameValue atomic.Value
+var (
+	codexWebSearchFunctionNameValue  atomic.Value
+	codexResponsesWebSearchModeValue atomic.Value
+)
+
+// ConfigureCodexResponsesWebSearchModeFromEnv 在启动时读一次 CODEX_RESPONSES_WEB_SEARCH_MODE。
+// 未设置 / native = 直接透传托管 web_search（默认）；bridge = 走函数桥接；其余值报错且不改变生效值。
+func ConfigureCodexResponsesWebSearchModeFromEnv() error {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(codexResponsesWebSearchModeEnv)))
+	switch raw {
+	case "":
+		codexResponsesWebSearchModeValue.Store(CodexResponsesWebSearchModeNative)
+	case CodexResponsesWebSearchModeNative, CodexResponsesWebSearchModeBridge:
+		codexResponsesWebSearchModeValue.Store(raw)
+	default:
+		return fmt.Errorf("%s must be %q or %q (empty = %q)", codexResponsesWebSearchModeEnv,
+			CodexResponsesWebSearchModeNative, CodexResponsesWebSearchModeBridge, CodexResponsesWebSearchModeNative)
+	}
+	return nil
+}
+
+// CodexResponsesWebSearchMode 返回 Codex /responses 路径当前生效的搜索模式（native / bridge）。
+func CodexResponsesWebSearchMode() string {
+	if mode, _ := codexResponsesWebSearchModeValue.Load().(string); mode != "" {
+		return mode
+	}
+	return CodexResponsesWebSearchModeNative
+}
 
 // ConfigureCodexWebSearchFunctionNameFromEnv 在启动时读一次 CODEX_WEB_SEARCH_FUNCTION_NAME。
 // 未设置 = search_web；设置时必须是合法函数名（字母、数字、下划线、连字符，长度 1–64），

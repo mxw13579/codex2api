@@ -775,10 +775,92 @@ func TestScrubCodexWorkspacesRemovesWorkspaceIdentity(t *testing.T) {
 	}
 }
 
+func configureTurnMetadataWorkspacesForTest(t *testing.T, value string) {
+	t.Helper()
+	previous := codexTurnMetadataWorkspacesValue.Load()
+	t.Cleanup(func() {
+		if previous == nil {
+			codexTurnMetadataWorkspacesValue.Store("")
+			return
+		}
+		codexTurnMetadataWorkspacesValue.Store(previous)
+	})
+	t.Setenv(codexTurnMetadataWorkspacesEnv, value)
+	if err := ConfigureCodexTurnMetadataWorkspacesFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCodexTurnMetadataWorkspacesKeepDefault 验证默认 keep 保留 workspaces 原文，仅在 scrub 下抹除。
+func TestCodexTurnMetadataWorkspacesKeepDefault(t *testing.T) {
+	configureTurnMetadataWorkspacesForTest(t, "")
+	if CodexTurnMetadataWorkspaces() != CodexTurnMetadataWorkspacesKeep {
+		t.Fatalf("unset default = %q, want keep", CodexTurnMetadataWorkspaces())
+	}
+	for value, want := range map[string]string{"keep": "keep", " SCRUB ": "scrub", "KEEP": "keep"} {
+		t.Setenv(codexTurnMetadataWorkspacesEnv, value)
+		if err := ConfigureCodexTurnMetadataWorkspacesFromEnv(); err != nil || CodexTurnMetadataWorkspaces() != want {
+			t.Fatalf("%q -> %q (%v), want %q", value, CodexTurnMetadataWorkspaces(), err, want)
+		}
+	}
+	configureTurnMetadataWorkspacesForTest(t, CodexTurnMetadataWorkspacesKeep)
+	for _, invalid := range []string{"drop", "true", "0", "keep,scrub"} {
+		t.Setenv(codexTurnMetadataWorkspacesEnv, invalid)
+		if err := ConfigureCodexTurnMetadataWorkspacesFromEnv(); err == nil {
+			t.Fatalf("invalid value %q accepted", invalid)
+		}
+		if CodexTurnMetadataWorkspaces() != CodexTurnMetadataWorkspacesKeep {
+			t.Fatal("invalid configuration mutated effective setting")
+		}
+	}
+
+	const (
+		clientSessionUUID = "01a00e75-8856-7542-89bf-35812620690f"
+		clientInstallUUID = "341596ee-ab98-43f8-82e2-08ecdfb56db4"
+		workspacePath     = "/Users/kyx/code_project/codex2api"
+		remoteURL         = "https://github.com/james-6-23/codex2api.git"
+		commitHash        = "3cd12a685fe3ea23b84a9097fd4563927857ea21"
+	)
+	rawMetadata := `{"installation_id":"` + clientInstallUUID + `","session_id":"` + clientSessionUUID +
+		`","thread_id":"` + clientSessionUUID + `","window_id":"` + clientSessionUUID + `:0","workspaces":{"` + workspacePath +
+		`":{"associated_remote_urls":{"origin":"` + remoteURL + `"},"latest_git_commit_hash":"` + commitHash + `"}}}`
+
+	downstream := http.Header{}
+	downstream.Set("X-Codex-Turn-Metadata", rawMetadata)
+	downstream.Set("Session-Id", clientSessionUUID)
+	downstream.Set("Thread-Id", clientSessionUUID)
+	downstream.Set("X-Codex-Window-Id", clientSessionUUID+":0")
+
+	outbound := http.Header{}
+	outbound.Set("X-Codex-Turn-Metadata", rawMetadata)
+	account := fingerprintAccount(t, auth.CodexFingerprintModeSession)
+	ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
+	body := ApplyCodexFingerprintToBody(
+		[]byte(`{"client_metadata":{"x-codex-turn-metadata":`+fmt.Sprintf("%q", rawMetadata)+`}}`),
+		account, downstream, "",
+	)
+
+	headerMeta := outbound.Get("X-Codex-Turn-Metadata")
+	bodyMeta := gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata").String()
+	for _, meta := range []string{headerMeta, bodyMeta} {
+		for _, kept := range []string{workspacePath, remoteURL, commitHash} {
+			if !strings.Contains(meta, kept) {
+				t.Fatalf("keep mode scrubbed %q from %s", kept, meta)
+			}
+		}
+		for _, convergedOut := range []string{clientSessionUUID, clientInstallUUID} {
+			if strings.Contains(meta, convergedOut) {
+				t.Fatalf("keep mode failed to converge %q in %s", convergedOut, meta)
+			}
+		}
+	}
+}
+
 // TestCodexFingerprintLeavesNoOriginalIdentifierOutbound 是 issue #536 要求的一致性
 // 回归：用真实抓包的请求形态跑完整条改写链，断言出站头里不再残留任何一个原始标识。
 // 将来协议新增身份字段导致遗漏时，这条会先失败。
 func TestCodexFingerprintLeavesNoOriginalIdentifierOutbound(t *testing.T) {
+	configureTurnMetadataWorkspacesForTest(t, CodexTurnMetadataWorkspacesScrub)
 	const (
 		clientSessionUUID = "01a00e75-8856-7542-89bf-35812620690f"
 		clientInstallUUID = "341596ee-ab98-43f8-82e2-08ecdfb56db4"
@@ -833,6 +915,7 @@ func TestCodexFingerprintLeavesNoOriginalIdentifierOutbound(t *testing.T) {
 // issue #536 的 bug 正出在这个顺序上：X-Client-Request-Id 先被白名单原样透传，
 // 收敛若不接手，原始线程标识就直达上游。
 func TestApplyCodexRequestHeadersConvergesForwardedClientRequestID(t *testing.T) {
+	configureTurnMetadataWorkspacesForTest(t, CodexTurnMetadataWorkspacesScrub)
 	const (
 		clientUUID    = "01a00e75-8856-7542-89bf-35812620690f"
 		installUUID   = "341596ee-ab98-43f8-82e2-08ecdfb56db4"

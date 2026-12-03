@@ -23,6 +23,9 @@ func (e *Executor) acquireContinuation(ctx context.Context, input websocketConti
 		if wc == nil {
 			return nil, nil, "", &proxy.ResponsesContinuationLostError{Reason: "original_connection_unavailable"}
 		}
+		if input.requiresWebSearch && wc.initializedWithoutWebSearch() {
+			return nil, nil, "", &proxy.ResponsesContinuationLostError{Reason: "web_search_activation_requires_reconnect"}
+		}
 		connection, pending, key := e.manager.acquirePreferredConnection(input)
 		if connection != nil {
 			if waited {

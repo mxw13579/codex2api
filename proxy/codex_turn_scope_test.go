@@ -38,10 +38,16 @@ func setTurnScopeMode(t *testing.T, mode string) {
 	})
 }
 
-// restoreScopedIDs 把派生值换回原值，便于逐字节比较其余部分。
+// restoreScopedIDs 把派生值（含账号级平移后的 turn_started_at_unix_ms）换回原值，便于逐字节比较其余部分。
 func restoreScopedIDs(data string, accountID int64, originals ...string) string {
 	for _, original := range originals {
 		data = strings.ReplaceAll(data, scopedCodexTurnID(accountID, original), original)
+	}
+	if accountID > 0 && codexIdentitySourceTimeShifted() {
+		delta := codexAccountSourceShiftMilli(accountID)
+		for _, ts := range []int64{1764000000000, 1764000000001} {
+			data = strings.ReplaceAll(data, fmt.Sprint(ts-delta), fmt.Sprint(ts))
+		}
 	}
 	return data
 }
@@ -64,9 +70,9 @@ func TestScopedCodexTurnIDDerivation(t *testing.T) {
 
 	src := uuid.MustParse(scopeTurnID)
 	got := uuid.MustParse(a)
-	// 默认 shift：v7 保留版本位，48 位时间戳 = 原值时间戳 − δ（δ ∈ [60s, 2h)，由种子与原值确定）。
+	// 默认 shift：v7 保留版本位，48 位时间戳 = 原值时间戳 − δ(accountID)（δ ∈ [60s, 2h)）。
 	srcMilli := identityTimeMillis(t, scopeTurnID)
-	delta := codexIdentitySourceShiftMilli(fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", 1, scopeTurnID), scopeTurnID)
+	delta := codexAccountSourceShiftMilli(1)
 	if got.Version() != 7 || got.Variant() != uuid.RFC4122 || bytes.Equal(got[:6], src[:6]) || identityTimeMillis(t, a) != srcMilli-delta {
 		t.Fatalf("v7 must keep version and shift the 48-bit timestamp by δ: %s", a)
 	}
@@ -184,15 +190,19 @@ func TestTurnScopeModesOnHeaderAndBody(t *testing.T) {
 				t.Fatalf("turn_only: %s root turn must now differ from turn_id", label)
 			}
 		}
-		if gjson.Get(got.header, "turn_started_at_unix_ms").Int() != 1764000000000 {
-			t.Fatal("turn_started_at_unix_ms must stay unchanged")
+		wantTurnStart := int64(1764000000000) - codexAccountSourceShiftMilli(account.ID())
+		if gotStart := gjson.Get(got.header, "turn_started_at_unix_ms").Int(); gotStart != wantTurnStart {
+			t.Fatalf("turn_started_at_unix_ms = %d, want shifted %d", gotStart, wantTurnStart)
 		}
-		// 除 turn_id 外逐字节与 off 一致（含键序）。
-		if restored := strings.ReplaceAll(got.header, derivedTurn, scopeTurnID); restored != off.header {
-			t.Fatalf("header changed more than turn_id:\n got %s\nwant %s", restored, off.header)
+		if gotStart := gjson.Get(embedded, "turn_started_at_unix_ms").Int(); gotStart != wantTurnStart {
+			t.Fatalf("embedded turn_started_at_unix_ms = %d, want shifted %d", gotStart, wantTurnStart)
 		}
-		if restored := strings.ReplaceAll(string(got.body), derivedTurn, scopeTurnID); restored != string(off.body) {
-			t.Fatalf("body changed more than turn_id:\n got %s\nwant %s", restored, off.body)
+		// 除 turn_id 与 turn_started_at_unix_ms 外逐字节与 off 一致（含键序）。
+		if restored := restoreScopedIDs(got.header, account.ID(), scopeTurnID); restored != off.header {
+			t.Fatalf("header changed more than turn_id/turn_started_at_unix_ms:\n got %s\nwant %s", restored, off.header)
+		}
+		if restored := restoreScopedIDs(string(got.body), account.ID(), scopeTurnID); restored != string(off.body) {
+			t.Fatalf("body changed more than turn_id/turn_started_at_unix_ms:\n got %s\nwant %s", restored, off.body)
 		}
 		if strings.Count(string(got.body), derivedTurn) != 2 || strings.Count(got.header, derivedTurn) != 1 {
 			t.Fatalf("turn_id must be derived exactly in its own fields: header=%s body=%s", got.header, got.body)
@@ -632,10 +642,7 @@ func TestTurnScopeOutputEqualsOffAfterRestoringDerivedValues(t *testing.T) {
 	}
 	originals := []string{scopeTurnID, scopeOtherID, scopeParentID}
 	restore := func(data string, accountID int64) string {
-		for _, original := range originals {
-			data = strings.ReplaceAll(data, scopedCodexTurnID(accountID, original), original)
-		}
-		return data
+		return restoreScopedIDs(data, accountID, originals...)
 	}
 	for _, fpMode := range []string{auth.CodexFingerprintModeSession, auth.CodexFingerprintModeFull, auth.CodexFingerprintModeSingleMachineMultiWindow, auth.CodexFingerprintModeDevice, auth.CodexFingerprintModeOff} {
 		for _, fx := range fixtures {

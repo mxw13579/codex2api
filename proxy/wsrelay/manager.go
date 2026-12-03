@@ -16,6 +16,7 @@ import (
 	"github.com/codex2api/proxy"
 	"github.com/codex2api/security"
 	"github.com/gorilla/websocket"
+	"github.com/tidwall/gjson"
 )
 
 // ==================== 连接池管理器 ====================
@@ -110,6 +111,26 @@ type WsConnection struct {
 	// Protected by the owning Manager's respConnMu. Once removed from the pool,
 	// late completion callbacks must never retain this connection again.
 	responseBindingsDisabled bool
+
+	// 首帧 response.create 是否声明了托管 web_search（由 writeMu 保护首写记录）。
+	initialWebSearchKnown atomic.Bool
+	initialWebSearch      atomic.Bool
+}
+
+func (wc *WsConnection) recordInitialWebSearch(data []byte) {
+	if wc == nil || wc.initialWebSearchKnown.Load() {
+		return
+	}
+	if gjson.GetBytes(data, "type").String() != "response.create" {
+		return
+	}
+	if wc.initialWebSearchKnown.CompareAndSwap(false, true) {
+		wc.initialWebSearch.Store(proxy.CodexBodyDeclaresHostedWebSearch(data))
+	}
+}
+
+func (wc *WsConnection) initializedWithoutWebSearch() bool {
+	return wc != nil && wc.initialWebSearchKnown.Load() && !wc.initialWebSearch.Load()
 }
 
 func effectiveProxyURL(account *auth.Account, proxyOverride string) string {
@@ -247,6 +268,9 @@ func (wc *WsConnection) WriteMessage(messageType int, data []byte) error {
 	writeErr := wc.conn.WriteMessage(messageType, data)
 	if writeErr == nil && (messageType == websocket.TextMessage || messageType == websocket.BinaryMessage) {
 		wc.Touch()
+		if messageType == websocket.TextMessage {
+			wc.recordInitialWebSearch(data)
+		}
 	}
 	if tracksLease {
 		return wc.completeReadLeaseWrite(leaseID, writeErr)

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -588,6 +589,19 @@ func TestShouldRetryWebsocketSendError(t *testing.T) {
 // 握手头有自己的一份透传列表和组装顺序，同一组不变量必须独立锁定，
 // 否则 issue #536 的泄漏会只在 WS 路径上复活。
 func TestPrepareWebsocketHeadersConvergesForwardedClientRequestID(t *testing.T) {
+	prevWorkspaces, hadWorkspaces := os.LookupEnv("CODEX_TURN_METADATA_WORKSPACES")
+	t.Cleanup(func() {
+		if hadWorkspaces {
+			_ = os.Setenv("CODEX_TURN_METADATA_WORKSPACES", prevWorkspaces)
+		} else {
+			_ = os.Unsetenv("CODEX_TURN_METADATA_WORKSPACES")
+		}
+		_ = proxy.ConfigureCodexTurnMetadataWorkspacesFromEnv()
+	})
+	t.Setenv("CODEX_TURN_METADATA_WORKSPACES", proxy.CodexTurnMetadataWorkspacesScrub)
+	if err := proxy.ConfigureCodexTurnMetadataWorkspacesFromEnv(); err != nil {
+		t.Fatal(err)
+	}
 	const (
 		clientUUID    = "01a00e75-8856-7542-89bf-35812620690f"
 		installUUID   = "341596ee-ab98-43f8-82e2-08ecdfb56db4"
@@ -644,6 +658,54 @@ func TestPrepareWebsocketHeadersConvergesForwardedClientRequestID(t *testing.T) 
 	for _, leaked := range []string{clientUUID, installUUID, workspacePath, remoteURL, "james-6-23", commitHash} {
 		if strings.Contains(dump.String(), leaked) {
 			t.Fatalf("original identifier %q survived the websocket handshake headers:\n%s", leaked, dump.String())
+		}
+	}
+}
+
+func TestPrepareWebsocketHeadersKeepsWorkspacesByDefault(t *testing.T) {
+	prevWorkspaces, hadWorkspaces := os.LookupEnv("CODEX_TURN_METADATA_WORKSPACES")
+	t.Cleanup(func() {
+		if hadWorkspaces {
+			_ = os.Setenv("CODEX_TURN_METADATA_WORKSPACES", prevWorkspaces)
+		} else {
+			_ = os.Unsetenv("CODEX_TURN_METADATA_WORKSPACES")
+		}
+		_ = proxy.ConfigureCodexTurnMetadataWorkspacesFromEnv()
+	})
+	t.Setenv("CODEX_TURN_METADATA_WORKSPACES", "")
+	if err := proxy.ConfigureCodexTurnMetadataWorkspacesFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		clientUUID    = "01a00e75-8856-7542-89bf-35812620690f"
+		installUUID   = "341596ee-ab98-43f8-82e2-08ecdfb56db4"
+		workspacePath = "/Users/kyx/code_project/codex2api"
+		remoteURL     = "https://github.com/james-6-23/codex2api.git"
+		commitHash    = "3cd12a685fe3ea23b84a9097fd4563927857ea21"
+	)
+	rawMetadata := `{"installation_id":"` + installUUID + `","session_id":"` + clientUUID +
+		`","thread_id":"` + clientUUID + `","window_id":"` + clientUUID +
+		`:0","request_kind":"turn","workspaces":{"` + workspacePath +
+		`":{"associated_remote_urls":{"origin":"` + remoteURL + `"},"latest_git_commit_hash":"` + commitHash + `","has_changes":false}}}`
+
+	ginHeaders := http.Header{}
+	ginHeaders.Set("X-Codex-Turn-Metadata", rawMetadata)
+	ginHeaders.Set("Session-Id", clientUUID)
+	ginHeaders.Set("Thread-Id", clientUUID)
+	ginHeaders.Set("X-Client-Request-Id", clientUUID)
+	ginHeaders.Set("X-Codex-Window-Id", clientUUID+":0")
+
+	account := &auth.Account{DBID: 42, AccountID: "42", CodexFingerprintMode: auth.CodexFingerprintModeSession}
+	headers := NewExecutor().prepareWebsocketHeaders(context.Background(), "token-123", account, "42", "upstream-session-id", "api-key-1", nil, ginHeaders, nil, "")
+	meta := headers.Get("X-Codex-Turn-Metadata")
+	for _, kept := range []string{workspacePath, remoteURL, commitHash} {
+		if !strings.Contains(meta, kept) {
+			t.Fatalf("default keep mode scrubbed %q from WS handshake metadata: %s", kept, meta)
+		}
+	}
+	for _, convergedOut := range []string{clientUUID, installUUID} {
+		if strings.Contains(meta, convergedOut) {
+			t.Fatalf("default keep mode failed to converge %q in WS handshake metadata: %s", convergedOut, meta)
 		}
 	}
 }

@@ -190,11 +190,11 @@ func testSingleMachineFingerprintHTTPAndCompactWire(t *testing.T, timePreserving
 				t.Fatalf("wire body identity differs: %s", gotBody)
 			}
 			if timePreserving {
-				// keep：原值时间戳原样保留；shift：原值时间戳减去按（种子, 原值）确定的 δ。
+				// keep：原值时间戳原样保留；shift：原值时间戳减去账号级统一 δ(accountID)。
 				child := deriveStableCodexUUIDv7("child", identityTimeFixtureMilli+1)
 				want := identityTimeFixtureMilli + 1
 				if CodexIdentitySourceTime() == CodexIdentitySourceTimeShift {
-					want -= codexIdentitySourceShiftMilli(fmt.Sprintf("codex2api:single-machine-identity:v1:%d:%s", a.ID(), child), child)
+					want -= codexAccountSourceShiftMilli(a.ID())
 					if uuidTimestampPrefix(gotHeaders.Get("Thread-Id")) == uuidTimestampPrefix(child) {
 						t.Fatal("actual upstream request kept the source timestamp under shift")
 					}

@@ -181,8 +181,12 @@ func TestHealthReportsDrainModeFields(t *testing.T) {
 		t.Fatalf("existing fields changed: %v", body)
 	}
 	if body["codex_identity_source_time"] != proxy.CodexIdentitySourceTime() || body["codex_identity_source_time"] != "shift" ||
+		body["codex_turn_metadata_workspaces"] != proxy.CodexTurnMetadataWorkspaces() || body["codex_turn_metadata_workspaces"] != "keep" ||
+		body["codex_responses_web_search_mode"] != proxy.CodexResponsesWebSearchMode() || body["codex_responses_web_search_mode"] != "native" ||
 		body["codex_web_search_function_name"] != proxy.CodexWebSearchFunctionName() || body["codex_web_search_function_name"] != "search_web" {
-		t.Fatalf("identity source time / web search name fields = %v / %v", body["codex_identity_source_time"], body["codex_web_search_function_name"])
+		t.Fatalf("identity/search config fields mismatch: source_time=%v workspaces=%v ws_mode=%v fn=%v",
+			body["codex_identity_source_time"], body["codex_turn_metadata_workspaces"],
+			body["codex_responses_web_search_mode"], body["codex_web_search_function_name"])
 	}
 	if body["drain_mode_supported"] != true || body["draining"] != false {
 		t.Fatalf("drain fields=%v/%v, want true/false", body["drain_mode_supported"], body["draining"])

@@ -494,6 +494,8 @@ func normalizeCodexResponsesLiteBody(requestBody []byte, stripHostedTools bool) 
 		return requestBody
 	}
 
+	requestBody = relocateCodexResponsesLiteWebSearchTools(requestBody)
+
 	if tools := gjson.GetBytes(requestBody, "tools"); tools.IsArray() {
 		kept := make([]json.RawMessage, 0, len(tools.Array()))
 		removed := false
@@ -725,6 +727,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		if responsesLite {
 			requestBody = normalizeCodexResponsesLiteBody(requestBody, false)
 		}
+		requestBody = ensureCodexWebSearchToolForHistory(requestBody, false)
 		requestBody = normalizeCodexStructuredOutputForTransport(requestBody, true, responsesLite)
 		// 出站前最后兜底：任何中间改写都不能把普通 input 项放到
 		// compaction_trigger 后面，否则上游直接返回 invalid_request_error。
@@ -752,6 +755,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	if responsesLite {
 		requestBody = normalizeCodexResponsesLiteBody(requestBody, true)
 	}
+	requestBody = ensureCodexWebSearchToolForHistory(requestBody, responsesLite)
 	requestBody = normalizeCodexStructuredOutputForTransport(requestBody, false, responsesLite)
 	requestBody = normalizeCompactionTriggerFinal(requestBody, false)
 

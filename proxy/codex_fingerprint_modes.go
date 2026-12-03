@@ -21,7 +21,7 @@ func singleMachineIdentity(accountID, anchorMilli int64, original string) string
 		return ""
 	}
 	seed := fmt.Sprintf("codex2api:single-machine-identity:v1:%d:%s", accountID, original)
-	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
+	return deriveCodexIdentityUUIDv7ForAccount(accountID, seed, original, anchorMilli)
 }
 
 func convergeFingerprintLineageValue(ids *codexFingerprintIDs, key, original string) string {
@@ -30,7 +30,7 @@ func convergeFingerprintLineageValue(ids *codexFingerprintIDs, key, original str
 			return singleMachineIdentity(ids.accountID, ids.anchorMilli, original)
 		}
 		seed := fmt.Sprintf("codex2api:codex-lineage:v1:%s:%d:%s", key, ids.accountID, original)
-		return deriveCodexIdentityUUIDv7(seed, original, ids.anchorMilli)
+		return deriveCodexIdentityUUIDv7ForAccount(ids.accountID, seed, original, ids.anchorMilli)
 	}
 	return convergeCodexLineageValue(ids.accountID, ids.anchorMilli, key, original)
 }

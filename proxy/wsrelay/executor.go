@@ -229,10 +229,12 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	var pr *PendingRequest
 	var err2 error
 	acquireStart := time.Now()
+	requiresWebSearch := proxy.CodexBodyDeclaresHostedWebSearch(wsBody)
 	if prevRespID := strings.TrimSpace(gjson.GetBytes(wsBody, "previous_response_id").String()); prevRespID != "" {
 		wc, pr, poolSessionID, err2 = e.acquireContinuation(ctx, websocketContinuation{
 			responseID: prevRespID, accountID: account.ID(), apiKey: apiKey, identity: websocketClientIdentity(headers),
 			model: gjson.GetBytes(wsBody, "model").String(), url: wsURL, proxyURL: requestProxyKey(ctx, account, proxyOverride),
+			requiresWebSearch: requiresWebSearch,
 		})
 		if err2 != nil {
 			return nil, err2
@@ -254,6 +256,14 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		// A pooled handshake must belong to the same mapped conversation/thread.
 		poolSessionID = proxy.ScopeCodexFingerprintTransportKey(poolSessionID, account, ginHeaders)
 		baseKey = proxy.ScopeCodexFingerprintTransportKey(baseKey, account, ginHeaders)
+		if requiresWebSearch {
+			if poolSessionID != "" {
+				poolSessionID += "|ws:1"
+			}
+			if baseKey != "" {
+				baseKey += "|ws:1"
+			}
+		}
 		if proxy.IsStatelessWebsocketSessionID(sessionID) && baseKey != "" && !statelessOneShotEnabled() {
 			wc, pr, poolSessionID, err2 = e.manager.AcquireReusableConnection(ctx, account, wsURL, baseKey, sessionID, statelessConnectionSlots(), headers, proxyOverride)
 		} else {

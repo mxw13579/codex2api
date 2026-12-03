@@ -36,9 +36,26 @@ func searchContextSSE(id string, items ...string) string {
 	return fmt.Sprintf("data: {\"type\":\"response.created\",\"response\":{\"id\":%q,\"status\":\"in_progress\",\"output\":[]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"status\":\"completed\",\"output\":[%s],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n", id, id, strings.Join(items, ","))
 }
 
+func configureResponsesWebSearchModeForTest(t *testing.T, value string) {
+	t.Helper()
+	previous := codexResponsesWebSearchModeValue.Load()
+	t.Cleanup(func() {
+		if previous == nil {
+			codexResponsesWebSearchModeValue.Store("")
+			return
+		}
+		codexResponsesWebSearchModeValue.Store(previous)
+	})
+	t.Setenv(codexResponsesWebSearchModeEnv, value)
+	if err := ConfigureCodexResponsesWebSearchModeFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func setupSearchContextLoopback(t *testing.T) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	configureResponsesWebSearchModeForTest(t, CodexResponsesWebSearchModeBridge)
 	previousSettings, previousSearchURL, previousResin := CurrentRuntimeSettings(), codexAlphaSearchURLForTest, GetResinConfig()
 	settings := DefaultRuntimeSettings()
 	settings.CodexForceWebsocket = false

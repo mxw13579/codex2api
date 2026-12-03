@@ -26,13 +26,14 @@ func websocketClientPoolKey(key string, headers http.Header) string {
 }
 
 type websocketContinuation struct {
-	responseID string
-	accountID  int64
-	apiKey     string
-	identity   string
-	model      string
-	url        string
-	proxyURL   string
+	responseID        string
+	accountID         int64
+	apiKey            string
+	identity          string
+	model             string
+	url               string
+	proxyURL          string
+	requiresWebSearch bool
 }
 
 func (e *Executor) acquireClientContinuation(input websocketContinuation) (*WsConnection, *PendingRequest, string) {

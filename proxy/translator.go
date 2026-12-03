@@ -523,9 +523,12 @@ func moveTopLevelResponsesImageOptions(body map[string]any) bool {
 // 这三个字段会被原样回显并生效；任何不在该集合的字段会触发
 // 400 unknown_parameter。
 var codexWebSearchAllowedFields = map[string]struct{}{
-	"search_context_size": {},
-	"user_location":       {},
-	"filters":             {},
+	"search_context_size":  {},
+	"user_location":        {},
+	"filters":              {},
+	"external_web_access":  {},
+	"indexed_web_access":   {},
+	"search_content_types": {},
 }
 
 // normalizeResponsesWebSearchTools 把所有 OpenAI Responses 协议下的 web_search
@@ -537,7 +540,8 @@ var codexWebSearchAllowedFields = map[string]struct{}{
 // 端点支持这些变体——所以本函数只能在 Codex 上游路径调用。
 //
 // 归一时保留 Codex 已知接受的配置字段（search_context_size / user_location /
-// filters），其它未知字段一律丢弃，避免触发上游的 unknown_parameter 校验。
+// filters / external_web_access / indexed_web_access / search_content_types），
+// 其它未知字段一律丢弃，避免触发上游的 unknown_parameter 校验。
 func normalizeResponsesWebSearchTools(body map[string]any) bool {
 	rawTools, ok := body["tools"]
 	if !ok || rawTools == nil {
@@ -547,6 +551,14 @@ func normalizeResponsesWebSearchTools(body map[string]any) bool {
 	if !ok {
 		return false
 	}
+	modified := normalizeResponsesWebSearchToolsInArray(tools)
+	if modified {
+		body["tools"] = tools
+	}
+	return modified
+}
+
+func normalizeResponsesWebSearchToolsInArray(tools []any) bool {
 	modified := false
 	for i, rawTool := range tools {
 		toolMap, ok := rawTool.(map[string]any)
@@ -563,9 +575,6 @@ func normalizeResponsesWebSearchTools(body map[string]any) bool {
 		}
 		tools[i] = normalized
 		modified = true
-	}
-	if modified {
-		body["tools"] = tools
 	}
 	return modified
 }
@@ -2359,6 +2368,16 @@ func normalizeResponsesToolChoice(body map[string]any) bool {
 
 	modified := false
 	toolType := strings.TrimSpace(firstNonEmptyAnyString(choice["type"]))
+	if strings.HasPrefix(toolType, "web_search") && toolType != "web_search" {
+		choice["type"] = "web_search"
+		return true
+	}
+	if toolType == "allowed_tools" {
+		if allowed, ok := choice["tools"].([]any); ok && normalizeResponsesWebSearchToolsInArray(allowed) {
+			choice["tools"] = allowed
+			return true
+		}
+	}
 	if toolType == "custom" {
 		if nested, ok := choice["custom"].(map[string]any); ok {
 			if _, exists := choice["name"]; !exists {
@@ -3714,6 +3733,7 @@ func normalizeResponsesAdditionalToolSchemas(body map[string]any) {
 			continue
 		}
 		tools, _ = normalizeFunctionToolsInArray(tools)
+		normalizeResponsesWebSearchToolsInArray(tools)
 		item["tools"] = tools
 		for _, rawTool := range tools {
 			normalizeResponsesToolSchema(rawTool, nil)

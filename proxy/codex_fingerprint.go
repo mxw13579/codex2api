@@ -277,9 +277,9 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 			threadOriginal = clientThreadID
 		}
 		if threadSeed != "" {
-			// 客户端原值是近期 UUIDv7 时取其创建时间（shift 下再减去按种子确定的 δ，
+			// 客户端原值是近期 UUIDv7 时取其创建时间（shift 下再减去账号级统一 δ，
 			// keep 下原样保留），否则按账号入池时间锚定（cutoff = 0 时与旧实现逐位相同）。
-			threadMilli, ok := codexIdentityRule1Milli(threadSeed, threadOriginal)
+			threadMilli, ok := codexIdentityRule1MilliForAccount(accountID, threadSeed, threadOriginal)
 			if !ok {
 				threadMilli = codexIdentityUnixMilli(account, threadSeed)
 			}
@@ -441,7 +441,7 @@ func convergedClientRequestID(current string, ids *codexFingerprintIDs, downstre
 // （见 codexIdentityUnixMilliFor）。
 func scopedClientRequestID(accountID, anchorMilli int64, original string) string {
 	seed := fmt.Sprintf("codex2api:client-request-id:v1:%d:%s", accountID, original)
-	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
+	return deriveCodexIdentityUUIDv7ForAccount(accountID, seed, original, anchorMilli)
 }
 
 // scopeUnconvergedClientRequestID 处理单机多窗口档里推导不出会话标识（客户端没有自报
@@ -576,9 +576,11 @@ func rewriteCodexTurnMetadataJSON(raw string, ids *codexFingerprintIDs) (string,
 			}
 		}
 	}
-	if scrubbed, ok := scrubCodexWorkspaces(raw, ids.accountID); ok {
-		raw = scrubbed
-		changed = true
+	if CodexTurnMetadataWorkspaces() == CodexTurnMetadataWorkspacesScrub {
+		if scrubbed, ok := scrubCodexWorkspaces(raw, ids.accountID); ok {
+			raw = scrubbed
+			changed = true
+		}
 	}
 	return raw, changed
 }
@@ -643,7 +645,7 @@ func convergeCodexLineageMetadata(raw string, accountID, anchorMilli int64) (str
 // 时间戳按统一规则取（见 codexIdentityUnixMilliFor）；cutoff = 0 时与旧实现逐位相同。
 func convergeCodexLineageValue(accountID, anchorMilli int64, key, original string) string {
 	seed := fmt.Sprintf("codex2api:codex-lineage:v1:%s:%d:%s", key, accountID, original)
-	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
+	return deriveCodexIdentityUUIDv7ForAccount(accountID, seed, original, anchorMilli)
 }
 
 // scrubCodexWorkspaces 抹掉 turn metadata 里的工作区身份。

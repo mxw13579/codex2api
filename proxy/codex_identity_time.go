@@ -111,13 +111,35 @@ func codexIdentitySourceShiftMilli(seed, original string) int64 {
 	return codexIdentitySourceShiftMinMilli + int64(binary.BigEndian.Uint64(sum[:8])%span)
 }
 
+// codexAccountSourceShiftMilli 返回账号级统一的时间平移量 δ(accountID) ∈ [60s, 2h)。
+// 同一账号下的 session_id、thread_id、parent/forked_from/context_window_id、
+// X-Client-Request-Id、prompt_cache_key、turn_id / parent_turn_id / root_turn_id 与
+// turn_started_at_unix_ms 共用同一个 δ，从而完全保持因果时间序并避免内部矛盾。
+func codexAccountSourceShiftMilli(accountID int64) int64 {
+	sum := sha256.Sum256([]byte("codex2api:account-source-shift:v1:" + strconv.FormatInt(accountID, 10)))
+	span := uint64(codexIdentitySourceShiftMaxMilli - codexIdentitySourceShiftMinMilli)
+	return codexIdentitySourceShiftMinMilli + int64(binary.BigEndian.Uint64(sum[:8])%span)
+}
+
 // codexIdentityShiftSourceMilli 对规则 1 命中的原值时间戳做平移：keep 时原样返回；
 // shift 时返回 sourceMilli − δ，结果小于 lowerMilli 时返回 false（调用方退回规则 2 / 3）。
 func codexIdentityShiftSourceMilli(seed, original string, sourceMilli, lowerMilli int64) (int64, bool) {
+	return codexIdentityShiftSourceMilliForAccount(0, seed, original, sourceMilli, lowerMilli)
+}
+
+// codexIdentityShiftSourceMilliForAccount 在已知上游账号 ID (>0) 时使用账号级统一 δ，
+// 保持同一账号下会话/线程/轮次时间戳之间的因果序；否则回落到按 (seed, original) 派生 δ。
+func codexIdentityShiftSourceMilliForAccount(accountID int64, seed, original string, sourceMilli, lowerMilli int64) (int64, bool) {
 	if !codexIdentitySourceTimeShifted() {
 		return sourceMilli, true
 	}
-	shifted := sourceMilli - codexIdentitySourceShiftMilli(seed, original)
+	var delta int64
+	if accountID > 0 {
+		delta = codexAccountSourceShiftMilli(accountID)
+	} else {
+		delta = codexIdentitySourceShiftMilli(seed, original)
+	}
+	shifted := sourceMilli - delta
 	if shifted < lowerMilli {
 		return 0, false
 	}
@@ -128,11 +150,15 @@ func codexIdentityShiftSourceMilli(seed, original string, sourceMilli, lowerMill
 // [cutoff, now+10min]，cutoff > 0）时返回派生值应取的时间戳——shift 下是平移后的
 // 时间戳（不小于 cutoff），keep 下是原值时间戳。
 func codexIdentityRule1Milli(seed, original string) (int64, bool) {
+	return codexIdentityRule1MilliForAccount(0, seed, original)
+}
+
+func codexIdentityRule1MilliForAccount(accountID int64, seed, original string) (int64, bool) {
 	ms, ok := codexIdentitySourceUnixMilli(original)
 	if !ok {
 		return 0, false
 	}
-	return codexIdentityShiftSourceMilli(seed, original, ms, codexIdentityV2From.Load())
+	return codexIdentityShiftSourceMilliForAccount(accountID, seed, original, ms, codexIdentityV2From.Load())
 }
 
 // accountIdentityAnchorMilli 返回账号入池时间（毫秒），不可用时返回 0。
@@ -198,7 +224,11 @@ func codexIdentityAnchoredUnixMilli(seed string, anchorMilli int64) (int64, bool
 //
 // cutoff = 0（显式关闭）时 1、2 都不生效，恒走 3。
 func codexIdentityUnixMilliFor(original, seed string, anchorMilli int64) (millis int64, preserved bool) {
-	if ms, ok := codexIdentityRule1Milli(seed, original); ok {
+	return codexIdentityUnixMilliForAccount(0, original, seed, anchorMilli)
+}
+
+func codexIdentityUnixMilliForAccount(accountID int64, original, seed string, anchorMilli int64) (millis int64, preserved bool) {
+	if ms, ok := codexIdentityRule1MilliForAccount(accountID, seed, original); ok {
 		return ms, true
 	}
 	if ms, ok := codexIdentityAnchoredUnixMilli(seed, anchorMilli); ok {
@@ -216,7 +246,11 @@ func codexIdentityUnixMilliFor(original, seed string, anchorMilli int64) (millis
 // timestamp bits differ between rule 2 and the legacy value.
 // This follows the time-preserving scoped-ID approach in codex-proxy-rs v3.48.0.
 func deriveCodexIdentityUUIDv7(seed, original string, anchorMilli int64) string {
-	millis, preserved := codexIdentityUnixMilliFor(original, seed, anchorMilli)
+	return deriveCodexIdentityUUIDv7ForAccount(0, seed, original, anchorMilli)
+}
+
+func deriveCodexIdentityUUIDv7ForAccount(accountID int64, seed, original string, anchorMilli int64) string {
+	millis, preserved := codexIdentityUnixMilliForAccount(accountID, original, seed, anchorMilli)
 	if preserved {
 		return deriveStableCodexUUIDv7("codex2api:identity-time:v2:"+seed, millis)
 	}
@@ -247,11 +281,11 @@ func ScopeCodexSessionIDForAccount(account *auth.Account, id string) string {
 	// HTTP 请求的每请求 v7 是当前时间，开关为 0 时也不能被打回 2025-01 占位窗口。
 	// shift 下平移 δ 后仍是"不久之前"，不会落到未来。
 	if millis, ok := uuidV7UnixMilliInRange(id, codexIdentityDefaultCutoffMilli); ok {
-		if shifted, ok := codexIdentityShiftSourceMilli(seed, id, millis, codexIdentityDefaultCutoffMilli); ok {
+		if shifted, ok := codexIdentityShiftSourceMilliForAccount(accountID, seed, id, millis, codexIdentityDefaultCutoffMilli); ok {
 			return deriveStableCodexUUIDv7(seed, shifted)
 		}
 	}
-	millis, _ := codexIdentityUnixMilliFor(id, seed, accountIdentityAnchorMilli(account))
+	millis, _ := codexIdentityUnixMilliForAccount(accountID, id, seed, accountIdentityAnchorMilli(account))
 	return deriveStableCodexUUIDv7(seed, millis)
 }
 

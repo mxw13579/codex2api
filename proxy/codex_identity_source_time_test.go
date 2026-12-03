@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/tidwall/gjson"
 )
 
-// 1.0.30：CODEX_IDENTITY_SOURCE_TIME。shift（默认）下派生 UUIDv7 不再保留客户端原值的
-// 毫秒时间戳，改取「原值时间戳 − δ」，δ ∈ [60s, 2h) 由（派生种子, 原值）哈希确定；
+// 1.0.30+：CODEX_IDENTITY_SOURCE_TIME。shift（默认）下派生 UUIDv7 不再保留客户端原值的
+// 毫秒时间戳，改取「原值时间戳 − δ(accountID)」，δ ∈ [60s, 2h) 在同一账号下统一保持因果序；
 // keep 回到 1.0.29 行为。
 
 func TestCodexIdentitySourceTimeConfiguration(t *testing.T) {
@@ -86,19 +87,19 @@ var identitySourceKeepGolden = map[string]string{
 	"scopeDisabledRecent": "01a22ee6-b000-77a1-b61f-c535b55c913f",
 }
 
-// 验收 4：shift 下同一（账号, 原值）的派生值跨进程稳定——固定样本断言具体取值。
+// 验收 4：shift 下同一（账号, 原值）的派生值跨进程稳定，且同一账号下不同标识共享账号级 δ(accountID)。
 var identitySourceShiftGolden = map[string]string{
-	"singleMachine":       "01a1e82e-f7fa-774b-ab52-c1e4415e26d3",
-	"scope":               "01a1e814-be0c-746b-86da-252fc6835a68",
-	"scopeIsolated":       "01a1e7eb-5722-7ebe-82c7-fc27abede1d9",
+	"singleMachine":       "01a1e7e5-75ee-774b-ab52-c1e4415e26d3",
+	"scope":               "01a1e7e5-75ee-746b-86da-252fc6835a68",
+	"scopeIsolated":       "01a1e7c4-5fcf-7ebe-82c7-fc27abede1d9",
 	"isolate":             "01a1e817-e674-79da-aef5-64ee8a9d6841",
-	"lineage":             "01a1e81b-3176-71cc-85c9-1c8daba9a2be",
-	"smmwSession":         "01a1e82e-f7fa-774b-ab52-c1e4415e26d3",
-	"smmwThread":          "01a1e818-31fd-7a0c-ba92-1026b5dac45c",
-	"smmwContext":         "01a1e81b-3176-71cc-85c9-1c8daba9a2be",
-	"sessThread":          "01a1e81e-0061-79e7-aa5d-45acb9c7bfe7",
-	"turn":                "01a1e7f6-555b-72e8-b7a7-2984919b3a09",
-	"scopeDisabledRecent": "01a22ec7-b0a4-77a1-b61f-c535b55c913f",
+	"lineage":             "01a1e7e5-75ee-71cc-85c9-1c8daba9a2be",
+	"smmwSession":         "01a1e7e5-75ee-774b-ab52-c1e4415e26d3",
+	"smmwThread":          "01a1e7e5-75f3-7a0c-ba92-1026b5dac45c",
+	"smmwContext":         "01a1e7e5-75ee-71cc-85c9-1c8daba9a2be",
+	"sessThread":          "01a1e7e5-75f3-79e7-aa5d-45acb9c7bfe7",
+	"turn":                "01a1e7e5-75ee-72e8-b7a7-2984919b3a09",
+	"scopeDisabledRecent": "01a22e93-295b-77a1-b61f-c535b55c913f",
 }
 
 func TestCodexIdentitySourceTimeKeepMatchesBaseline(t *testing.T) {
@@ -114,9 +115,12 @@ func TestCodexIdentitySourceTimeKeepMatchesBaseline(t *testing.T) {
 func TestCodexIdentitySourceTimeShiftGolden(t *testing.T) {
 	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeShift)
 	got := identitySourceGoldenInputs(t)
+	accountDelta := codexAccountSourceShiftMilli(7)
+	isolateSeed := "api-key:5:" + scopedV7Fixture
+	isolateDelta := codexIdentitySourceShiftMilli(isolateSeed, scopedV7Fixture)
 	for key, want := range identitySourceShiftGolden {
 		if got[key] != want {
-			t.Fatalf("shift %s = %s, want %s", key, got[key], want)
+			t.Fatalf("shift %s = %s, want %s (all=%v)", key, got[key], want, got)
 		}
 		kept := identitySourceKeepGolden[key]
 		if got[key][:13] == kept[:13] {
@@ -124,19 +128,25 @@ func TestCodexIdentitySourceTimeShiftGolden(t *testing.T) {
 		}
 		delta := identityTimeMillis(t, kept) - identityTimeMillis(t, got[key])
 		if key == "scopeIsolated" {
-			// 两层派生（API Key 一层、账号一层）各平移一次；账号层的输入（API Key 层的
-			// 派生值）本身变了，其余位随之不同。
-			if delta < 2*codexIdentitySourceShiftMinMilli || delta >= 2*codexIdentitySourceShiftMaxMilli {
-				t.Fatalf("shift %s total delta %d out of range", key, delta)
+			// 两层派生（API Key 层无账号 ID 走 (seed, orig) 偏移、账号层走 δ(accountID=7)）；
+			// 账号层的输入本身变了，其余位随之不同，总偏移等于 isolateDelta + accountDelta。
+			if delta != isolateDelta+accountDelta {
+				t.Fatalf("shift %s total delta %d, want %d", key, delta, isolateDelta+accountDelta)
 			}
 			continue
 		}
-		// 输入相同的调用点只有时间戳位不同。
+		if key == "isolate" {
+			if got[key][13:] != kept[13:] || delta != isolateDelta {
+				t.Fatalf("shift %s = %s delta=%d, want suffix=%s delta=%d", key, got[key], delta, kept[13:], isolateDelta)
+			}
+			continue
+		}
+		// 输入相同且属于账号 7 的所有调用点：只有时间戳位不同，且共享完全一致的账号级 δ(7)。
 		if got[key][13:] != kept[13:] {
 			t.Fatalf("shift %s = %s must differ from keep %s only in the timestamp", key, got[key], kept)
 		}
-		if delta < codexIdentitySourceShiftMinMilli || delta >= codexIdentitySourceShiftMaxMilli {
-			t.Fatalf("shift %s delta %d out of [60s, 2h)", key, delta)
+		if delta != accountDelta {
+			t.Fatalf("shift %s delta %d != accountDelta %d", key, delta, accountDelta)
 		}
 	}
 	for key, value := range got {
@@ -160,7 +170,21 @@ func TestCodexIdentitySourceShiftDeltaRange(t *testing.T) {
 		seen[delta] = true
 	}
 	if len(seen) < 4990 {
-		t.Fatalf("δ barely varies across accounts: %d distinct of 5000", len(seen))
+		t.Fatalf("δ barely varies across seeds: %d distinct of 5000", len(seen))
+	}
+	acctSeen := map[int64]bool{}
+	for i := int64(1); i <= 5000; i++ {
+		delta := codexAccountSourceShiftMilli(i)
+		if delta < codexIdentitySourceShiftMinMilli || delta >= codexIdentitySourceShiftMaxMilli {
+			t.Fatalf("account %d δ = %d out of [60s, 2h)", i, delta)
+		}
+		if delta != codexAccountSourceShiftMilli(i) {
+			t.Fatalf("account %d δ is not deterministic", i)
+		}
+		acctSeen[delta] = true
+	}
+	if len(acctSeen) < 4990 {
+		t.Fatalf("account δ barely varies across accounts: %d distinct of 5000", len(acctSeen))
 	}
 	if codexIdentitySourceShiftMinMilli != 60_000 || codexIdentitySourceShiftMaxMilli != 7_200_000 {
 		t.Fatal("δ bounds moved")
@@ -174,7 +198,7 @@ func TestCodexIdentitySourceTimeShiftRules(t *testing.T) {
 	pinIdentityNow(t, now)
 	a, b := scopedTestAccount(7, ""), scopedTestAccount(8, "")
 
-	// 两个账号：时间戳位互不相同，也都不等于原值；取值 = 原值 − δ(该账号种子, 原值)。
+	// 两个账号：时间戳位互不相同，也都不等于原值；取值 = 原值 − δ(accountID)。
 	ka, kb := ScopeCodexSessionIDForAccount(a, scopedV7Fixture), ScopeCodexSessionIDForAccount(b, scopedV7Fixture)
 	if ka[:13] == kb[:13] || ka[:13] == scopedV7Fixture[:13] || kb[:13] == scopedV7Fixture[:13] {
 		t.Fatalf("timestamp prefix shared: a=%s b=%s src=%s", ka, kb, scopedV7Fixture)
@@ -183,12 +207,11 @@ func TestCodexIdentitySourceTimeShiftRules(t *testing.T) {
 		account *auth.Account
 		got     string
 	}{{a, ka}, {b, kb}} {
-		seed := fmt.Sprintf("codex2api:account-scope:v1:%d:%s", tc.account.ID(), scopedV7Fixture)
-		if identityTimeMillis(t, tc.got) != identityTimeFixtureMilli-codexIdentitySourceShiftMilli(seed, scopedV7Fixture) {
-			t.Fatalf("account %d: %s is not source − δ", tc.account.ID(), tc.got)
+		if identityTimeMillis(t, tc.got) != identityTimeFixtureMilli-codexAccountSourceShiftMilli(tc.account.ID()) {
+			t.Fatalf("account %d: %s is not source − δ(accountID)", tc.account.ID(), tc.got)
 		}
 	}
-	// 不依赖当前时间（判定"是否近期"除外）、跨账号对象重载稳定。
+	// 不依赖当前时间（判定“是否近期”除外）、跨账号对象重载稳定。
 	restarted := &auth.Account{DBID: 7}
 	restarted.AddedAt.Store(scopedAnchorTime.UnixNano())
 	pinIdentityNow(t, now.Add(36*time.Hour))
@@ -226,14 +249,13 @@ func TestCodexIdentitySourceTimeShiftBelowCutoffFallsBack(t *testing.T) {
 	assertAnchored(t, "below-cutoff anchored", singleMachineIdentity(4, scopedAnchorTime.UnixMilli(), identityTimeFixture), scopedAnchorTime)
 	// cutoff 比原值早 2 小时：平移结果一定不小于 cutoff，走规则 1（平移）。
 	configureIdentityTimeForTest(t, fmt.Sprint(identityTimeFixtureMilli-codexIdentitySourceShiftMaxMilli))
-	seed := fmt.Sprintf("codex2api:single-machine-identity:v1:%d:%s", 4, identityTimeFixture)
-	if got := singleMachineIdentity(4, 0, identityTimeFixture); identityTimeMillis(t, got) != identityTimeFixtureMilli-codexIdentitySourceShiftMilli(seed, identityTimeFixture) {
-		t.Fatalf("rule 1 not shifted: %s", got)
+	if got := singleMachineIdentity(4, 0, identityTimeFixture); identityTimeMillis(t, got) != identityTimeFixtureMilli-codexAccountSourceShiftMilli(4) {
+		t.Fatalf("rule 1 not shifted by δ(accountID): %s", got)
 	}
 }
 
 // cutoff = 0（旧占位映射）时，ScopeCodexSessionIDForAccount 那一支在 shift 下也是平移；
-// 号池为无会话请求现生成的每请求 v7 平移后仍是"不久之前"。
+// 号池为无会话请求现生成的每请求 v7 平移后仍是“不久之前”。
 func TestCodexIdentitySourceTimeShiftWhenCutoffDisabled(t *testing.T) {
 	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeShift)
 	configureIdentityTimeForTest(t, "0")
@@ -241,9 +263,8 @@ func TestCodexIdentitySourceTimeShiftWhenCutoffDisabled(t *testing.T) {
 	pinIdentityNow(t, now)
 	a := scopedTestAccount(7, "")
 	current := deriveStableCodexUUIDv7("per-request", now.UnixMilli())
-	seed := fmt.Sprintf("codex2api:account-scope:v1:%d:%s", a.ID(), current)
-	if got := ScopeCodexSessionIDForAccount(a, current); identityTimeMillis(t, got) != now.UnixMilli()-codexIdentitySourceShiftMilli(seed, current) {
-		t.Fatalf("recent v7 not shifted with the switch at 0: %s", got)
+	if got := ScopeCodexSessionIDForAccount(a, current); identityTimeMillis(t, got) != now.UnixMilli()-codexAccountSourceShiftMilli(a.ID()) {
+		t.Fatalf("recent v7 not shifted by δ(accountID) with cutoff=0: %s", got)
 	}
 	realNow := time.Now()
 	pinIdentityNow(t, realNow)
@@ -260,7 +281,7 @@ func TestCodexIdentitySourceTimeShiftWhenCutoffDisabled(t *testing.T) {
 }
 
 // session 档的 thread（codex_fingerprint.go 里直接取原值时间戳的那一支）与独立取值的
-// X-Client-Request-Id 也按统一规则平移。
+// X-Client-Request-Id 也按统一规则（账号级 δ）平移。
 func TestCodexIdentitySourceTimeShiftSessionThreadAndClientRequestID(t *testing.T) {
 	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeShift)
 	configureIdentityTimeForTest(t, "")
@@ -271,9 +292,8 @@ func TestCodexIdentitySourceTimeShiftSessionThreadAndClientRequestID(t *testing.
 	h.Set(codexThreadIDHeader, threadV7)
 	for _, id := range []int64{7, 8} {
 		ids := resolveCodexFingerprintIDs(scopedTestAccount(id, auth.CodexFingerprintModeSession), h)
-		seed := fmt.Sprintf("codex2api:codex-thread-id:v2:%d:%s", id, threadV7)
-		if identityTimeMillis(t, ids.threadID) != identityTimeFixtureMilli+5-codexIdentitySourceShiftMilli(seed, threadV7) {
-			t.Fatalf("session-mode thread for account %d not shifted: %s", id, ids.threadID)
+		if identityTimeMillis(t, ids.threadID) != identityTimeFixtureMilli+5-codexAccountSourceShiftMilli(id) {
+			t.Fatalf("session-mode thread for account %d not shifted by δ(accountID): %s", id, ids.threadID)
 		}
 	}
 	requestID := deriveStableCodexUUIDv7("request", identityTimeFixtureMilli+9)
@@ -281,13 +301,102 @@ func TestCodexIdentitySourceTimeShiftSessionThreadAndClientRequestID(t *testing.
 	if x == y || x[:13] == y[:13] || x[:13] == requestID[:13] {
 		t.Fatalf("X-Client-Request-Id not account-scoped with shifted time: %s %s", x, y)
 	}
-	seed := fmt.Sprintf("codex2api:client-request-id:v1:%d:%s", 7, requestID)
-	if identityTimeMillis(t, x) != identityTimeFixtureMilli+9-codexIdentitySourceShiftMilli(seed, requestID) {
-		t.Fatalf("X-Client-Request-Id time is not source − δ: %s", x)
+	if identityTimeMillis(t, x) != identityTimeFixtureMilli+9-codexAccountSourceShiftMilli(7) {
+		t.Fatalf("X-Client-Request-Id time is not source − δ(accountID): %s", x)
 	}
 	if scopedClientRequestID(7, scopedAnchorTime.UnixMilli(), requestID) != x {
 		t.Fatal("X-Client-Request-Id derivation not stable")
 	}
 	// 非 v7 原值：规则 2。
 	assertAnchored(t, "opaque request id", scopedClientRequestID(7, scopedAnchorTime.UnixMilli(), "per-request-random"), scopedAnchorTime)
+}
+
+// TestCodexIdentityAccountShiftPreservesCausalOrderAndTurnStart 模拟 200 组多轮会话，
+// 验证同一账号下 session/thread/parent_turn/turn_id 与 turn_started_at_unix_ms
+// 共享完全相同的账号级 δ(accountID)，既 0% 出现因果时间倒挂，又在不同账号间保持隔离。
+func TestCodexIdentityAccountShiftPreservesCausalOrderAndTurnStart(t *testing.T) {
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeShift)
+	configureIdentityTimeForTest(t, "")
+	previous := CurrentRuntimeSettings()
+	t.Cleanup(func() { ApplyRuntimeSettings(previous) })
+	UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+		s.CodexTurnIDScopeMode = "consistent"
+		return s
+	})
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	pinIdentityNow(t, now)
+	acctA := scopedTestAccount(11, auth.CodexFingerprintModeSession)
+	acctB := scopedTestAccount(22, auth.CodexFingerprintModeSession)
+
+	baseMs := now.Add(-15 * time.Minute).UnixMilli()
+	for i := 0; i < 200; i++ {
+		sessionMs := baseMs + int64(i)*1000
+		threadMs := sessionMs + 25
+		parentTurnMs := threadMs + 40
+		turnMs := parentTurnMs + 150
+		rawTurnStartMs := turnMs + 12
+
+		sessionV7 := deriveStableCodexUUIDv7(fmt.Sprintf("sess-%d", i), sessionMs)
+		threadV7 := deriveStableCodexUUIDv7(fmt.Sprintf("thread-%d", i), threadMs)
+		parentTurnV7 := deriveStableCodexUUIDv7(fmt.Sprintf("pturn-%d", i), parentTurnMs)
+		turnV7 := deriveStableCodexUUIDv7(fmt.Sprintf("turn-%d", i), turnMs)
+
+		rawMeta := fmt.Sprintf(
+			`{"session_id":%q,"thread_id":%q,"turn_id":%q,"parent_turn_id":%q,"root_turn_id":%q,"turn_started_at_unix_ms":%d}`,
+			sessionV7, threadV7, turnV7, parentTurnV7, parentTurnV7, rawTurnStartMs,
+		)
+		downstream := http.Header{}
+		downstream.Set("Session-Id", sessionV7)
+		downstream.Set(codexThreadIDHeader, threadV7)
+		downstream.Set("X-Codex-Turn-Metadata", rawMeta)
+
+		rawBody := []byte(fmt.Sprintf(
+			`{"model":"gpt-5.4","prompt_cache_key":%q,"client_metadata":{"session_id":%q,"thread_id":%q,"turn_id":%q,"parent_turn_id":%q,"root_turn_id":%q,"turn_started_at_unix_ms":%d,"x-codex-turn-metadata":%q}}`,
+			sessionV7, sessionV7, threadV7, turnV7, parentTurnV7, parentTurnV7, rawTurnStartMs, rawMeta,
+		))
+
+		outByAcct := make(map[int64]struct {
+			sessMs, threadMs, parentMs, turnMs, headerStartMs, embedStartMs, flatStartMs int64
+		}, 2)
+		for _, acct := range []*auth.Account{acctA, acctB} {
+			hdrs := http.Header{}
+			hdrs.Set("X-Codex-Turn-Metadata", rawMeta)
+			ApplyCodexFingerprintHeaders(hdrs, acct, downstream, "")
+			bodyOut := ApplyCodexFingerprintToBody(rawBody, acct, downstream, "")
+
+			headerMeta := hdrs.Get("X-Codex-Turn-Metadata")
+			embedMeta := gjson.GetBytes(bodyOut, "client_metadata.x-codex-turn-metadata").String()
+
+			outSession := gjson.Get(headerMeta, "session_id").String()
+			outThread := gjson.Get(headerMeta, "thread_id").String()
+			outParent := gjson.Get(headerMeta, "parent_turn_id").String()
+			outTurn := gjson.Get(headerMeta, "turn_id").String()
+
+			sMs := identityTimeMillis(t, outSession)
+			thMs := identityTimeMillis(t, outThread)
+			pMs := identityTimeMillis(t, outParent)
+			tMs := identityTimeMillis(t, outTurn)
+			if !(sMs <= thMs && thMs <= pMs && pMs <= tMs) {
+				t.Fatalf("session %d acct %d causal order broken: sess=%d thread=%d parent=%d turn=%d", i, acct.ID(), sMs, thMs, pMs, tMs)
+			}
+
+			headerStart := gjson.Get(headerMeta, "turn_started_at_unix_ms").Int()
+			embedStart := gjson.Get(embedMeta, "turn_started_at_unix_ms").Int()
+			flatStart := gjson.GetBytes(bodyOut, "client_metadata.turn_started_at_unix_ms").Int()
+			if headerStart != embedStart || headerStart != flatStart {
+				t.Fatalf("session %d acct %d turn_started_at_unix_ms mismatch: header=%d embed=%d flat=%d", i, acct.ID(), headerStart, embedStart, flatStart)
+			}
+			if headerStart-tMs != rawTurnStartMs-turnMs {
+				t.Fatalf("session %d acct %d turn_start delta mismatch: shifted=%d raw=%d", i, acct.ID(), headerStart-tMs, rawTurnStartMs-turnMs)
+			}
+			outByAcct[acct.ID()] = struct {
+				sessMs, threadMs, parentMs, turnMs, headerStartMs, embedStartMs, flatStartMs int64
+			}{sMs, thMs, pMs, tMs, headerStart, embedStart, flatStart}
+		}
+		aOut, bOut := outByAcct[acctA.ID()], outByAcct[acctB.ID()]
+		if aOut.sessMs == bOut.sessMs || aOut.turnMs == bOut.turnMs || aOut.headerStartMs == bOut.headerStartMs {
+			t.Fatalf("session %d accounts 11 and 22 shared shifted timestamps: %+v vs %+v", i, aOut, bOut)
+		}
+	}
 }

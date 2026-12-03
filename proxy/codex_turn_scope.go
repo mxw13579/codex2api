@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,7 +126,7 @@ func scopedCodexTurnIDAnchored(accountID, anchorMilli int64, original string) st
 			copy(ts[2:], src[:6])
 			ms := int64(binary.BigEndian.Uint64(ts[:]))
 			var shifted int64
-			if delta := codexIdentitySourceShiftMilli(seed, trimmed); ms >= delta {
+			if delta := codexAccountSourceShiftMilli(accountID); ms >= delta {
 				shifted = ms - delta
 			} else if anchored, ok := codexIdentityAnchoredUnixMilli(seed, anchorMilli); ok {
 				// 原值时间戳不足 δ：不保留原值时间（否则两个账号前缀相同），按规则 2 / 3 回落。
@@ -140,6 +141,28 @@ func scopedCodexTurnIDAnchored(accountID, anchorMilli int64, original string) st
 	u[6] = (u[6] & 0x0f) | (src[6] & 0xf0) // 保留原值版本位
 	u[8] = (u[8] & 0x3f) | 0x80            // RFC 4122 variant
 	return u.String()
+}
+
+// scopedCodexTurnStartedAtUnixMilli 把真实区间内的 turn_started_at_unix_ms
+// 减去与账号其它派生 ID 相同的账号级 δ(accountID)，使同回合的 turn_id 与
+// turn_started_at_unix_ms 在同一账号下保持精确差值、跨账号互相隔离。
+// 仅在 integer JSON 数字且落在 [codexIdentityDefaultCutoffMilli, now+10min] 内生效。
+func scopedCodexTurnStartedAtUnixMilli(accountID int64, existing gjson.Result) (int64, bool) {
+	if accountID <= 0 || !codexIdentitySourceTimeShifted() || existing.Type != gjson.Number {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(strings.TrimSpace(existing.Raw), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	if ms < codexIdentityDefaultCutoffMilli || ms > codexIdentityNow().UnixMilli()+codexIdentityFutureSkewMilli {
+		return 0, false
+	}
+	shifted := ms - codexAccountSourceShiftMilli(accountID)
+	if shifted < codexIdentityDefaultCutoffMilli {
+		return 0, false
+	}
+	return shifted, true
 }
 
 // scopeCodexTurnMetadataJSON 按派生方式改写 turn metadata JSON 里的 turn 标识。
@@ -163,6 +186,14 @@ func scopeCodexTurnMetadataJSON(raw string, accountID, anchorMilli int64, mode s
 		raw = updated
 		changed = true
 	}
+	if mode != turnScopeOff {
+		if shifted, ok := scopedCodexTurnStartedAtUnixMilli(accountID, gjson.Get(raw, "turn_started_at_unix_ms")); ok {
+			if updated, err := sjson.Set(raw, "turn_started_at_unix_ms", shifted); err == nil {
+				raw = updated
+				changed = true
+			}
+		}
+	}
 	return raw, changed
 }
 
@@ -180,6 +211,14 @@ func scopeCodexTurnBodyFields(body []byte, accountID, anchorMilli int64, mode st
 		}
 		if updated, err := sjson.SetBytes(body, path, scoped); err == nil {
 			body = updated
+		}
+	}
+	if mode != turnScopeOff {
+		const path = "client_metadata.turn_started_at_unix_ms"
+		if shifted, ok := scopedCodexTurnStartedAtUnixMilli(accountID, gjson.GetBytes(body, path)); ok {
+			if updated, err := sjson.SetBytes(body, path, shifted); err == nil {
+				body = updated
+			}
 		}
 	}
 	return body

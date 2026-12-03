@@ -75,6 +75,10 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("Codex web search function name: %s", proxy.CodexWebSearchFunctionName())
+	if err := proxy.ConfigureCodexResponsesWebSearchModeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex Responses web search mode: %s (native = default | bridge)", proxy.CodexResponsesWebSearchMode())
 	if err := proxy.ConfigureCodexInstallationIDScopeFromEnv(); err != nil {
 		log.Fatal(err)
 	}
@@ -83,6 +87,10 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("Codex TLS session cache scope: %s (transport | global)", proxy.CodexTLSSessionCacheScope())
+	if err := proxy.ConfigureCodexTurnMetadataWorkspacesFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex turn metadata workspaces: %s (keep = default | scrub)", proxy.CodexTurnMetadataWorkspaces())
 	if err := proxy.ConfigureCodexSubscriptionWebSyncFromEnv(); err != nil {
 		log.Fatal(err)
 	}
