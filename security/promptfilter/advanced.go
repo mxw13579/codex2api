@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -146,8 +147,18 @@ type EnforcementConfig struct {
 	LocalBlockMessage        string   `json:"local_block_message,omitempty"`
 	ConversationLockEnabled  bool     `json:"conversation_lock_enabled"`
 	ConversationLockTTLHours int      `json:"conversation_lock_ttl_hours"`
-	UserCyberCooldownMinutes int      `json:"user_cyber_cooldown_minutes"`
-	CYBStrikeEnabled         bool     `json:"cyb_strike_enabled"`
+	// ConversationLockTTLMinutes 优先于 ConversationLockTTLHours；0 / 未设置时
+	// 回退为 ConversationLockTTLHours*60，便于直接配置 30 分钟短锁。
+	ConversationLockTTLMinutes int `json:"conversation_lock_ttl_minutes,omitempty"`
+	// ConversationLockTriggerCount 是同一明确会话在 ConversationLockWindowMinutes
+	// 内收到第几次上游 cyber_policy 才锁定整个会话；0 / 未设置视为 1（旧行为）。
+	// 未达到次数前只对该次非公共桶 prompt_fingerprint 冷却
+	// UserCyberCooldownMinutes。
+	ConversationLockTriggerCount int `json:"conversation_lock_trigger_count,omitempty"`
+	// ConversationLockWindowMinutes 是触发次数的计数窗口；0 / 未设置视为 30。
+	ConversationLockWindowMinutes int  `json:"conversation_lock_window_minutes,omitempty"`
+	UserCyberCooldownMinutes      int  `json:"user_cyber_cooldown_minutes"`
+	CYBStrikeEnabled              bool `json:"cyb_strike_enabled"`
 	// LocalSevereStrikeEnabled 决定本地判定的**最高置信度**严重违规
 	// (当前用户直接发出 + 敏感意图 + 终局 strict/category 命中)是否累计到
 	// NewAPI 用户身上,从而触发 NewAPI 侧的 CYB 累计与自动封号。
@@ -175,7 +186,87 @@ const (
 	MinUserCyberCooldownMinutes     = 1
 	MaxUserCyberCooldownMinutes     = 24 * 60
 	MaxLocalBlockMessageRunes       = 2000
+
+	DefaultConversationLockTTLHours      = 168
+	MaxConversationLockTTLHours          = 30 * 24
+	MaxConversationLockTTLMinutes        = MaxConversationLockTTLHours * 60
+	DefaultConversationLockTriggerCount  = 1
+	MaxConversationLockTriggerCount      = 10
+	DefaultConversationLockWindowMinutes = 30
+	MaxConversationLockWindowMinutes     = 24 * 60
 )
+
+// ConversationLockPolicy is the normalized scalar subset of EnforcementConfig
+// consumed by the relay's conversation-lock hot path. Computing it never
+// allocates, so request-time callers avoid a full NormalizeAdvancedConfig.
+type ConversationLockPolicy struct {
+	Enabled      bool
+	TTL          time.Duration
+	UserCooldown time.Duration
+	TriggerCount int
+	Window       time.Duration
+}
+
+// ConversationLockPolicy applies the same rules as NormalizeAdvancedConfig to
+// the conversation-lock fields and resolves the optional ones to their
+// effective values: an unset trigger count means one CYB locks the
+// conversation, an unset window is 30 minutes, and an unset minute TTL falls
+// back to ConversationLockTTLHours.
+func (e EnforcementConfig) ConversationLockPolicy() ConversationLockPolicy {
+	normalizeConversationLockFields(&e)
+	ttl := time.Duration(e.ConversationLockTTLHours) * time.Hour
+	if e.ConversationLockTTLMinutes > 0 {
+		ttl = time.Duration(e.ConversationLockTTLMinutes) * time.Minute
+	}
+	triggerCount := e.ConversationLockTriggerCount
+	if triggerCount == 0 {
+		triggerCount = DefaultConversationLockTriggerCount
+	}
+	window := e.ConversationLockWindowMinutes
+	if window == 0 {
+		window = DefaultConversationLockWindowMinutes
+	}
+	return ConversationLockPolicy{
+		Enabled:      e.ConversationLockEnabled,
+		TTL:          ttl,
+		UserCooldown: time.Duration(e.UserCyberCooldownMinutes) * time.Minute,
+		TriggerCount: triggerCount,
+		Window:       time.Duration(window) * time.Minute,
+	}
+}
+
+// normalizeConversationLockFields clamps every conversation-lock scalar.
+// The optional fields (trigger count, window, minute TTL) keep zero as "unset"
+// so omitempty leaves them out of persisted documents; negative values are
+// treated as unset and oversized values are clamped. ConversationLockPolicy
+// resolves unset values to the pre-trigger-count behavior.
+func normalizeConversationLockFields(e *EnforcementConfig) {
+	if e.ConversationLockTTLHours <= 0 {
+		e.ConversationLockTTLHours = DefaultConversationLockTTLHours
+	}
+	if e.ConversationLockTTLHours > MaxConversationLockTTLHours {
+		e.ConversationLockTTLHours = MaxConversationLockTTLHours
+	}
+	e.ConversationLockTTLMinutes = clampOptionalConversationLockField(e.ConversationLockTTLMinutes, MaxConversationLockTTLMinutes)
+	e.ConversationLockTriggerCount = clampOptionalConversationLockField(e.ConversationLockTriggerCount, MaxConversationLockTriggerCount)
+	e.ConversationLockWindowMinutes = clampOptionalConversationLockField(e.ConversationLockWindowMinutes, MaxConversationLockWindowMinutes)
+	if e.UserCyberCooldownMinutes < MinUserCyberCooldownMinutes {
+		e.UserCyberCooldownMinutes = DefaultUserCyberCooldownMinutes
+	}
+	if e.UserCyberCooldownMinutes > MaxUserCyberCooldownMinutes {
+		e.UserCyberCooldownMinutes = MaxUserCyberCooldownMinutes
+	}
+}
+
+func clampOptionalConversationLockField(value, max int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
 
 type NormalizationConfig struct {
 	Enabled           bool `json:"enabled"`
@@ -310,7 +401,7 @@ func DefaultAdvancedConfig() AdvancedConfig {
 		Output:          OutputConfig{BufferBytes: 4096, OverlapBytes: 512, StrictOnly: true},
 		Intelligence:    IntelligenceConfig{IntervalHours: 24, Queries: DefaultIntelligenceQueries(), MaxSearchResults: 20, Model: "gpt-5.5", MaxModelCalls: 1},
 		NewAPI:          NewAPIConfig{MaxClockSkewSeconds: 120},
-		Enforcement:     EnforcementConfig{TerminalBypassModels: []string{"codex-auto-review"}, ApprovalReviewModels: []string{"codex-auto-review"}, ConversationLockEnabled: true, ConversationLockTTLHours: 168, UserCyberCooldownMinutes: DefaultUserCyberCooldownMinutes, CYBStrikeEnabled: false, LocalSevereStrikeEnabled: true},
+		Enforcement:     EnforcementConfig{TerminalBypassModels: []string{"codex-auto-review"}, ApprovalReviewModels: []string{"codex-auto-review"}, ConversationLockEnabled: true, ConversationLockTTLHours: DefaultConversationLockTTLHours, UserCyberCooldownMinutes: DefaultUserCyberCooldownMinutes, CYBStrikeEnabled: false, LocalSevereStrikeEnabled: true},
 		Guard:           DefaultGuardConfig(),
 	}
 }
@@ -794,18 +885,7 @@ func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
 		localBlockMessage = localBlockMessage[:MaxLocalBlockMessageRunes]
 	}
 	cfg.Enforcement.LocalBlockMessage = strings.TrimSpace(string(localBlockMessage))
-	if cfg.Enforcement.ConversationLockTTLHours <= 0 {
-		cfg.Enforcement.ConversationLockTTLHours = d.Enforcement.ConversationLockTTLHours
-	}
-	if cfg.Enforcement.ConversationLockTTLHours > 30*24 {
-		cfg.Enforcement.ConversationLockTTLHours = 30 * 24
-	}
-	if cfg.Enforcement.UserCyberCooldownMinutes < MinUserCyberCooldownMinutes {
-		cfg.Enforcement.UserCyberCooldownMinutes = d.Enforcement.UserCyberCooldownMinutes
-	}
-	if cfg.Enforcement.UserCyberCooldownMinutes > MaxUserCyberCooldownMinutes {
-		cfg.Enforcement.UserCyberCooldownMinutes = MaxUserCyberCooldownMinutes
-	}
+	normalizeConversationLockFields(&cfg.Enforcement)
 	if cfg.Normalization.MaxDecodeRuns <= 0 {
 		cfg.Normalization.MaxDecodeRuns = d.Normalization.MaxDecodeRuns
 	}

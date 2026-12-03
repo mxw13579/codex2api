@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -91,14 +92,99 @@ type PromptConversationLockInput struct {
 	LockedAt           time.Time
 }
 
-var promptConversationLockSchemaMu sync.Mutex
+// promptConversationLockState holds per-DB conversation-lock bookkeeping: the
+// one-time schema guard and the in-process release listeners. It lives on the
+// DB instance so independent databases (tests, template clones) never share a
+// global DDL mutex or each other's listeners.
+type promptConversationLockState struct {
+	schemaReady atomic.Bool
+	schemaMu    sync.Mutex
+	// schemaApplied counts successful DDL passes; tests assert it stays at one.
+	schemaApplied atomic.Int64
 
+	listenerMu     sync.RWMutex
+	listeners      map[uint64]func(PromptConversationLockRelease)
+	nextListenerID uint64
+}
+
+// PromptConversationLockRelease describes lock rows that just left the active
+// state through an administrator unlock or an automatic TTL expiry. Platform
+// and NewAPIUserID are set when the release covered one verified user scope.
+type PromptConversationLockRelease struct {
+	LockKeys     []string
+	Platform     string
+	NewAPIUserID string
+}
+
+// AddPromptConversationLockReleaseListener registers fn to run after lock rows
+// are released by this DB instance. The relay uses it to drop the matching
+// in-memory and shared-cache entries without polling the table. The returned
+// function removes the listener.
+func (db *DB) AddPromptConversationLockReleaseListener(fn func(PromptConversationLockRelease)) func() {
+	if db == nil || fn == nil {
+		return func() {}
+	}
+	state := &db.promptConversationLocks
+	state.listenerMu.Lock()
+	if state.listeners == nil {
+		state.listeners = make(map[uint64]func(PromptConversationLockRelease))
+	}
+	state.nextListenerID++
+	id := state.nextListenerID
+	state.listeners[id] = fn
+	state.listenerMu.Unlock()
+	return func() {
+		state.listenerMu.Lock()
+		delete(state.listeners, id)
+		state.listenerMu.Unlock()
+	}
+}
+
+func (db *DB) notifyPromptConversationLockRelease(release PromptConversationLockRelease) {
+	if db == nil || len(release.LockKeys) == 0 {
+		return
+	}
+	state := &db.promptConversationLocks
+	state.listenerMu.RLock()
+	listeners := make([]func(PromptConversationLockRelease), 0, len(state.listeners))
+	for _, fn := range state.listeners {
+		listeners = append(listeners, fn)
+	}
+	state.listenerMu.RUnlock()
+	for _, fn := range listeners {
+		fn(release)
+	}
+}
+
+// ensurePromptConversationLocksTable runs the lock-table DDL at most once per
+// DB instance. database.New already calls it during startup, so request-time
+// readers and writers only pay one atomic load. A failed attempt is not
+// cached: the next caller retries instead of being locked out by one canceled
+// context.
 func (db *DB) ensurePromptConversationLocksTable(ctx context.Context) error {
 	if db == nil {
 		return errors.New("database unavailable")
 	}
-	promptConversationLockSchemaMu.Lock()
-	defer promptConversationLockSchemaMu.Unlock()
+	state := &db.promptConversationLocks
+	if state.schemaReady.Load() {
+		return nil
+	}
+	state.schemaMu.Lock()
+	defer state.schemaMu.Unlock()
+	if state.schemaReady.Load() {
+		return nil
+	}
+	if err := db.applyPromptConversationLocksSchema(ctx); err != nil {
+		return err
+	}
+	state.schemaApplied.Add(1)
+	state.schemaReady.Store(true)
+	return nil
+}
+
+// applyPromptConversationLocksSchema executes the idempotent DDL statements.
+// Only ensurePromptConversationLocksTable and migration tests call it.
+func (db *DB) applyPromptConversationLocksSchema(ctx context.Context) error {
 	idType := "BIGSERIAL PRIMARY KEY"
 	timeType := "TIMESTAMPTZ"
 	if db.isSQLite() {
@@ -214,6 +300,14 @@ func normalizePromptConversationLockInput(input PromptConversationLockInput) (Pr
 		input.LockedAt = input.LockedAt.UTC()
 	}
 	return input, nil
+}
+
+// NormalizePromptConversationLockInput applies the same validation and
+// truncation as LockPromptConversation. The relay activates locks in memory
+// before the asynchronous table write, so it must reject exactly the inputs the
+// table would reject.
+func NormalizePromptConversationLockInput(input PromptConversationLockInput) (PromptConversationLockInput, error) {
+	return normalizePromptConversationLockInput(input)
 }
 
 // LockPromptConversation activates a lock for a new verified upstream CYB
@@ -361,6 +455,37 @@ func (db *DB) GetActivePromptConversationLockBySessionHashWithTTL(ctx context.Co
 	})
 }
 
+// MaxActivePromptConversationLockRestoreRows bounds one restore pass so a
+// pathological table can never stall a relay instance's background refresh.
+const MaxActivePromptConversationLockRestoreRows = 20000
+
+// ListActivePromptConversationLocks returns active lock rows locked after
+// since, newest first, so a truncated result keeps the most recent locks. It
+// is read-only: stale rows stay untouched and are filtered by the caller's
+// TTL, exactly like the admin restriction listing.
+func (db *DB) ListActivePromptConversationLocks(ctx context.Context, since time.Time, limit int) ([]*PromptConversationLock, error) {
+	if err := db.ensurePromptConversationLocksTable(ctx); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > MaxActivePromptConversationLockRestoreRows {
+		limit = MaxActivePromptConversationLockRestoreRows
+	}
+	rows, err := db.conn.QueryContext(ctx, promptConversationLockSelect+` WHERE status='active' AND locked_at>$1 ORDER BY locked_at DESC, id DESC LIMIT $2`, since.UTC(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]*PromptConversationLock, 0, 16)
+	for rows.Next() {
+		item, err := scanPromptConversationLock(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (db *DB) expirePromptConversationLockIfNeeded(ctx context.Context, item *PromptConversationLock, ttl time.Duration, reload func() (*PromptConversationLock, error)) (*PromptConversationLock, error) {
 	if item == nil || ttl <= 0 {
 		return item, nil
@@ -382,6 +507,7 @@ func (db *DB) expirePromptConversationLockIfNeeded(ctx context.Context, item *Pr
 		return nil, err
 	}
 	if rows > 0 {
+		db.notifyPromptConversationLockRelease(PromptConversationLockRelease{LockKeys: []string{item.LockKey}})
 		return nil, sql.ErrNoRows
 	}
 	return reload()
@@ -410,7 +536,10 @@ func (db *DB) UnlockPromptConversation(ctx context.Context, lockKey, reason stri
 	if rows == 0 {
 		return nil, sql.ErrNoRows
 	}
-	return db.GetPromptConversationLock(ctx, lockKey)
+	item, err := db.GetPromptConversationLock(ctx, lockKey)
+	release := PromptConversationLockRelease{LockKeys: []string{strings.ToLower(strings.TrimSpace(lockKey))}}
+	db.notifyPromptConversationLockRelease(release)
+	return item, err
 }
 
 // UnlockPromptConversationUserCooldown releases every active CYB restriction
@@ -454,5 +583,8 @@ func (db *DB) UnlockPromptConversationUserCooldown(ctx context.Context, platform
 	if len(keys) == 0 {
 		return nil, sql.ErrNoRows
 	}
+	db.notifyPromptConversationLockRelease(PromptConversationLockRelease{
+		LockKeys: append([]string(nil), keys...), Platform: platform, NewAPIUserID: newAPIUserID,
+	})
 	return keys, nil
 }

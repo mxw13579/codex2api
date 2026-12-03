@@ -77,6 +77,7 @@ func TestLocalBlockLocksConversationBeforeReachingUpstream(t *testing.T) {
 	if !ok {
 		t.Fatal("本地 block 后无法解析会话锁身份")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	lock, err := db.GetActivePromptConversationLock(t.Context(), lockIdentity.LockKey)
 	if err != nil || lock == nil {
 		t.Fatalf("本地 block 未在发往上游前锁定会话: lock=%#v err=%v", lock, err)
@@ -142,6 +143,7 @@ func TestConversationLockIdentityFallsBackWithoutNewAPISignature(t *testing.T) {
 	if !ok {
 		t.Fatal("无 NewAPI 签名时无法解析降级会话锁身份")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLock(t.Context(), lockIdentity.LockKey); err != nil {
 		t.Fatalf("无 NewAPI 签名时本地 block 未锁定会话: %v", err)
 	}
@@ -195,6 +197,7 @@ func TestCodexLocalFallbackSessionHashMatchesAuditAndLockLookup(t *testing.T) {
 	if identity.SessionHash == "" || audit.SessionHash == "" || identity.SessionHash != audit.SessionHash {
 		t.Fatalf("codex-local session hash mismatch: lock=%q audit=%q", identity.SessionHash, audit.SessionHash)
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), audit.SessionHash)
 	if err != nil {
 		t.Fatalf("后台按审计 session_hash 查询不到本地锁: %v", err)
@@ -288,6 +291,7 @@ func TestCodexLocalFallbackSessionHashUsesBodyMetadataAtRealIngress(t *testing.T
 	if audit.SessionHash == "" || audit.SessionHash != identity.SessionHash {
 		t.Fatalf("body-only hash mismatch: audit=%q lock=%q", audit.SessionHash, identity.SessionHash)
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), audit.SessionHash); err != nil {
 		t.Fatalf("body-only session hash 无法定位活动锁: %v", err)
 	}
@@ -321,6 +325,7 @@ func TestWebSocketLocalBlockLocksConversationBeforeReachingUpstream(t *testing.T
 	if !ok {
 		t.Fatal("WS 路径本地 block 后无法解析会话锁身份")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLock(t.Context(), identity.LockKey); err != nil {
 		t.Fatalf("WS 路径本地 block 未在发往上游前锁定会话: %v", err)
 	}
