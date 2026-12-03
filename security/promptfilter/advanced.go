@@ -60,12 +60,17 @@ const (
 // New source layers default to profile-controlled behavior; the balanced
 // profile scans only the current user prompt, preserving legacy behavior.
 type GuardConfig struct {
-	Mode                  string                 `json:"mode"`
-	DefaultProfile        string                 `json:"default_profile"`
-	AllowTrustedOverrides bool                   `json:"allow_trusted_overrides"`
-	ProviderProfiles      map[string]string      `json:"provider_profiles,omitempty"`
-	Layers                GuardLayerConfig       `json:"layers"`
-	Performance           GuardPerformanceConfig `json:"performance"`
+	Mode                  string            `json:"mode"`
+	DefaultProfile        string            `json:"default_profile"`
+	AllowTrustedOverrides bool              `json:"allow_trusted_overrides"`
+	ProviderProfiles      map[string]string `json:"provider_profiles,omitempty"`
+	// CyberOnlyEnforcement 打开后，warn/enforce 只统计网络安全类别的证据
+	// （见 cyberEnforcementCategories）；其他类别、单独的敏感词、以及不伴随
+	// 网络安全规则命中的纯提示词注入只保留影子审计，不再产生拦截或警告。
+	// 默认关闭；关闭时 JSON 中省略该字段，使默认配置的序列化与旧版本逐字节一致。
+	CyberOnlyEnforcement bool                   `json:"cyber_only_enforcement,omitempty"`
+	Layers               GuardLayerConfig       `json:"layers"`
+	Performance          GuardPerformanceConfig `json:"performance"`
 }
 
 // GuardPerformanceConfig controls transparent local scan acceleration and the
@@ -122,7 +127,25 @@ type GuardLayerConfig struct {
 
 type GuardLayerModeConfig struct {
 	Mode string `json:"mode"`
+	// Threshold 覆盖该层在 warn/enforce 下的拦截阈值；0 表示使用默认值：
+	// 当前用户层沿用全局阈值，tool_arguments/tool_output 为 max(全局阈值, 100)，
+	// system/developer 为 max(全局阈值, 150)。
+	Threshold int `json:"threshold,omitempty"`
+	// StrictOnly 覆盖该层在 warn/enforce 下是否只统计 Strict 规则；nil 表示使用
+	// 默认值：辅助层只统计 Strict 规则，当前用户层统计全部判定规则。
+	StrictOnly *bool `json:"strict_only,omitempty"`
 }
+
+const (
+	// MaxGuardLayerThreshold 是单层阈值覆盖的上限，超过时按上限处理。
+	MaxGuardLayerThreshold = 1000
+	// DefaultGuardAuxiliaryThreshold 是 tool_arguments/tool_output 在
+	// warn/enforce 下的最低默认拦截阈值。
+	DefaultGuardAuxiliaryThreshold = 100
+	// DefaultGuardInstructionLayerThreshold 是 system/developer 在
+	// warn/enforce 下的最低默认拦截阈值。
+	DefaultGuardInstructionLayerThreshold = 150
+)
 
 // NewAPIConfig controls signed identity verification for the request-local
 // Codex2API Key binding. Enabled is runtime-only: persisted/global configuration
@@ -503,7 +526,8 @@ func parseAdvancedConfigObject(raw string) (map[string]json.RawMessage, error) {
 func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg AdvancedConfig) (string, error) {
 	removeAdvancedConfigSensitiveFields(root)
 	removeAdvancedConfigRetiredFields(root)
-	knownRaw, err := json.Marshal(NormalizeAdvancedConfig(cfg))
+	normalized := NormalizeAdvancedConfig(cfg)
+	knownRaw, err := json.Marshal(normalized)
 	if err != nil {
 		return "", err
 	}
@@ -514,6 +538,7 @@ func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg Advanced
 	if err := mergeAdvancedConfigObjects(root, known, ""); err != nil {
 		return "", err
 	}
+	reconcileGuardOverrideKeys(root, normalized.Guard)
 	formatted, err := json.Marshal(root)
 	if err != nil {
 		return "", err
@@ -588,6 +613,112 @@ func removeAdvancedConfigRetiredFields(root map[string]json.RawMessage) {
 		if err == nil {
 			root[rootKey] = encoded
 		}
+	}
+}
+
+// reconcileGuardOverrideKeys makes the persisted document agree with the
+// effective guard overrides. These fields use omitempty so MarshalAdvancedConfig
+// (and therefore the NewAPI rule version digest) stays byte-identical for the
+// default configuration. Because the known overlay omits unset values, a stale
+// raw value — including a case variant that encoding/json would still decode —
+// could otherwise survive a round trip and resurrect an override the runtime
+// configuration no longer has. cyber_only_enforcement is always written
+// explicitly to the document so the settings UI sees the effective switch;
+// unset per-layer threshold/strict_only keys are removed.
+func reconcileGuardOverrideKeys(root map[string]json.RawMessage, guard GuardConfig) {
+	for rootKey, raw := range root {
+		if !strings.EqualFold(strings.TrimSpace(rootKey), "guard") {
+			continue
+		}
+		guardObject, ok := decodeAdvancedConfigObject(raw)
+		if !ok {
+			continue
+		}
+		deleteAdvancedConfigKeysFold(guardObject, "cyber_only_enforcement")
+		guardObject["cyber_only_enforcement"] = json.RawMessage(strconv.FormatBool(guard.CyberOnlyEnforcement))
+		for layersKey, layersRaw := range guardObject {
+			if !strings.EqualFold(strings.TrimSpace(layersKey), "layers") {
+				continue
+			}
+			layers, ok := decodeAdvancedConfigObject(layersRaw)
+			if !ok {
+				continue
+			}
+			layersChanged := false
+			for layerKey, layerRaw := range layers {
+				layerConfig, known := guardLayerModeConfigByName(guard.Layers, layerKey)
+				if !known {
+					continue
+				}
+				layer, ok := decodeAdvancedConfigObject(layerRaw)
+				if !ok {
+					continue
+				}
+				layerChanged := false
+				if layerConfig.Threshold == 0 {
+					layerChanged = deleteAdvancedConfigKeysFold(layer, "threshold") || layerChanged
+				}
+				if layerConfig.StrictOnly == nil {
+					layerChanged = deleteAdvancedConfigKeysFold(layer, "strict_only") || layerChanged
+				}
+				if !layerChanged {
+					continue
+				}
+				if encoded, err := json.Marshal(layer); err == nil {
+					layers[layerKey] = encoded
+					layersChanged = true
+				}
+			}
+			if !layersChanged {
+				continue
+			}
+			if encoded, err := json.Marshal(layers); err == nil {
+				guardObject[layersKey] = encoded
+			}
+		}
+		if encoded, err := json.Marshal(guardObject); err == nil {
+			root[rootKey] = encoded
+		}
+	}
+}
+
+func deleteAdvancedConfigKeysFold(object map[string]json.RawMessage, wanted string) bool {
+	deleted := false
+	for key := range object {
+		if strings.EqualFold(strings.TrimSpace(key), wanted) {
+			delete(object, key)
+			deleted = true
+		}
+	}
+	return deleted
+}
+
+// guardLayerModeConfigByName resolves a persisted layer key, matched
+// case-insensitively like encoding/json, to its effective configuration.
+func guardLayerModeConfigByName(layers GuardLayerConfig, name string) (GuardLayerModeConfig, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case string(OriginCurrentUser):
+		return layers.CurrentUser, true
+	case string(OriginHistory):
+		return layers.History, true
+	case string(OriginSystem):
+		return layers.System, true
+	case string(OriginDeveloper):
+		return layers.Developer, true
+	case string(OriginInstructions):
+		return layers.Instructions, true
+	case string(OriginToolOutput):
+		return layers.ToolOutput, true
+	case string(OriginToolArguments):
+		return layers.ToolArguments, true
+	case string(OriginAttachmentRefs):
+		return layers.AttachmentRefs, true
+	case string(OriginSessionContext):
+		return layers.SessionContext, true
+	case string(OriginAttachmentContent):
+		return layers.AttachmentContent, true
+	default:
+		return GuardLayerModeConfig{}, false
 	}
 }
 
@@ -1151,15 +1282,47 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 
 	cfg.Layers.CurrentUser.Mode = normalizeGuardMode(cfg.Layers.CurrentUser.Mode, d.Layers.CurrentUser.Mode)
 	cfg.Layers.History.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.History.Mode, d.Layers.History.Mode)
-	cfg.Layers.System.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
-	cfg.Layers.Developer.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
+	// system/developer/tool_output/tool_arguments 允许显式 enforce（经阈值与
+	// Strict 门槛后生效，见 guardOriginCanEnforce）；其余辅助层仍只做影子审计。
+	cfg.Layers.System.Mode = normalizeGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
+	cfg.Layers.Developer.Mode = normalizeGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
 	cfg.Layers.Instructions.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
-	cfg.Layers.ToolOutput.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.ToolOutput.Mode, d.Layers.ToolOutput.Mode)
-	cfg.Layers.ToolArguments.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.ToolArguments.Mode, d.Layers.ToolArguments.Mode)
+	cfg.Layers.ToolOutput.Mode = normalizeGuardMode(cfg.Layers.ToolOutput.Mode, d.Layers.ToolOutput.Mode)
+	cfg.Layers.ToolArguments.Mode = normalizeGuardMode(cfg.Layers.ToolArguments.Mode, d.Layers.ToolArguments.Mode)
 	cfg.Layers.AttachmentRefs.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.AttachmentRefs.Mode, d.Layers.AttachmentRefs.Mode)
 	cfg.Layers.SessionContext.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.SessionContext.Mode, d.Layers.SessionContext.Mode)
 	cfg.Layers.AttachmentContent.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.AttachmentContent.Mode, d.Layers.AttachmentContent.Mode)
+	for _, layer := range guardLayerConfigPointers(&cfg.Layers) {
+		layer.Threshold = normalizeGuardLayerThreshold(layer.Threshold)
+	}
 	return cfg
+}
+
+// guardLayerConfigPointers lists every source layer so per-layer overrides are
+// normalized uniformly. The order is irrelevant to callers.
+func guardLayerConfigPointers(layers *GuardLayerConfig) []*GuardLayerModeConfig {
+	return []*GuardLayerModeConfig{
+		&layers.CurrentUser,
+		&layers.History,
+		&layers.System,
+		&layers.Developer,
+		&layers.Instructions,
+		&layers.ToolOutput,
+		&layers.ToolArguments,
+		&layers.AttachmentRefs,
+		&layers.SessionContext,
+		&layers.AttachmentContent,
+	}
+}
+
+func normalizeGuardLayerThreshold(threshold int) int {
+	if threshold <= 0 {
+		return 0
+	}
+	if threshold > MaxGuardLayerThreshold {
+		return MaxGuardLayerThreshold
+	}
+	return threshold
 }
 
 func normalizeAuxiliaryGuardMode(mode string, fallback string) string {

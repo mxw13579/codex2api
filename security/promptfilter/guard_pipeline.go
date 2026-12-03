@@ -34,6 +34,9 @@ type Signal struct {
 	legacyVerdict            *Verdict
 	reviewText               string
 	highConfidenceToolOutput bool
+	// auxiliaryContextEnforcement marks a signal from an explicitly enforced
+	// auxiliary layer that passed the high-confidence gate.
+	auxiliaryContextEnforcement bool
 }
 
 const currentUserPrecheckRevision = "legacy-regex-current-user-v2"
@@ -1342,15 +1345,27 @@ func (d LegacyRegexDetector) Detect(_ context.Context, envelope RequestEnvelope,
 		if layerMode == GuardModeOff {
 			continue
 		}
+		// An explicitly enforced auxiliary layer scores only text that is not
+		// a recognized official client template; shadow layers keep scanning the
+		// complete segment exactly as before.
+		scanText, auxiliaryEnforcing, skip := auxiliaryEnforcementScanText(aggregate, layerMode)
+		if skip {
+			continue
+		}
 		maxScanBytes := detectionContext.Guard.Performance.MaxAuxiliaryBytes
 		if aggregate.Origin == OriginCurrentUser || aggregate.Origin == OriginApplicationCandidate {
 			maxScanBytes = detectionContext.Guard.Performance.MaxCurrentUserBytes
 		}
-		verdict := cache.inspectWithBudget(engine, aggregate.Text, detectionContext.Guard.Performance, maxScanBytes, aggregate.Truncated)
+		verdict := cache.inspectWithBudget(engine, scanText, detectionContext.Guard.Performance, maxScanBytes, aggregate.Truncated)
 		if len(verdict.Matched) == 0 {
 			continue
 		}
-		signal := legacySignalFromVerdict(verdict, aggregate.Origin, layerMode, legacySignalCorrelation(aggregate.Text, verdict.Matched), "")
+		signal := legacySignalFromVerdict(verdict, aggregate.Origin, layerMode, legacySignalCorrelation(scanText, verdict.Matched), "")
+		if auxiliaryEnforcing {
+			// The exact scored evidence is what review and audit must see for a
+			// context block, not unrelated current-user text.
+			signal.reviewText = safeUTF8Prefix(scanText, 16*1024)
+		}
 		if aggregate.Origin == OriginToolOutput && highConfidenceOperationalToolOutput(aggregate.Text, verdict) {
 			signal.highConfidenceToolOutput = true
 			signal.LayerMode = capGuardMode(GuardModeEnforce, detectionContext.GlobalMode)
@@ -1892,14 +1907,19 @@ func (DefaultGuardPolicy) Decide(request GuardRequest, detectionContext Detectio
 	for index := range decision.Signals {
 		signal := &decision.Signals[index]
 		compatibilityBlock := signal.Origin == OriginToolOutput && signal.highConfidenceToolOutput
-		if !guardOriginCanEnforce(signal.Origin) && !compatibilityBlock && (signal.LayerMode == GuardModeEnforce || signal.LayerMode == GuardModeWarn) {
+		if !guardOriginCanEnforce(detectionContext.Guard, signal.Origin) && !compatibilityBlock && (signal.LayerMode == GuardModeEnforce || signal.LayerMode == GuardModeWarn) {
 			// Defense in depth for custom detectors/policies that construct signals
 			// directly instead of using DetectionContext.LayerMode. Auxiliary
-			// provenance normally remains audit-only. The narrowly qualified composite
-			// tool-output signal is an upstream-compatibility boundary: it may stop the
+			// provenance remains audit-only unless the administrator explicitly
+			// enforces that layer. The narrowly qualified composite tool-output
+			// signal is an upstream-compatibility boundary: it may stop the
 			// request, but it is never terminal evidence and never creates a strike.
 			signal.LayerMode = GuardModeShadow
 		}
+		// Explicitly enforced auxiliary layers must clear a strict-rule
+		// threshold, and Cyber-Only (when enabled) restricts every enforcing
+		// signal to cyber evidence. Both cap a failing signal to shadow.
+		applyGuardEnforcementGates(signal, compatibilityBlock, request.Config, detectionContext.Guard)
 		if actionRank(signal.SuggestedAction) > actionRank(decision.WouldAction) {
 			decision.WouldAction = signal.SuggestedAction
 		}
@@ -1964,6 +1984,8 @@ func (DefaultGuardPolicy) Decide(request GuardRequest, detectionContext Detectio
 	switch {
 	case decision.Terminal:
 		decision.ReasonCode = "terminal_policy_match"
+	case decision.Action == ActionBlock && selectedEnforcement != nil && selectedEnforcement.auxiliaryContextEnforcement:
+		decision.ReasonCode = ReasonCodePromptContextBlocked
 	case decision.Action == ActionBlock:
 		decision.ReasonCode = "prompt_policy_match"
 	case decision.Action == ActionWarn:
