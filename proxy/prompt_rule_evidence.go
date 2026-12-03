@@ -190,30 +190,12 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	}
 	preview := promptfilter.RedactedPreview(captured.Text, 2000)
 	checkText := promptfilter.RedactedPreview(captured.Text, promptFilterFullTextMaxRunes)
-	learningSourceText := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
-	if learningSourceText == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" && len(captured.Envelope.Segments) == 0 {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
+	learningSourceText := promptPolicyLearningSourceText(captured)
 	learningPrompt := promptPolicyRedactedLearningText(learningSourceText, promptPolicyLearningPromptRunes, promptPolicyLearningPromptBytes)
-	learningContext, learningContextText := promptPolicyLearningContext(captured.Envelope)
-	evidenceQuality := promptPolicyEvidenceQualityInsufficient
-	fingerprintText := learningSourceText
-	if fingerprintText != "" {
-		evidenceQuality = promptPolicyEvidenceQualityComplete
-	} else if toolText := promptPolicyAuxiliaryFingerprintText(captured.Envelope); toolText != "" {
-		// Tool-result turns (for example a pure function_call_output round) have
-		// no direct prompt; their own tool call/result text identifies the sample
-		// instead of the shared insufficient-evidence bucket.
-		evidenceQuality = promptPolicyEvidenceQualityContextOnly
-		fingerprintText = toolText
-	} else if strings.TrimSpace(learningContextText) != "" {
-		evidenceQuality = promptPolicyEvidenceQualityContextOnly
-		fingerprintText = learningContextText
-	}
-	fingerprint := promptfilter.PromptEvidenceFingerprint(fingerprintText)
+	learningContext, _ := promptPolicyLearningContext(captured.Envelope)
+	// The incident fingerprint, the first-hit fingerprint cooldown and the
+	// pre-forwarding cooldown check all derive from this one selection rule.
+	fingerprint, evidenceQuality := promptPolicyEvidenceFingerprintAndQuality(captured)
 	if fingerprint == "" {
 		// Evidence without any extractable request text belongs to one operational
 		// quarantine bucket. Using the request correlation ID here created one
@@ -372,6 +354,49 @@ func promptPolicyEnvelopeHasAuxiliaryText(envelope promptfilter.RequestEnvelope)
 		}
 	}
 	return false
+}
+
+// promptPolicyLearningSourceText selects the direct prompt text of an
+// upstream-CYB sample: current-user text, then an application candidate, then
+// the captured text of an envelope without segments.
+func promptPolicyLearningSourceText(captured promptRuleLearningEvidence) string {
+	text := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
+	if text == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
+		text = strings.TrimSpace(captured.Text)
+	}
+	if text == "" && len(captured.Envelope.Segments) == 0 {
+		text = strings.TrimSpace(captured.Text)
+	}
+	return text
+}
+
+// promptPolicyEvidenceFingerprintAndQuality is the single fingerprint rule for
+// upstream-CYB evidence. It fingerprints the direct prompt when there is one;
+// otherwise the client-supplied tool-call arguments and tool output (a pure
+// function_call_output round identifies itself by its own tool text); otherwise
+// the eligible learning context. It returns an empty fingerprint when nothing
+// is extractable, i.e. when the incident belongs to the shared
+// cyber-insufficient bucket, which must never be cooled.
+func promptPolicyEvidenceFingerprintAndQuality(captured promptRuleLearningEvidence) (string, string) {
+	if text := promptPolicyLearningSourceText(captured); text != "" {
+		return promptfilter.PromptEvidenceFingerprint(text), promptPolicyEvidenceQualityComplete
+	}
+	if toolText := promptPolicyAuxiliaryFingerprintText(captured.Envelope); toolText != "" {
+		return promptfilter.PromptEvidenceFingerprint(toolText), promptPolicyEvidenceQualityContextOnly
+	}
+	if _, contextText := promptPolicyLearningContext(captured.Envelope); strings.TrimSpace(contextText) != "" {
+		return promptfilter.PromptEvidenceFingerprint(contextText), promptPolicyEvidenceQualityContextOnly
+	}
+	return "", promptPolicyEvidenceQualityInsufficient
+}
+
+// promptPolicyEvidenceFingerprintFor returns the fingerprint chosen by
+// promptPolicyEvidenceFingerprintAndQuality. The incident's prompt_fingerprint,
+// writing a first-hit fingerprint cooldown and checking one before forwarding
+// all go through that rule, so the three can never disagree.
+func promptPolicyEvidenceFingerprintFor(captured promptRuleLearningEvidence) string {
+	fingerprint, _ := promptPolicyEvidenceFingerprintAndQuality(captured)
+	return fingerprint
 }
 
 // promptPolicyAuxiliaryFingerprintText returns the redacted, bounded tool-call

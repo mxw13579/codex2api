@@ -407,28 +407,9 @@ func (h *Handler) promptConversationEvidence(c *gin.Context, signedBody []byte, 
 	return h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
 }
 
-// promptPolicyEvidenceFingerprintFor is the single fingerprint rule for
-// upstream-CYB evidence. It selects text exactly like the incident's
-// prompt_fingerprint in enqueueUpstreamCyberPolicyEvidence (direct current-user
-// text, then an application candidate, then segment-less text, then the
-// learning context) and returns "" when nothing is extractable, i.e. when the
-// incident would fall into the shared cyber-insufficient bucket. Both writing
-// a fingerprint cooldown and checking one before forwarding go through this
-// function, so the two can never disagree; the incident path is meant to call
-// it too once the evidence-source changes are integrated.
-func promptPolicyEvidenceFingerprintFor(captured promptRuleLearningEvidence) string {
-	learningSourceText := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
-	if learningSourceText == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" && len(captured.Envelope.Segments) == 0 {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" {
-		_, learningSourceText = promptPolicyLearningContext(captured.Envelope)
-	}
-	return promptfilter.PromptEvidenceFingerprint(learningSourceText)
-}
+// promptPolicyEvidenceFingerprintFor (prompt_rule_evidence.go) is the single
+// fingerprint rule shared by the upstream-CYB incident, the first-hit
+// fingerprint cooldown and the pre-forwarding cooldown check.
 
 // promptConversationReplayFingerprint keys the legacy unsigned fingerprint
 // replay lock. It keeps the d482b408 gate: evidence without captured text never
