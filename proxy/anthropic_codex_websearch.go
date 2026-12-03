@@ -1,16 +1,20 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -27,6 +31,14 @@ type anthropicCodexWebSearch struct {
 	responseID  string
 	onCompleted func([]json.RawMessage)
 	interrupt   *codexSearchInterrupt
+	// aliases 是本请求 input 里被改写成 name 的历史桥接调用名（旧名、旧后缀等）。
+	// 模型照历史去调这些名字时同样按桥接调用处理（隐藏、代搜）。
+	aliases map[string]bool
+}
+
+// isName 报告 name 是否指本请求的搜索桥接函数（当轮最终名字或本请求改写过的旧名）。
+func (b *anthropicCodexWebSearch) isName(name string) bool {
+	return name == b.name || b.aliases[name]
 }
 
 const (
@@ -49,12 +61,17 @@ func prepareAnthropicCodexWebSearch(body, messagesBody []byte) ([]byte, *anthrop
 		if len(tool.Get("user_location").Map()) > 0 || len(tool.Get("filters.blocked_domains").Array()) > 0 {
 			return nil, nil, fmt.Errorf("Codex standalone web search does not support user_location or blocked_domains")
 		}
-		bridge = &anthropicCodexWebSearch{name: "codex2api_web_search", model: gjson.GetBytes(body, "model").String(), remaining: anthropicCodexMaxSearchUses, hostedTool: json.RawMessage(tool.Raw)}
+		// 与客户端自带工具重名时加确定性后缀（_2、_3……），同一段对话各轮得到同一个名字，
+		// 回放进后续轮 input 的 function_call 才能与当轮工具表对得上。
+		taken := make(map[string]bool, len(tools))
 		for _, other := range tools {
-			if other.Get("name").String() == bridge.name {
-				bridge.name += "_" + uuid.NewString()[:8]
+			if name := other.Get("name").String(); name != "" {
+				taken[name] = true
 			}
 		}
+		bridge = &anthropicCodexWebSearch{name: codexWebSearchFunctionNameAvoiding(CodexWebSearchFunctionName(), taken), model: gjson.GetBytes(body, "model").String(), remaining: anthropicCodexMaxSearchUses, hostedTool: json.RawMessage(tool.Raw)}
+		// 回放重建出来的历史桥接调用（升级前的旧名、改过配置、后缀变化）统一改成当轮名字。
+		body, bridge.aliases = rewriteCodexSearchReplayCallNames(body, bridge.name, taken)
 		for _, domain := range tool.Get("filters.allowed_domains").Array() {
 			bridge.domains = append(bridge.domains, domain.String())
 		}
@@ -70,7 +87,7 @@ func prepareAnthropicCodexWebSearch(body, messagesBody []byte) ([]byte, *anthrop
 		}
 		replacement := map[string]any{
 			"type": "function", "name": bridge.name, "strict": false,
-			"description": "Search the web using the official Codex search service. Use the returned sources to answer with links.",
+			"description": codexWebSearchFunctionDescription,
 			"parameters":  map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}, "required": []string{"query"}, "additionalProperties": false},
 		}
 		body, _ = sjson.SetBytes(body, fmt.Sprintf("tools.%d", i), replacement)
@@ -118,6 +135,9 @@ func codexResponsesBodyHasHostedWebSearch(body []byte) bool {
 // hosted tool it rejects. Bodies without that tool use the normal transport.
 func executeCodexResponsesRequest(ctx context.Context, account *auth.Account, body []byte, sessionID, proxyURL, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, websocket bool) (*http.Response, error) {
 	if !codexResponsesBodyHasHostedWebSearch(body) {
+		// 当轮不再声明托管搜索，但续链回放里仍可能有历史桥接调用：同样改成当前配置名
+		// （避开客户端自带工具名），不把旧名带到上游。
+		body = rewriteCodexSearchReplayForPlainRequest(body)
 		return ExecuteRequest(ctx, account, body, sessionID, proxyURL, apiKey, deviceCfg, headers, websocket)
 	}
 	return executeAnthropicCodexRequest(ctx, account, body, nil, sessionID, proxyURL, apiKey, deviceCfg, headers, websocket)
@@ -152,7 +172,7 @@ func executeAnthropicCodexRequest(ctx context.Context, account *auth.Account, bo
 		return resp, nil
 	}
 	search := func(raw []byte) (*CodexAlphaSearchResponse, error) {
-		return ForwardCodexAlphaSearch(ctx, account, proxyURL, raw, headers, deviceCfg, apiKey)
+		return forwardCodexAlphaSearch(ctx, codexSearchSourceBridge, account, proxyURL, raw, headers, deviceCfg, apiKey)
 	}
 	reader, writer := io.Pipe()
 	wrapped := *resp
@@ -231,7 +251,7 @@ func (s *anthropicSearchOutput) emit(data []byte) bool {
 		if gjson.GetBytes(data, "response.output").IsArray() {
 			visible := make([]json.RawMessage, 0)
 			for _, item := range gjson.GetBytes(data, "response.output").Array() {
-				if item.Get("type").String() == "function_call" && (item.Get("name").String() == "" || item.Get("name").String() == s.bridge.name) {
+				if item.Get("type").String() == "function_call" && (item.Get("name").String() == "" || s.bridge.isName(item.Get("name").String())) {
 					continue
 				}
 				visible = append(visible, json.RawMessage(item.Raw))
@@ -559,7 +579,7 @@ func (r *anthropicSearchRound) update(entry *anthropicSearchItem, item gjson.Res
 	if !gjson.GetBytes(entry.item, "type").Exists() && entry.kind != "" {
 		entry.item, _ = sjson.SetBytes(entry.item, "type", entry.kind)
 	}
-	entry.hidden = entry.hidden || (gjson.GetBytes(entry.item, "type").String() == "function_call" && gjson.GetBytes(entry.item, "name").String() == r.output.bridge.name)
+	entry.hidden = entry.hidden || (gjson.GetBytes(entry.item, "type").String() == "function_call" && r.output.bridge.isName(gjson.GetBytes(entry.item, "name").String()))
 	if gjson.GetBytes(entry.item, "arguments").String() == "" && entry.arguments != "" {
 		entry.item, _ = sjson.SetBytes(entry.item, "arguments", entry.arguments)
 	}
@@ -1151,6 +1171,10 @@ func (b *anthropicCodexWebSearch) run(ctx context.Context, resp *http.Response, 
 			}
 			if entry.hidden {
 				state.takePending(entry)
+				// 模型照历史调了改写前的旧名：私有回放里统一记成当轮名字。
+				if name := gjson.GetBytes(entry.item, "name").String(); name != "" && name != b.name && b.isName(name) {
+					entry.item, _ = sjson.SetBytes(entry.item, "name", b.name)
+				}
 				calls = append(calls, entry)
 			} else {
 				if !state.finish(entry) {
@@ -1414,4 +1438,152 @@ func emitAnthropicSearchCompletedItem(item gjson.Result, emit func([]byte) bool)
 func mustMarshalSearchEvent(kind string, item any) []byte {
 	raw, _ := json.Marshal(map[string]any{"type": kind, "item": item})
 	return raw
+}
+
+// legacyCodexWebSearchFunctionName 匹配 1.0.29 及以前的桥接函数名：codex2api_web_search，
+// 重名时带每请求随机的 8 位十六进制后缀。
+var legacyCodexWebSearchFunctionName = regexp.MustCompile(`^codex2api_web_search(_[0-9a-f]{8})?$`)
+
+// codexWebSearchNameFamily 报告 name 是否为 base 或 base_N（N ≥ 2，十进制、无前导零）。
+func codexWebSearchNameFamily(name, base string) bool {
+	if name == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, base+"_")
+	if !ok {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= 2 && strconv.Itoa(n) == rest
+}
+
+// isCodexWebSearchBridgeCallName 按名字判断是否可能是搜索桥接留下的调用：旧名（含 8 位
+// 随机后缀）、当前配置名及其 _N 后缀、默认名 search_web 及其 _N 后缀。
+func isCodexWebSearchBridgeCallName(name string) bool {
+	return legacyCodexWebSearchFunctionName.MatchString(name) ||
+		codexWebSearchNameFamily(name, CodexWebSearchFunctionName()) ||
+		codexWebSearchNameFamily(name, codexWebSearchFunctionNameDefault)
+}
+
+// codexDeclaredToolNames 返回请求工具表里客户端声明的工具名。用不拷贝的视图读工具表，
+// 名字复制出来，不保留对 body 的引用。
+func codexDeclaredToolNames(body []byte) map[string]bool {
+	declared := map[string]bool{}
+	jsonbody.GetView(body, "tools").ForEach(func(_, tool gjson.Result) bool {
+		if name := tool.Get("name").String(); name != "" {
+			declared[strings.Clone(name)] = true
+		}
+		return true
+	})
+	return declared
+}
+
+// codexSearchReplayMayHaveBridgeCalls 是字节级预筛：请求体里不含任何候选名字的字面量
+// （旧名、当前配置名、默认名；带 _N / 8 位后缀的名字也以这些串为前缀）时，不可能有要
+// 改名的历史桥接调用。只做 bytes.Contains，不解析、不分配。
+func codexSearchReplayMayHaveBridgeCalls(body []byte) bool {
+	if bytes.Contains(body, []byte(`"codex2api_web_search`)) || bytes.Contains(body, []byte(`"`+codexWebSearchFunctionNameDefault)) {
+		return true
+	}
+	if name := CodexWebSearchFunctionName(); name != codexWebSearchFunctionNameDefault {
+		// 拼接只在改过配置名时发生，且只是名字长度的一小块。
+		return bytes.Contains(body, []byte(`"`+name))
+	}
+	return false
+}
+
+// rewriteCodexSearchReplayForPlainRequest 是不走桥接的请求（当轮不声明托管搜索）的入口：
+// 预筛通过后才取客户端声明的工具名、算目标名。
+func rewriteCodexSearchReplayForPlainRequest(body []byte) []byte {
+	if !codexSearchReplayMayHaveBridgeCalls(body) {
+		return body
+	}
+	declared := codexDeclaredToolNames(body)
+	body, _ = rewriteCodexSearchReplayCallNames(body, codexWebSearchFunctionNameAvoiding(CodexWebSearchFunctionName(), declared), declared)
+	return body
+}
+
+// rewriteCodexSearchReplayCallNames 把 input 里属于搜索桥接的历史 function_call 改名为
+// target，返回改写过的旧名集合。判定（同时满足才改）：
+//   - 名字符合 isCodexWebSearchBridgeCallName；
+//   - 不是当轮客户端声明的工具名（declared）——客户端自己的同名函数调用不改；
+//   - 同一 input 里有 call_id 相同的 function_call_output，且其 output 是 JSON 对象
+//     （桥接代搜的结果恒为 JSON 对象：搜索响应体或 {"error":…}）。
+//
+// 回放项本身不带"桥接"标记（升级前存下的也没有），所以只能这样按名字 + 配对判断。
+//
+// 这段在几乎每个 Codex 请求上执行（官方客户端默认声明托管 web_search），请求体可达
+// 数 MB、大多是工具输出，因此：先做字节级预筛；通过后用不拷贝的视图只按 type / name
+// 找候选调用（不碰任何 output）；候选非空时才找对应 call_id 的输出并只校验这几条。
+func rewriteCodexSearchReplayCallNames(body []byte, target string, declared map[string]bool) ([]byte, map[string]bool) {
+	if target == "" || !codexSearchReplayMayHaveBridgeCalls(body) {
+		return body, nil
+	}
+	input := jsonbody.GetView(body, "input")
+	if !input.IsArray() {
+		return body, nil
+	}
+	// 第一步：只看 type / name。Result 的 Str 直接引用 body，未转义的字符串不分配。
+	var candidates map[string][]int // call_id → input 下标；call_id 复制出来，不保留对 body 的引用
+	index := -1
+	input.ForEach(func(_, item gjson.Result) bool {
+		index++
+		if item.Get("type").Str != "function_call" {
+			return true
+		}
+		name := item.Get("name").Str
+		if name == target || declared[name] || !isCodexWebSearchBridgeCallName(name) {
+			return true
+		}
+		if callID := item.Get("call_id").Str; callID != "" {
+			if candidates == nil {
+				candidates = map[string][]int{}
+			}
+			key := strings.Clone(callID)
+			candidates[key] = append(candidates[key], index)
+		}
+		return true
+	})
+	if len(candidates) == 0 {
+		return body, nil
+	}
+	// 第二步：只校验与候选 call_id 配对的输出。
+	var indices []int
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").Str != "function_call_output" {
+			return true
+		}
+		callID := item.Get("call_id").Str
+		at, ok := candidates[callID]
+		if !ok {
+			return true
+		}
+		if output := item.Get("output"); output.Type == gjson.String && jsondepth.Valid(output.Str) && gjson.Parse(output.Str).IsObject() {
+			indices = append(indices, at...)
+			delete(candidates, callID)
+		}
+		return len(candidates) > 0
+	})
+	if len(indices) == 0 {
+		return body, nil
+	}
+	sort.Ints(indices)
+	// 先把要改的旧名取出来（复制），再改写：改写会产生新切片，旧视图随之失效。
+	names := make([]string, len(indices))
+	for i, at := range indices {
+		names[i] = strings.Clone(input.Get(strconv.Itoa(at) + ".name").Str)
+	}
+	var aliases map[string]bool
+	for i, at := range indices {
+		updated, err := sjson.SetBytes(body, "input."+strconv.Itoa(at)+".name", target)
+		if err != nil {
+			continue
+		}
+		body = updated
+		if aliases == nil {
+			aliases = map[string]bool{}
+		}
+		aliases[names[i]] = true
+	}
+	return body, aliases
 }

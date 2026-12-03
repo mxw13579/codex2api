@@ -48,6 +48,24 @@ CODEX_INSTALLATION_ID_SCOPE=
 
 启动时读取一次，非法值拒绝启动；实际生效值写在启动日志和 `/health` 的 `codex_installation_id_scope` 中。
 
+## 派生标识的时间戳与请求标识
+
+```dotenv
+# shift（默认）| keep
+CODEX_IDENTITY_SOURCE_TIME=
+```
+
+会话 / 线程 / 窗口 / 谱系 / turn 标识、`prompt_cache_key` 等派生 UUIDv7 在原值是近期 UUIDv7 时：
+
+| 取值 | 行为 |
+| --- | --- |
+| `shift`（未设置时的默认值） | 时间戳取「原值时间戳 − δ」，δ ∈ [60 秒, 2 小时) 由「该处派生种子（含上游账号）+ 原值」确定。派生值不再带客户端原值的毫秒时间戳；同一下游会话落到不同账号时，两边的时间戳位也不同。同一（账号, 原值）跨请求、跨重启恒定。 |
+| `keep` | 1.0.29 的时间戳行为：原样保留原值时间戳，本开关管辖的派生值（会话 / 线程 / 窗口 / 谱系 / turn 标识、`prompt_cache_key`）与 1.0.29 逐位相同。不受本开关控制的是 `x-client-request-id`：独立取值时 1.0.30 起在两种取值下都按账号派生（1.0.29 原样透传），`keep` 下该派生值保留原值时间戳。 |
+
+`x-client-request-id`：等于客户端自报的 thread / session 标识时取出站 `thread-id` / `session-id` 的值（官方客户端恒等于 thread-id）；两者都不等时（1.0.30 起）按「上游账号 + 原值」派生，不再原样透传，HTTP 头与 WS 握手头取值一致。`device` 档不做会话级收敛，此头维持原样；指纹 `off` 时不改写。
+
+启动时读取一次，非法值拒绝启动；实际生效值写在启动日志和 `/health` 的 `codex_identity_source_time` 中。不设本变量升级到这一版，等同于从 `keep` 切到 `shift`：进行中的会话出示给上游的会话标识与 `prompt_cache_key` 全部换新，上线后这些会话的上游缓存会集中失效一轮；要避免就在上线时设 `keep`。细节见 `docs/codex-identity-time.md`。
+
 ## TLS 会话缓存范围
 
 ```dotenv

@@ -519,7 +519,7 @@ func (s *safePreflightState) guard(req *http.Request, body []byte, model string,
 			roots = tls.RootCAs.Subjects()
 		}
 		transportConfig = append(transportConfig, tls.ServerName, tls.MinVersion, tls.MaxVersion, tls.NextProtos, tls.CipherSuites, tls.CurvePreferences, roots,
-			tls.Renegotiation, tls.SessionTicketsDisabled, fmt.Sprintf("%p", tls.ClientSessionCache))
+			tls.Renegotiation, tls.SessionTicketsDisabled, tls.ClientSessionCache != nil)
 	}
 	identity := struct {
 		ID, Generation                 int64

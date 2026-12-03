@@ -26,7 +26,13 @@ func TestSessionIdentityTimePreservingReusableWebsocket(t *testing.T) {
 	// Restore the effective cutoff in force before the test, not a reload of the
 	// restored environment (the unconfigured process value differs from "unset").
 	setIdentityTimeEnvForTest(t, "1")
-	testSessionIdentityFingerprintReusableWebsocket(t, true)
+	// keep：1.0.29 行为，派生 thread 的时间戳等于原值；shift（默认）：比原值早 [60s, 2h)。
+	for _, mode := range []string{proxy.CodexIdentitySourceTimeKeep, proxy.CodexIdentitySourceTimeShift} {
+		t.Run(mode, func(t *testing.T) {
+			setIdentitySourceTimeEnvForTest(t, mode)
+			testSessionIdentityFingerprintReusableWebsocket(t, true)
+		})
+	}
 }
 
 func testSessionIdentityFingerprintReusableWebsocket(t *testing.T, timePreserving bool) {
@@ -97,8 +103,16 @@ func testSessionIdentityFingerprintReusableWebsocket(t *testing.T, timePreservin
 			if gjson.GetBytes(frame.body, "prompt_cache_key").String() != proxy.ScopeCodexSessionIDForAccount(account, "private-cache") {
 				t.Fatal("cache partition changed")
 			}
-			if timePreserving && uuid.MustParse(mappedThread).Time() != uuid.MustParse(thread).Time() {
-				t.Fatal("actual WebSocket handshake/frame lost thread creation time")
+			if timePreserving {
+				mappedSec, mappedNsec := uuid.MustParse(mappedThread).Time().UnixTime()
+				sourceSec, sourceNsec := uuid.MustParse(thread).Time().UnixTime()
+				delta := (sourceSec*1000 + sourceNsec/1_000_000) - (mappedSec*1000 + mappedNsec/1_000_000)
+				if proxy.CodexIdentitySourceTime() == proxy.CodexIdentitySourceTimeKeep && delta != 0 {
+					t.Fatal("actual WebSocket handshake/frame lost thread creation time")
+				}
+				if proxy.CodexIdentitySourceTime() == proxy.CodexIdentitySourceTimeShift && (delta < 60_000 || delta >= 2*60*60*1000) {
+					t.Fatalf("actual WebSocket handshake/frame thread time not shifted back by [60s, 2h): delta=%dms", delta)
+				}
 			}
 		case <-ctx.Done():
 			t.Fatal("no local WebSocket frame")

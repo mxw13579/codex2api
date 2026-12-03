@@ -62,6 +62,8 @@ func newHealthHandler(counts func() (available int, total int, complete bool), p
 			"status":                         "ok",
 			"build_version":                  version.Current(),
 			"codex_identity_v2_from_unix_ms": proxy.CodexIdentityV2FromUnixMilli(),
+			"codex_identity_source_time":     proxy.CodexIdentitySourceTime(),
+			"codex_web_search_function_name": proxy.CodexWebSearchFunctionName(),
 			"codex_installation_id_scope":    proxy.CodexInstallationIDScope(),
 			"codex_tls_session_cache_scope":  proxy.CodexTLSSessionCacheScope(),
 			"codex_subscription_web_sync":    proxy.CodexSubscriptionWebSync(),

@@ -674,16 +674,21 @@ func TestConvergedClientRequestIDFollowsClientIdentity(t *testing.T) {
 		}
 	})
 
-	// 与任何自报身份都对不上时说明它确实是每请求随机值，改写它反而制造不一致。
-	t.Run("leaves unrelated values alone", func(t *testing.T) {
+	// 1.0.30 起：与任何自报身份都对不上的独立取值也不原样到上游，按「上游账号 + 原值」
+	// 派生（1.0.29 原样透传，实抓里它在两个账号下相同）。
+	t.Run("scopes unrelated values per account", func(t *testing.T) {
 		downstream := codexClientHeaders("", "client-session")
 		outbound := http.Header{}
 		outbound.Set("X-Client-Request-Id", "per-request-random-value")
 
 		ApplyCodexFingerprintHeaders(outbound, account, downstream, "")
 
-		if got := outbound.Get("X-Client-Request-Id"); got != "per-request-random-value" {
-			t.Fatalf("X-Client-Request-Id = %q, want the client value preserved", got)
+		want := scopedClientRequestID(account.ID(), accountIdentityAnchorMilli(account), "per-request-random-value")
+		if got := outbound.Get("X-Client-Request-Id"); got != want || got == "per-request-random-value" {
+			t.Fatalf("X-Client-Request-Id = %q, want account-scoped %q", got, want)
+		}
+		if _, err := uuid.Parse(outbound.Get("X-Client-Request-Id")); err != nil {
+			t.Fatalf("scoped X-Client-Request-Id is not a UUID: %v", err)
 		}
 	})
 

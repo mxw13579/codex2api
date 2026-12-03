@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -128,10 +129,31 @@ type CodexAlphaSearchResponse struct {
 	Body        []byte
 }
 
+// 搜索成功日志里的来源：搜索桥接（托管 web_search 换成函数工具后由号池代搜）与
+// 下游直接调用 /v1/alpha/search。
+const (
+	codexSearchSourceBridge = "bridge"
+	codexSearchSourceDirect = "direct"
+)
+
 // ForwardCodexAlphaSearch 用账号凭据向 ChatGPT 后端转发 standalone 搜索请求。
 // 上游状态码与响应体原样带回（含 4xx/5xx），让 CLI 拿到真实的错误语义；
-// 仅传输层失败返回 error。
+// 仅传输层失败返回 error。供下游直接调用 /v1/alpha/search 的路径使用。
 func ForwardCodexAlphaSearch(ctx context.Context, account *auth.Account, proxyURL string, rawBody []byte, downstreamHeaders http.Header, deviceCfg *DeviceProfileConfig, apiKey string) (*CodexAlphaSearchResponse, error) {
+	return forwardCodexAlphaSearch(ctx, codexSearchSourceDirect, account, proxyURL, rawBody, downstreamHeaders, deviceCfg, apiKey)
+}
+
+// logCodexAlphaSearchSuccess 每完成一次成功的上游搜索打一行日志。只含来源、上游账号
+// 编号、状态码、耗时与结果条数：不得包含查询词、请求/响应内容、令牌或代理地址。
+func logCodexAlphaSearchSuccess(source string, accountID int64, status int, elapsed time.Duration, body []byte) {
+	results := "n/a"
+	if value := gjson.GetBytes(body, "results"); value.IsArray() {
+		results = strconv.Itoa(len(value.Array()))
+	}
+	log.Printf("[CodexSearch] source=%s account=%d status=%d elapsed_ms=%d results=%s", source, accountID, status, elapsed.Milliseconds(), results)
+}
+
+func forwardCodexAlphaSearch(ctx context.Context, source string, account *auth.Account, proxyURL string, rawBody []byte, downstreamHeaders http.Header, deviceCfg *DeviceProfileConfig, apiKey string) (*CodexAlphaSearchResponse, error) {
 	if account == nil {
 		return nil, fmt.Errorf("account is nil")
 	}
@@ -179,6 +201,7 @@ func ForwardCodexAlphaSearch(ctx context.Context, account *auth.Account, proxyUR
 	// 复用网关同款 transport（支持 uTLS Chrome 指纹），与 /responses、清单透传一致。
 	// 池化而非每次新建，避免一次性 uTLS transport 泄漏连接（issue #446）。
 	client := getCodexMaintenanceClient(account, proxyURL)
+	started := time.Now()
 	resp, err := executeHTTPWithContinuousRetryKeepalive(reqCtx, func() (*http.Response, error) {
 		return client.Do(req)
 	})
@@ -193,6 +216,8 @@ func ForwardCodexAlphaSearch(ctx context.Context, account *auth.Account, proxyUR
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("codex alpha search 上游返回 %d: %s", resp.StatusCode, truncateForLog(body, 512))
+	} else {
+		logCodexAlphaSearchSuccess(source, account.ID(), resp.StatusCode, time.Since(started), body)
 	}
 	return &CodexAlphaSearchResponse{
 		StatusCode:  resp.StatusCode,

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net/http"
@@ -89,23 +90,52 @@ func canonicalCodexTurnUUID(value string) (uuid.UUID, bool) {
 //   - 种子不含字段名：同一原值出现在 turn_id / root_turn_id / parent_turn_id 上派生
 //     结果相同，consistent 档据此保住 root == turn、子回合 parent == 父回合 turn。
 //     （与 convergeCodexLineageValue 把字段名放进种子的做法相反，是有意的。）
-//   - 保留原值版本位；v7 另保留前 48 bit 毫秒时间戳，与同轮的
-//     turn_started_at_unix_ms 对得上，时间序不变。变体位写成 RFC 4122。
+//   - 保留原值版本位；v7 的前 48 bit 毫秒时间戳取「原值时间戳 − δ」（δ 由种子与原值
+//     确定，∈ [60s, 2h)，见 codexIdentitySourceShiftMilli），时间序与原值大致一致，但
+//     不再等于客户端原值，也不再与同轮的 turn_started_at_unix_ms 相等（已知并接受）。
+//     原值时间戳不足 δ（远早于任何真实时间）时不保留原值时间，与其余派生标识一致地回落：
+//     账号锚定时间可用（cutoff > 0 且入池时间已知）取锚定时刻，否则取旧占位时间，
+//     两者都由含账号的种子确定。
+//     CODEX_IDENTITY_SOURCE_TIME=keep 时原样保留原值时间戳（1.0.29 行为）。
+//     变体位写成 RFC 4122。
 //   - 不依赖当前时间、不落库：同账号同原值跨进程重启恒定。
 //
-// 刻意不复用 deriveCodexIdentityUUIDv7：它是否保留时间戳受环境变量控制，
-// turn 标识没有历史映射要兼容，应始终保留。
+// 刻意不复用 deriveCodexIdentityUUIDv7：它的 cutoff 判定受 CODEX_IDENTITY_V2_FROM_UNIX_MS
+// 控制，turn 标识没有历史映射要兼容，不受 cutoff 影响。
 func scopedCodexTurnID(accountID int64, original string) string {
+	return scopedCodexTurnIDAnchored(accountID, 0, original)
+}
+
+// scopedCodexTurnIDAnchored 同 scopedCodexTurnID；anchorMilli 是账号入池时间（毫秒，
+// 不可用时为 0），只在原值时间戳不足 δ 的回落里使用。
+func scopedCodexTurnIDAnchored(accountID, anchorMilli int64, original string) string {
 	trimmed := strings.TrimSpace(original)
 	src, ok := canonicalCodexTurnUUID(trimmed)
 	if !ok || accountID <= 0 {
 		return original
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", accountID, trimmed)))
+	seed := fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", accountID, trimmed)
+	sum := sha256.Sum256([]byte(seed))
 	var u uuid.UUID
 	copy(u[:], sum[:16])
 	if src.Version() == 7 {
 		copy(u[:6], src[:6])
+		if codexIdentitySourceTimeShifted() {
+			var ts [8]byte
+			copy(ts[2:], src[:6])
+			ms := int64(binary.BigEndian.Uint64(ts[:]))
+			var shifted int64
+			if delta := codexIdentitySourceShiftMilli(seed, trimmed); ms >= delta {
+				shifted = ms - delta
+			} else if anchored, ok := codexIdentityAnchoredUnixMilli(seed, anchorMilli); ok {
+				// 原值时间戳不足 δ：不保留原值时间（否则两个账号前缀相同），按规则 2 / 3 回落。
+				shifted = anchored
+			} else {
+				shifted = seededIdentityUnixMilli(seed)
+			}
+			u[0], u[1], u[2] = byte(shifted>>40), byte(shifted>>32), byte(shifted>>24)
+			u[3], u[4], u[5] = byte(shifted>>16), byte(shifted>>8), byte(shifted)
+		}
 	}
 	u[6] = (u[6] & 0x0f) | (src[6] & 0xf0) // 保留原值版本位
 	u[8] = (u[8] & 0x3f) | 0x80            // RFC 4122 variant
@@ -115,14 +145,14 @@ func scopedCodexTurnID(accountID int64, original string) string {
 // scopeCodexTurnMetadataJSON 按派生方式改写 turn metadata JSON 里的 turn 标识。
 // 调用方负责 jsondepth.Valid 预检；只改写已存在的非空字符串键，sjson 定点替换，
 // 键序与其余字节不变。
-func scopeCodexTurnMetadataJSON(raw string, accountID int64, mode string) (string, bool) {
+func scopeCodexTurnMetadataJSON(raw string, accountID, anchorMilli int64, mode string) (string, bool) {
 	changed := false
 	for _, key := range codexTurnScopeFields(mode) {
 		existing := gjson.Get(raw, key)
 		if existing.Type != gjson.String || strings.TrimSpace(existing.String()) == "" {
 			continue
 		}
-		scoped := scopedCodexTurnID(accountID, existing.String())
+		scoped := scopedCodexTurnIDAnchored(accountID, anchorMilli, existing.String())
 		if scoped == existing.String() {
 			continue
 		}
@@ -137,14 +167,14 @@ func scopeCodexTurnMetadataJSON(raw string, accountID int64, mode string) (strin
 }
 
 // scopeCodexTurnBodyFields 按派生方式改写请求体 client_metadata 平铺的 turn 标识。
-func scopeCodexTurnBodyFields(body []byte, accountID int64, mode string) []byte {
+func scopeCodexTurnBodyFields(body []byte, accountID, anchorMilli int64, mode string) []byte {
 	for _, key := range codexTurnScopeFields(mode) {
 		path := "client_metadata." + key
 		existing := gjson.GetBytes(body, path)
 		if existing.Type != gjson.String || strings.TrimSpace(existing.String()) == "" {
 			continue
 		}
-		scoped := scopedCodexTurnID(accountID, existing.String())
+		scoped := scopedCodexTurnIDAnchored(accountID, anchorMilli, existing.String())
 		if scoped == existing.String() {
 			continue
 		}
@@ -167,7 +197,7 @@ func scopeCodexTurnMetadataHeaderValue(raw string, account *auth.Account, downst
 	if mode == database.CodexTurnIDScopeModeOff {
 		return raw
 	}
-	if scoped, ok := scopeCodexTurnMetadataJSON(raw, ids.accountID, mode); ok {
+	if scoped, ok := scopeCodexTurnMetadataJSON(raw, ids.accountID, ids.anchorMilli, mode); ok {
 		return scoped
 	}
 	return raw

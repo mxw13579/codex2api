@@ -36,7 +36,8 @@ import (
 //   - turn_id / turn_started_at_unix_ms：客户端逐轮随机值，不标识设备或会话；
 //     重算反而会让头与体、turn_id 与其时间戳彼此不一致，本身就是特征。
 //     例外：codex_turn_id_scope_mode 开启时 turn 标识按账号派生（见 codex_turn_scope.go），
-//     头与体各自从原值确定性推导而保持一致，v7 的时间戳位保留，turn_started_at_unix_ms 仍不动。
+//     头与体各自从原值确定性推导而保持一致，v7 的时间戳位取原值时间戳减去按种子确定的
+//     δ（CODEX_IDENTITY_SOURCE_TIME=keep 时原样保留），turn_started_at_unix_ms 仍不动。
 //   - 客户端未携带的字段：只改写已存在的键，绝不新增，避免改变 metadata 的形状。
 //     该规则同样适用于请求头——出站只覆盖下游确实发过的标识头，不凭空补发。
 
@@ -276,9 +277,9 @@ func resolveCodexFingerprintIDs(account *auth.Account, downstreamHeaders http.He
 			threadOriginal = clientThreadID
 		}
 		if threadSeed != "" {
-			// 客户端原值是近期 UUIDv7 时保留其创建时间，否则按账号入池时间锚定
-			// （cutoff = 0 时与旧实现逐位相同）。
-			threadMilli, ok := codexIdentitySourceUnixMilli(threadOriginal)
+			// 客户端原值是近期 UUIDv7 时取其创建时间（shift 下再减去按种子确定的 δ，
+			// keep 下原样保留），否则按账号入池时间锚定（cutoff = 0 时与旧实现逐位相同）。
+			threadMilli, ok := codexIdentityRule1Milli(threadSeed, threadOriginal)
 			if !ok {
 				threadMilli = codexIdentityUnixMilli(account, threadSeed)
 			}
@@ -354,6 +355,7 @@ func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, d
 	}
 	ids := resolveCodexFingerprintIDs(account, downstreamHeaders)
 	if ids == nil {
+		scopeUnconvergedClientRequestID(outbound, account)
 		return
 	}
 	ids.installationKey = codexInstallationKeyIdentity(apiKey)
@@ -366,8 +368,9 @@ func ApplyCodexFingerprintHeaders(outbound http.Header, account *auth.Account, d
 
 	// X-Client-Request-Id 按白名单原样透传（codexAllowedForwardHeaders）。实测真实
 	// 客户端把它取成与自身 thread_id 相同的值，因此不处理就等于把下游用户的原始
-	// 线程标识直接送到上游，与已收敛的 metadata 各说各话。只在它确实复用了客户端
-	// 自报的会话/线程标识时改写；取值本就与身份无关时保持原样。
+	// 线程标识直接送到上游，与已收敛的 metadata 各说各话。复用了客户端自报的会话/
+	// 线程标识时取对应的收敛值；与身份无关的独立取值按「上游账号 + 原值」派生，
+	// 同样不原样到上游（否则同一个值会出现在两个账号下）。
 	if converged := convergedClientRequestID(outbound.Get(codexClientRequestIDHeader), ids, downstreamHeaders); converged != "" {
 		outbound.Set(codexClientRequestIDHeader, converged)
 	}
@@ -410,22 +413,49 @@ func overrideExistingHeader(outbound, downstreamHeaders http.Header, name, value
 	outbound.Set(name, value)
 }
 
-// convergedClientRequestID 在 X-Client-Request-Id 复用了客户端自报身份时返回对应的
-// 收敛值，否则返回空串表示不改写。device 档没有会话级收敛值，恒不改写。
+// convergedClientRequestID 返回 X-Client-Request-Id 的出站取值，空串表示不改写：
+//   - 等于客户端自报的 thread 标识 → 出站 Thread-Id 的值；等于自报的 session 标识 →
+//     出站 Session-Id 的值（官方客户端恒等于 thread-id）；
+//   - 两者都不等 → 按「上游账号 + 原值」派生（scopedClientRequestID），不再原样透传。
+//
+// device 档不做会话级收敛，恒不改写。
 func convergedClientRequestID(current string, ids *codexFingerprintIDs, downstreamHeaders http.Header) string {
 	current = strings.TrimSpace(current)
-	if current == "" || ids == nil || ids.threadID == "" {
+	if current == "" || ids == nil || ids.mode == auth.CodexFingerprintModeDevice || ids.accountID <= 0 {
 		return ""
 	}
 	clientSessionID, clientThreadID := extractClientCodexIdentity(downstreamHeaders)
 	switch {
-	case clientThreadID != "" && current == clientThreadID:
+	case ids.threadID != "" && clientThreadID != "" && current == clientThreadID:
 		return ids.threadID
-	case clientSessionID != "" && current == clientSessionID:
+	case ids.sessionID != "" && clientSessionID != "" && current == clientSessionID:
 		return ids.sessionID
 	default:
-		return ""
+		return scopedClientRequestID(ids.accountID, ids.anchorMilli, current)
 	}
+}
+
+// scopedClientRequestID 把与客户端会话/线程标识无关的 X-Client-Request-Id 按
+// 「上游账号 + 原值」派生成 UUIDv7：同一（账号, 原值）恒定（续链时上游按它查找线程，
+// 同一原值在同一账号上必须保持同值），不同账号互不相同。时间戳按统一规则取
+// （见 codexIdentityUnixMilliFor）。
+func scopedClientRequestID(accountID, anchorMilli int64, original string) string {
+	seed := fmt.Sprintf("codex2api:client-request-id:v1:%d:%s", accountID, original)
+	return deriveCodexIdentityUUIDv7(seed, original, anchorMilli)
+}
+
+// scopeUnconvergedClientRequestID 处理单机多窗口档里推导不出会话标识（客户端没有自报
+// session / thread，收敛整体跳过）的请求：此时 X-Client-Request-Id 同样不得原样到上游，
+// 按「上游账号 + 原值」派生。off / device / session / full 档在这里不做处理。
+func scopeUnconvergedClientRequestID(outbound http.Header, account *auth.Account) {
+	if account == nil || account.EffectiveCodexFingerprintMode() != auth.CodexFingerprintModeSingleMachineMultiWindow {
+		return
+	}
+	current := strings.TrimSpace(outbound.Get(codexClientRequestIDHeader))
+	if current == "" || account.ID() <= 0 {
+		return
+	}
+	outbound.Set(codexClientRequestIDHeader, scopedClientRequestID(account.ID(), accountIdentityAnchorMilli(account), current))
 }
 
 // extractClientCodexIdentity 取下游自报的原始会话/线程标识，用于判断别的头是否
@@ -484,7 +514,7 @@ func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamH
 		// turn 标识按账号派生（默认 off，为空操作）。与下方内嵌 metadata、请求头
 		// X-Codex-Turn-Metadata 各自从原值派生，取值一致。
 		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
-			body = scopeCodexTurnBodyFields(body, ids.accountID, mode)
+			body = scopeCodexTurnBodyFields(body, ids.accountID, ids.anchorMilli, mode)
 		}
 	}
 
@@ -540,7 +570,7 @@ func rewriteCodexTurnMetadataJSON(raw string, ids *codexFingerprintIDs) (string,
 		}
 		// turn 标识按账号派生（默认 off，为空操作），见 codex_turn_scope.go。
 		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
-			if rewritten, ok := scopeCodexTurnMetadataJSON(raw, ids.accountID, mode); ok {
+			if rewritten, ok := scopeCodexTurnMetadataJSON(raw, ids.accountID, ids.anchorMilli, mode); ok {
 				raw = rewritten
 				changed = true
 			}

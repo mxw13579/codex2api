@@ -174,7 +174,32 @@ func scopedPrefixAndDate(t *testing.T, id string) string {
 }
 
 // 不变量 1、2、3、4、9：同一下游会话 × 两个账号 × HTTP/WS 的真实出站值。
+// keep = 1.0.29 行为（原值时间戳原样保留）；shift（默认）= 原值时间戳减去按账号确定的 δ。
 func TestAccountScopedCacheKeyRealWireHTTPAndWebsocket(t *testing.T) {
+	for _, mode := range []string{proxy.CodexIdentitySourceTimeKeep, proxy.CodexIdentitySourceTimeShift} {
+		t.Run(mode, func(t *testing.T) {
+			setIdentitySourceTimeEnvForTest(t, mode)
+			testAccountScopedCacheKeyRealWireHTTPAndWebsocket(t, mode == proxy.CodexIdentitySourceTimeShift)
+		})
+	}
+}
+
+// assertSourceTime：keep 下派生值时间戳等于原值；shift 下比原值早 [60s, 2h)。
+func assertSourceTime(t *testing.T, shift bool, label, id string, sourceMilli int64) {
+	t.Helper()
+	got := scopedUUIDMilli(t, id)
+	if !shift {
+		if got != sourceMilli {
+			t.Fatalf("%s lost the source time: %s", label, id)
+		}
+		return
+	}
+	if delta := sourceMilli - got; delta < 60_000 || delta >= 2*60*60*1000 {
+		t.Fatalf("%s not shifted back by [60s, 2h): %s (delta=%dms)", label, id, delta)
+	}
+}
+
+func testAccountScopedCacheKeyRealWireHTTPAndWebsocket(t *testing.T, shift bool) {
 	setIdentityTimeEnvForTest(t, "")
 	h := newScopedWireHarness(t, proxy.RequestIsolationModeIsolated)
 	// 刻意不对齐整点，覆盖规则 2 的整点取整。
@@ -229,13 +254,9 @@ func TestAccountScopedCacheKeyRealWireHTTPAndWebsocket(t *testing.T) {
 				switch kind {
 				case "v7": // 不变量 3
 					for name, id := range map[string]string{"prompt_cache_key": pck, "session-id": session, "thread-id": thread} {
-						if scopedUUIDMilli(t, id) != 1794897411219 {
-							t.Fatalf("%s %s lost the source time: %s", got.transport, name, id)
-						}
+						assertSourceTime(t, shift, got.transport+" "+name, id, 1794897411219)
 					}
-					if scopedUUIDMilli(t, contextWindow) != scopedUUIDMilli(t, contextV7) {
-						t.Fatalf("context_window_id lost its source time: %s", contextWindow)
-					}
+					assertSourceTime(t, shift, "context_window_id", contextWindow, scopedUUIDMilli(t, contextV7))
 				case "non-v7": // 不变量 4
 					for name, id := range map[string]string{"prompt_cache_key": pck, "session-id": session, "thread-id": thread, "context_window_id": contextWindow} {
 						ms := scopedUUIDMilli(t, id)
@@ -263,8 +284,12 @@ func TestAccountScopedCacheKeyRealWireHTTPAndWebsocket(t *testing.T) {
 		if a == b { // 不变量 2
 			t.Fatalf("%s: two accounts share prompt_cache_key %s", kind, a)
 		}
-		if kind == "v7" && a[:13] != b[:13] {
+		if kind == "v7" && !shift && a[:13] != b[:13] {
 			t.Fatalf("v7: timestamp bits differ across accounts: %s / %s", a, b)
+		}
+		// shift：两个账号的时间戳位互不相同，上游不能凭前 13 个字符把它们关联起来。
+		if kind == "v7" && shift && a[:13] == b[:13] {
+			t.Fatalf("v7: timestamp bits shared across accounts: %s / %s", a, b)
 		}
 		// 同一账号重复请求恒定（跨请求）。
 		downstream := http.Header{}
@@ -353,8 +378,10 @@ func TestAccountScopedCacheKeyStatelessRequestsKeepPoolPartition(t *testing.T) {
 }
 
 // 开关为 0 时，无会话 HTTP 请求的出站 prompt_cache_key 仍是当前时间的 v7（与 1.0.28
-// 时间行为一致），只是按账号再派生了一次。
+// 时间行为一致），只是按账号再派生了一次。keep 下逐位保留当前时间（1.0.29 行为）；
+// shift 下的对应断言见 TestAccountScopedCacheKeyStatelessHTTPShiftedWhenDisabled。
 func TestAccountScopedCacheKeyStatelessHTTPKeepsCurrentTimeWhenDisabled(t *testing.T) {
+	setIdentitySourceTimeEnvForTest(t, proxy.CodexIdentitySourceTimeKeep)
 	setIdentityTimeEnvForTest(t, "0")
 	h := newScopedWireHarness(t, proxy.RequestIsolationModeIsolated)
 	account := &auth.Account{DBID: 61020, AccessToken: "fixture-token", Status: auth.StatusReady}
@@ -370,5 +397,26 @@ func TestAccountScopedCacheKeyStatelessHTTPKeepsCurrentTimeWhenDisabled(t *testi
 	}
 	if ms := scopedUUIDMilli(t, pck); ms < before || ms > after {
 		t.Fatalf("stateless prompt_cache_key time %s is not the current time", time.UnixMilli(ms).UTC())
+	}
+}
+
+// shift（默认）+ 开关为 0：无会话 HTTP 请求的出站 prompt_cache_key 是"不久之前"
+// （当前时间往前 [60s, 2h)），不落到未来，也不被打回 2025-01 占位窗口。
+func TestAccountScopedCacheKeyStatelessHTTPShiftedWhenDisabled(t *testing.T) {
+	setIdentitySourceTimeEnvForTest(t, proxy.CodexIdentitySourceTimeShift)
+	setIdentityTimeEnvForTest(t, "0")
+	h := newScopedWireHarness(t, proxy.RequestIsolationModeIsolated)
+	account := &auth.Account{DBID: 61021, AccessToken: "fixture-token", Status: auth.StatusReady}
+	account.AddedAt.Store(time.Date(2026, 6, 1, 0, 25, 17, 0, time.UTC).UnixNano())
+	before := time.Now().Add(-time.Second).UnixMilli()
+	perRequest := proxy.NewUpstreamSessionUUID()
+	got := h.run(t, account, []byte(`{"model":"gpt-5.4","input":"fixture"}`), perRequest, http.Header{}, false)
+	after := time.Now().Add(time.Second).UnixMilli()
+	pck := gjson.GetBytes(got.body, "prompt_cache_key").String()
+	if pck == perRequest || got.headers.Get("Session-Id") != pck || pck[:13] == perRequest[:13] {
+		t.Fatalf("outbound key not account-scoped/shifted or header differs: %s / %s", pck, got.headers.Get("Session-Id"))
+	}
+	if ms := scopedUUIDMilli(t, pck); ms > after-60_000 || ms < before-2*60*60*1000 {
+		t.Fatalf("stateless prompt_cache_key time %s not in [now-2h, now-60s]", time.UnixMilli(ms).UTC())
 	}
 }

@@ -64,9 +64,26 @@ func TestScopedCodexTurnIDDerivation(t *testing.T) {
 
 	src := uuid.MustParse(scopeTurnID)
 	got := uuid.MustParse(a)
-	if got.Version() != 7 || got.Variant() != uuid.RFC4122 || !bytes.Equal(got[:6], src[:6]) {
-		t.Fatalf("v7 must keep version and the 48-bit timestamp: %s", a)
+	// 默认 shift：v7 保留版本位，48 位时间戳 = 原值时间戳 − δ（δ ∈ [60s, 2h)，由种子与原值确定）。
+	srcMilli := identityTimeMillis(t, scopeTurnID)
+	delta := codexIdentitySourceShiftMilli(fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", 1, scopeTurnID), scopeTurnID)
+	if got.Version() != 7 || got.Variant() != uuid.RFC4122 || bytes.Equal(got[:6], src[:6]) || identityTimeMillis(t, a) != srcMilli-delta {
+		t.Fatalf("v7 must keep version and shift the 48-bit timestamp by δ: %s", a)
 	}
+	if delta < codexIdentitySourceShiftMinMilli || delta >= codexIdentitySourceShiftMaxMilli {
+		t.Fatalf("δ out of range: %d", delta)
+	}
+	if b := uuid.MustParse(scopedCodexTurnID(2, scopeTurnID)); bytes.Equal(b[:6], got[:6]) {
+		t.Fatal("different accounts must not share the derived timestamp")
+	}
+	// keep：1.0.29 行为，48 位时间戳原样保留。
+	t.Run("keep", func(t *testing.T) {
+		configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
+		kept := uuid.MustParse(scopedCodexTurnID(1, scopeTurnID))
+		if kept.Version() != 7 || !bytes.Equal(kept[:6], src[:6]) || !bytes.Equal(kept[6:], got[6:]) {
+			t.Fatalf("keep must preserve the 48-bit timestamp and only differ in it: %s", kept)
+		}
+	})
 	if got.String() != a {
 		t.Fatal("derived value must be canonical")
 	}
@@ -94,16 +111,16 @@ func TestScopedCodexTurnIDDerivation(t *testing.T) {
 
 func TestScopeCodexTurnMetadataSameValueAcrossFields(t *testing.T) {
 	raw := `{"turn_id":"` + scopeTurnID + `","root_turn_id":"` + scopeTurnID + `","parent_turn_id":"` + scopeTurnID + `"}`
-	got, ok := scopeCodexTurnMetadataJSON(raw, 9, database.CodexTurnIDScopeModeConsistent)
+	got, ok := scopeCodexTurnMetadataJSON(raw, 9, 0, database.CodexTurnIDScopeModeConsistent)
 	want := scopedCodexTurnID(9, scopeTurnID)
 	if !ok || gjson.Get(got, "turn_id").String() != want || gjson.Get(got, "root_turn_id").String() != want || gjson.Get(got, "parent_turn_id").String() != want {
 		t.Fatalf("same original must derive the same value in every field: %s", got)
 	}
-	if _, ok := scopeCodexTurnMetadataJSON(raw, 9, database.CodexTurnIDScopeModeOff); ok {
+	if _, ok := scopeCodexTurnMetadataJSON(raw, 9, 0, database.CodexTurnIDScopeModeOff); ok {
 		t.Fatal("off must not rewrite")
 	}
 	for _, unchanged := range []string{`{}`, `{"turn_id":7}`, `{"turn_id":""}`, `{"turn_id":"not-a-uuid"}`, `{"root_turn_id":"` + scopeTurnID + `"}`} {
-		if out, ok := scopeCodexTurnMetadataJSON(unchanged, 9, database.CodexTurnIDScopeModeTurnOnly); ok || out != unchanged {
+		if out, ok := scopeCodexTurnMetadataJSON(unchanged, 9, 0, database.CodexTurnIDScopeModeTurnOnly); ok || out != unchanged {
 			t.Fatalf("%s must stay unchanged under turn_only, got %s", unchanged, out)
 		}
 	}
@@ -660,4 +677,39 @@ func TestTurnScopeOutputEqualsOffAfterRestoringDerivedValues(t *testing.T) {
 			}
 		}
 	}
+}
+
+// v7 原值时间戳小于 δ（远早于任何真实时间）时不保留原值时间：按规则 2 / 3 回落，两个账号
+// 的时间戳位互不相同，也不等于原值；keep 下保留原值（1.0.29 行为）。
+func TestScopedCodexTurnIDTinyTimestampFallsBack(t *testing.T) {
+	const tiny = "00000000-03e8-7abc-8def-0123456789ab" // 1970-01-01T00:00:01Z
+	configureIdentityTimeForTest(t, "")
+	a, b := scopedCodexTurnID(1, tiny), scopedCodexTurnID(2, tiny)
+	if a[:13] == b[:13] || a[:13] == tiny[:13] || b[:13] == tiny[:13] {
+		t.Fatalf("tiny timestamp kept or shared: a=%s b=%s", a, b)
+	}
+	for id, got := range map[int64]string{1: a, 2: b} {
+		seed := fmt.Sprintf("codex2api:codex-turn-scope:v1:%d:%s", id, tiny)
+		if identityTimeMillis(t, got) != seededIdentityUnixMilli(seed) {
+			t.Fatalf("account %d without anchor must use the legacy placeholder time: %s", id, got)
+		}
+	}
+	// 入池时间可用（且 cutoff > 0）：规则 2 锚定时刻。
+	anchored := scopedCodexTurnIDAnchored(1, scopedAnchorTime.UnixMilli(), tiny)
+	assertAnchored(t, "tiny anchored", anchored, scopedAnchorTime)
+	if anchored[13:] != a[13:] {
+		t.Fatal("fallback must only change the timestamp bits")
+	}
+	// 其它字段一致性：同一原值在 metadata 各键、头与体上派生结果相同。
+	raw := `{"turn_id":"` + tiny + `","root_turn_id":"` + tiny + `"}`
+	got, ok := scopeCodexTurnMetadataJSON(raw, 1, scopedAnchorTime.UnixMilli(), database.CodexTurnIDScopeModeConsistent)
+	if !ok || gjson.Get(got, "turn_id").String() != anchored || gjson.Get(got, "root_turn_id").String() != anchored {
+		t.Fatalf("metadata fields disagree: %s", got)
+	}
+	t.Run("keep", func(t *testing.T) {
+		configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
+		if kept := scopedCodexTurnIDAnchored(1, scopedAnchorTime.UnixMilli(), tiny); kept[:13] != tiny[:13] || kept[13:] != a[13:] {
+			t.Fatalf("keep must preserve the source timestamp: %s", kept)
+		}
+	})
 }

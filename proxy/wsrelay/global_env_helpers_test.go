@@ -29,6 +29,22 @@ func setIdentityTimeEnvForTest(t *testing.T, value string) {
 	}
 }
 
+// setIdentitySourceTimeEnvForTest 同上，针对 CODEX_IDENTITY_SOURCE_TIME。
+func setIdentitySourceTimeEnvForTest(t *testing.T, value string) {
+	t.Helper()
+	previous := proxy.CodexIdentitySourceTime()
+	t.Setenv("CODEX_IDENTITY_SOURCE_TIME", value)
+	t.Cleanup(func() {
+		_ = os.Setenv("CODEX_IDENTITY_SOURCE_TIME", previous)
+		if err := proxy.ConfigureCodexIdentitySourceTimeFromEnv(); err != nil || proxy.CodexIdentitySourceTime() != previous {
+			t.Errorf("identity source time not restored to %s: %v", previous, err)
+		}
+	})
+	if err := proxy.ConfigureCodexIdentitySourceTimeFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // setInstallationScopeEnvForTest 同上，针对 CODEX_INSTALLATION_ID_SCOPE。
 func setInstallationScopeEnvForTest(t *testing.T, value string) {
 	t.Helper()

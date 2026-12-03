@@ -67,6 +67,14 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("Codex identity UUIDv7 time cutoff: %d (0 = legacy)", proxy.CodexIdentityV2FromUnixMilli())
+	if err := proxy.ConfigureCodexIdentitySourceTimeFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex identity source time: %s (shift = default | keep)", proxy.CodexIdentitySourceTime())
+	if err := proxy.ConfigureCodexWebSearchFunctionNameFromEnv(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("Codex web search function name: %s", proxy.CodexWebSearchFunctionName())
 	if err := proxy.ConfigureCodexInstallationIDScopeFromEnv(); err != nil {
 		log.Fatal(err)
 	}

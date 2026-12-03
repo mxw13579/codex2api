@@ -113,6 +113,8 @@ Codex2API 采用三层配置架构：
 | `USE_WEBSOCKET` | 否 | `false` | 旧版开关；未设置 `CODEX_UPSTREAM_TRANSPORT` 时，`true` 等价于 `CODEX_UPSTREAM_TRANSPORT=ws` |
 | `CODEX_TRANSPORT_MODE` | 否 | `standard` | Codex HTTP transport：默认标准 Go TLS；`utls_chrome` 可回滚旧 Chrome uTLS 行为 |
 | `CODEX_TLS_SESSION_CACHE_SCOPE` | 否 | `transport` | TLS 会话缓存范围：`transport` 每个 transport 实例一个缓存（只在同账号、同代理、同用途内会话恢复）；`global` 回到全进程共用。非法值拒绝启动，生效值见 `/health`。详见 `docs/CODEX_OFFICIAL_REQUESTS.md` |
+| `CODEX_IDENTITY_SOURCE_TIME` | 否 | `shift` | 派生 UUIDv7 标识在原值是近期 UUIDv7 时的时间戳：`shift` 取原值时间戳减去由「派生种子（含上游账号）+ 原值」确定的 δ（[60 秒, 2 小时)），派生值不再带客户端原值的时间戳；`keep` 回到 1.0.29 行为（原样保留）。非法值拒绝启动，生效值见 `/health` 的 `codex_identity_source_time`。详见 `docs/codex-identity-time.md` |
+| `CODEX_WEB_SEARCH_FUNCTION_NAME` | 否 | `search_web` | 托管 `web_search` 转成的内部函数工具在上游工具表里的名字；设为 `codex2api_web_search` 回到旧名字。只允许字母、数字、下划线、连字符，长度 ≤ 64，非法值拒绝启动，生效值见 `/health` 的 `codex_web_search_function_name` |
 | `CODEX_SUBSCRIPTION_WEB_SYNC` | 否 | `off` | 网页端订阅端点 `/backend-api/subscriptions` 的自动同步：`off` 不在 wham 成功后 / 陈旧到期清理后自动发；`on` 回到旧行为。手动刷新订阅不受影响。非法值拒绝启动，生效值见 `/health` |
 | `CODEX_WS_SEND_USER_AGENT` | 否 | `true` | WS 握手是否发送 Codex `User-Agent`/`Version`；设为 `false` 可关闭 |
 | `CODEX_WS_USAGE_FRAME_PERSIST_SECONDS` | 否 | `30` | WS 逐帧用量快照落库的最小间隔（秒），正整数，重启生效。内存快照每帧更新；落库由每账号合并的异步 worker 执行，不阻塞上游响应流；跨自动暂停阈值、5pp 变化或 100% 时仍强制落库。大号池可按数据库承压调大 |
@@ -374,6 +376,8 @@ Redis 原生 WS 快照将完整历史、账号 ID、凭证代际、兼容域和�
 #### Codex 托管搜索与续链
 
 Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search_preview` 工具由网关转为内部函数调用，再经独立搜索接口执行。多轮模型结果合并为一个公开响应，事件使用统一的响应 ID、递增序号和输出索引；内部函数调用与结果不出现在公开流中。普通自定义函数即使名为 `web_search` 也不会被改写。
+
+内部函数工具默认名为 `search_web`（`CODEX_WEB_SEARCH_FUNCTION_NAME` 可改，设为 `codex2api_web_search` 回到 1.0.29 的名字），描述不含产品名。与客户端自带工具重名时依次改用 `search_web_2`、`search_web_3`……，只取决于当轮工具表，同一段对话各轮得到同一个名字；同一请求内的工具表、`tool_choice` 和本轮新产生的调用记录用的都是这个最终名字。回放存储保存的是当时的名字，可能是旧名（升级前的 `codex2api_web_search` 及其 8 位随机后缀、改配置前的名字、重名后缀变化前的名字）；续链从回放重建 `input` 时，属于搜索桥接的历史 `function_call` 会被改写成当轮名字（不声明搜索的轮次改写成避开客户端工具名后的当前配置名）。判定办法：名字是旧名、当前配置名或默认名 `search_web`（含 `_N` 后缀），不是当轮客户端声明的工具名，且 `input` 里有同 `call_id`、输出为 JSON 对象的 `function_call_output`。模型照历史调用改写前的旧名时，同样按搜索处理，不会漏给下游。每次成功的上游搜索（桥接触发的记 `source=bridge`，下游直接调 `/v1/alpha/search` 的记 `source=direct`）打一行 `[CodexSearch]` 日志，只含来源、上游账号编号、状态码、耗时毫秒和结果条数，不含查询词、请求内容、令牌或代理地址；失败时的原有错误日志不变。
 
 桥接响应的 ID 使用 `resp_c2a_search_` 前缀，它是网关逻辑 ID，不是某一隐藏上游轮次的 ID。成功提交后，网关保存原始输入及完整内部回放（包括搜索结果和并行客户端工具调用），复用现有上下文缓存的 owner 隔离、预算、TTL、共享后端及加密上下文账号校验。后续携带该 ID 时必须本地重建完整输入，不把逻辑 ID 交给上游；即使新请求不再声明搜索工具，这条规则仍生效。HTTP 沿用上下文写入策略；原生 WS 的 `store:false` 沿用内部快照机制。
 

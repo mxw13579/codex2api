@@ -29,6 +29,24 @@ const (
 
 var codexIdentityV2From atomic.Int64
 
+const codexIdentitySourceTimeEnv = "CODEX_IDENTITY_SOURCE_TIME"
+
+const (
+	// CodexIdentitySourceTimeShift（默认）：规则 1 不再原样保留原值时间戳，而是取
+	// 「原值时间戳 − δ」，δ 由该调用点的派生种子与原值哈希确定，落在
+	// [codexIdentitySourceShiftMinMilli, codexIdentitySourceShiftMaxMilli)。
+	CodexIdentitySourceTimeShift = "shift"
+	// CodexIdentitySourceTimeKeep 回到 1.0.29 行为：规则 1 原样保留原值时间戳。
+	CodexIdentitySourceTimeKeep = "keep"
+
+	codexIdentitySourceShiftMinMilli int64 = 60 * 1000
+	codexIdentitySourceShiftMaxMilli int64 = 2 * 60 * 60 * 1000
+)
+
+// codexIdentitySourceTimeValue 保存实际生效的取值；未设置（nil / 空串）即 shift，
+// 也是进程未调用 ConfigureCodexIdentitySourceTimeFromEnv 时的取值。
+var codexIdentitySourceTimeValue atomic.Value
+
 // codexIdentityNow 仅供规则 1 判断原值时间戳是否落在未来；测试可替换。
 var codexIdentityNow = time.Now
 
@@ -54,6 +72,68 @@ func ConfigureCodexIdentityTimeFromEnv() error {
 
 // CodexIdentityV2FromUnixMilli exposes only the non-secret, effective cutoff.
 func CodexIdentityV2FromUnixMilli() int64 { return codexIdentityV2From.Load() }
+
+// ConfigureCodexIdentitySourceTimeFromEnv 在启动时读一次 CODEX_IDENTITY_SOURCE_TIME。
+// 未设置 / shift = 平移原值时间戳（默认）；keep = 原样保留（1.0.29 行为）；其余值报错
+// 且不改变生效值。
+func ConfigureCodexIdentitySourceTimeFromEnv() error {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(codexIdentitySourceTimeEnv)))
+	switch raw {
+	case "":
+		codexIdentitySourceTimeValue.Store(CodexIdentitySourceTimeShift)
+	case CodexIdentitySourceTimeShift, CodexIdentitySourceTimeKeep:
+		codexIdentitySourceTimeValue.Store(raw)
+	default:
+		return fmt.Errorf("%s must be %q or %q (empty = %q)", codexIdentitySourceTimeEnv,
+			CodexIdentitySourceTimeShift, CodexIdentitySourceTimeKeep, CodexIdentitySourceTimeShift)
+	}
+	return nil
+}
+
+// CodexIdentitySourceTime 返回实际生效的原值时间戳处理方式（shift / keep）。
+func CodexIdentitySourceTime() string {
+	if mode, _ := codexIdentitySourceTimeValue.Load().(string); mode != "" {
+		return mode
+	}
+	return CodexIdentitySourceTimeShift
+}
+
+func codexIdentitySourceTimeShifted() bool {
+	return CodexIdentitySourceTime() != CodexIdentitySourceTimeKeep
+}
+
+// codexIdentitySourceShiftMilli 返回平移量 δ：由「调用点已有的派生种子 + 原值」哈希
+// 确定，均匀落在 [60 秒, 2 小时)。各调用点的种子都含上游账号编号，因此同一原值在
+// 不同账号下得到不同的 δ；不依赖当前时间，同一（种子, 原值）跨进程恒定。
+func codexIdentitySourceShiftMilli(seed, original string) int64 {
+	sum := sha256.Sum256([]byte("codex2api:identity-source-shift:v1:" + seed + "\x00" + original))
+	span := uint64(codexIdentitySourceShiftMaxMilli - codexIdentitySourceShiftMinMilli)
+	return codexIdentitySourceShiftMinMilli + int64(binary.BigEndian.Uint64(sum[:8])%span)
+}
+
+// codexIdentityShiftSourceMilli 对规则 1 命中的原值时间戳做平移：keep 时原样返回；
+// shift 时返回 sourceMilli − δ，结果小于 lowerMilli 时返回 false（调用方退回规则 2 / 3）。
+func codexIdentityShiftSourceMilli(seed, original string, sourceMilli, lowerMilli int64) (int64, bool) {
+	if !codexIdentitySourceTimeShifted() {
+		return sourceMilli, true
+	}
+	shifted := sourceMilli - codexIdentitySourceShiftMilli(seed, original)
+	if shifted < lowerMilli {
+		return 0, false
+	}
+	return shifted, true
+}
+
+// codexIdentityRule1Milli 实现统一规则 1：原值是近期 UUIDv7（时间戳落在
+// [cutoff, now+10min]，cutoff > 0）时返回派生值应取的时间戳——shift 下是平移后的
+// 时间戳（不小于 cutoff），keep 下是原值时间戳。
+func codexIdentityRule1Milli(seed, original string) (int64, bool) {
+	ms, ok := codexIdentitySourceUnixMilli(original)
+	if !ok {
+		return 0, false
+	}
+	return codexIdentityShiftSourceMilli(seed, original, ms, codexIdentityV2From.Load())
+}
 
 // accountIdentityAnchorMilli 返回账号入池时间（毫秒），不可用时返回 0。
 func accountIdentityAnchorMilli(account *auth.Account) int64 {
@@ -111,13 +191,14 @@ func codexIdentityAnchoredUnixMilli(seed string, anchorMilli int64) (int64, bool
 }
 
 // codexIdentityUnixMilliFor 按统一规则取派生标识的时间戳：
-//  1. 原值是近期 UUIDv7 → 原值时间戳（preserved=true）；
+//  1. 原值是近期 UUIDv7 → shift（默认）下取原值时间戳 − δ（δ ∈ [60s, 2h)，由种子与
+//     原值确定；结果小于 cutoff 时改走 2 / 3），keep 下取原值时间戳（preserved=true）；
 //  2. 否则账号入池时间可用 → floor_hour(入池时间) 之前一小时内的锚定时刻；
 //  3. 否则 → 旧占位时间戳 seededIdentityUnixMilli(seed)。
 //
 // cutoff = 0（显式关闭）时 1、2 都不生效，恒走 3。
 func codexIdentityUnixMilliFor(original, seed string, anchorMilli int64) (millis int64, preserved bool) {
-	if ms, ok := codexIdentitySourceUnixMilli(original); ok {
+	if ms, ok := codexIdentityRule1Milli(seed, original); ok {
 		return ms, true
 	}
 	if ms, ok := codexIdentityAnchoredUnixMilli(seed, anchorMilli); ok {
@@ -126,8 +207,10 @@ func codexIdentityUnixMilliFor(original, seed string, anchorMilli int64) (millis
 	return seededIdentityUnixMilli(seed), false
 }
 
-// deriveCodexIdentityUUIDv7 preserves the birth time of eligible source UUIDv7s
-// while deriving their other bits in the caller's existing isolation namespace.
+// deriveCodexIdentityUUIDv7 derives eligible source UUIDv7s from their birth
+// time (shifted back by a seed-determined δ under the default
+// CODEX_IDENTITY_SOURCE_TIME=shift, kept exactly under keep) while deriving
+// their other bits in the caller's existing isolation namespace.
 // Other IDs are anchored shortly before the account joined the pool when that
 // time is known, and otherwise keep their exact legacy value. Only the
 // timestamp bits differ between rule 2 and the legacy value.
@@ -144,7 +227,9 @@ func deriveCodexIdentityUUIDv7(seed, original string, anchorMilli int64) string 
 // 同一下游会话落到不同账号时，上游看到的 prompt_cache_key / 会话头互不相同。
 //
 // 原值是近期 UUIDv7（时间戳 >= codexIdentityDefaultCutoffMilli 且不超过 now+10min）
-// 时一律保留其时间戳，与开关无关；其余按统一规则取。
+// 时一律以其时间戳为准，与 cutoff 开关无关：shift（默认）下取原值时间戳 − δ（结果
+// 小于 codexIdentityDefaultCutoffMilli 时改按统一规则取），keep 下原样保留；其余按
+// 统一规则取。
 //
 // 只用于出站取值。WS 连接池键、账号粘性键等本地键必须继续使用未派生的原值，
 // 否则连接分区方式会改变。输出恒为 UUIDv7（即使原值不是 UUID）；空值、无账号、
@@ -158,10 +243,13 @@ func ScopeCodexSessionIDForAccount(account *auth.Account, id string) string {
 		return id
 	}
 	seed := fmt.Sprintf("codex2api:account-scope:v1:%d:%s", accountID, id)
-	// 不论 cutoff 是多少，近期 v7（不在旧占位窗口内）都保留自己的时间戳：无会话
+	// 不论 cutoff 是多少，近期 v7（不在旧占位窗口内）都以自己的时间戳为准：无会话
 	// HTTP 请求的每请求 v7 是当前时间，开关为 0 时也不能被打回 2025-01 占位窗口。
+	// shift 下平移 δ 后仍是"不久之前"，不会落到未来。
 	if millis, ok := uuidV7UnixMilliInRange(id, codexIdentityDefaultCutoffMilli); ok {
-		return deriveStableCodexUUIDv7(seed, millis)
+		if shifted, ok := codexIdentityShiftSourceMilli(seed, id, millis, codexIdentityDefaultCutoffMilli); ok {
+			return deriveStableCodexUUIDv7(seed, shifted)
+		}
 	}
 	millis, _ := codexIdentityUnixMilliFor(id, seed, accountIdentityAnchorMilli(account))
 	return deriveStableCodexUUIDv7(seed, millis)

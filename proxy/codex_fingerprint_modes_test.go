@@ -136,7 +136,12 @@ func TestSingleMachineFingerprintHTTPAndCompactWire(t *testing.T) {
 
 func TestCodexIdentityTimeHTTPAndCompactWire(t *testing.T) {
 	configureIdentityTimeForTest(t, "1")
-	testSingleMachineFingerprintHTTPAndCompactWire(t, true)
+	for _, mode := range []string{CodexIdentitySourceTimeKeep, CodexIdentitySourceTimeShift} {
+		t.Run(mode, func(t *testing.T) {
+			configureIdentitySourceTimeForTest(t, mode)
+			testSingleMachineFingerprintHTTPAndCompactWire(t, true)
+		})
+	}
 }
 
 func testSingleMachineFingerprintHTTPAndCompactWire(t *testing.T, timePreserving bool) {
@@ -184,8 +189,19 @@ func testSingleMachineFingerprintHTTPAndCompactWire(t *testing.T, timePreserving
 			if gjson.GetBytes(gotBody, "client_metadata.thread_id").String() != expected.threadID {
 				t.Fatalf("wire body identity differs: %s", gotBody)
 			}
-			if timePreserving && identityTimeMillis(t, gotHeaders.Get("Thread-Id")) != identityTimeFixtureMilli+1 {
-				t.Fatal("actual upstream request lost source creation time")
+			if timePreserving {
+				// keep：原值时间戳原样保留；shift：原值时间戳减去按（种子, 原值）确定的 δ。
+				child := deriveStableCodexUUIDv7("child", identityTimeFixtureMilli+1)
+				want := identityTimeFixtureMilli + 1
+				if CodexIdentitySourceTime() == CodexIdentitySourceTimeShift {
+					want -= codexIdentitySourceShiftMilli(fmt.Sprintf("codex2api:single-machine-identity:v1:%d:%s", a.ID(), child), child)
+					if uuidTimestampPrefix(gotHeaders.Get("Thread-Id")) == uuidTimestampPrefix(child) {
+						t.Fatal("actual upstream request kept the source timestamp under shift")
+					}
+				}
+				if identityTimeMillis(t, gotHeaders.Get("Thread-Id")) != want {
+					t.Fatalf("actual upstream thread time = %d, want %d", identityTimeMillis(t, gotHeaders.Get("Thread-Id")), want)
+				}
 			}
 			if gjson.GetBytes(gotBody, "prompt_cache_key").String() != ScopeCodexSessionIDForAccount(a, "private-cache") {
 				t.Fatalf("wire cache key differs: %s", gotBody)

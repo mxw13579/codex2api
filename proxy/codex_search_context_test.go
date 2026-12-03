@@ -25,7 +25,7 @@ const searchContextReasoning = `{"type":"reasoning","id":"rs_fixture","summary":
 const searchContextExternal = `{"type":"function_call","id":"fc_external","call_id":"external","name":"external","arguments":"{}"}`
 
 func searchContextCall(id string) string {
-	return fmt.Sprintf(`{"type":"function_call","id":"fc_%s","call_id":%q,"name":"codex2api_web_search","arguments":"{\"query\":\"synthetic query\"}"}`, id, id)
+	return fmt.Sprintf(`{"type":"function_call","id":"fc_%s","call_id":%q,"name":%q,"arguments":"{\"query\":\"synthetic query\"}"}`, id, id, CodexWebSearchFunctionName())
 }
 
 func searchContextMessage(text string) string {
@@ -99,7 +99,7 @@ func assertSearchContextPublic(t *testing.T, raw []byte, response gjson.Result) 
 	if !isCodexSearchResponseID(id) {
 		t.Fatal("search response did not allocate a logical ID")
 	}
-	if strings.Contains(string(raw), "codex2api_web_search") || strings.Contains(string(raw), `"function_call_output"`) {
+	if strings.Contains(string(raw), CodexWebSearchFunctionName()) || strings.Contains(string(raw), `"function_call_output"`) {
 		t.Fatal("public stream exposed private replay")
 	}
 	return id
@@ -225,7 +225,7 @@ func searchContextWSTurn(t *testing.T, conn *websocket.Conn, request []byte) []b
 			t.Fatal(err)
 		}
 		stream.Write(event)
-		if strings.Contains(stream.String(), "codex2api_web_search") || strings.Contains(stream.String(), `"function_call_output"`) {
+		if strings.Contains(stream.String(), CodexWebSearchFunctionName()) || strings.Contains(stream.String(), `"function_call_output"`) {
 			t.Fatal("WS stream exposed private replay")
 		}
 		typ := gjson.GetBytes(event, "type").String()

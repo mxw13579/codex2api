@@ -36,13 +36,14 @@ func TestPrepareAnthropicCodexWebSearch(t *testing.T) {
 			t.Fatalf("ordinary requests must be unchanged: body=%s bridge=%+v err=%v", out, bridge, err)
 		}
 	}
-	body := []byte(`{"model":"gpt-6-luna","input":[],"tools":[{"type":"web_search","filters":{"allowed_domains":["python.org"]}},{"type":"function","name":"Read","parameters":{"type":"object"}},{"type":"function","name":"codex2api_web_search","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`)
+	body := []byte(`{"model":"gpt-6-luna","input":[],"tools":[{"type":"web_search","filters":{"allowed_domains":["python.org"]}},{"type":"function","name":"Read","parameters":{"type":"object"}},{"type":"function","name":"search_web","parameters":{"type":"object"}}],"tool_choice":{"type":"allowed_tools","mode":"required","tools":[{"type":"web_search"}]}}`)
 	original := bytes.Clone(body)
 	out, bridge, err := prepareAnthropicCodexWebSearch(body, []byte(`{"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bridge.name == "codex2api_web_search" || bridge.remaining != 1 || len(bridge.domains) != 1 || bridge.domains[0] != "python.org" {
+	// 与客户端自带的同名函数冲突时加确定性后缀（1.0.29 是每请求随机的 8 位后缀）。
+	if bridge.name != "search_web_2" || bridge.remaining != 1 || len(bridge.domains) != 1 || bridge.domains[0] != "python.org" {
 		t.Fatalf("config/collision handling failed: %+v", bridge)
 	}
 	if !bytes.Equal(original, body) || gjson.GetBytes(out, "tools.#").Int() != 3 || gjson.GetBytes(out, "tools.1.name").String() != "Read" || gjson.GetBytes(out, "tool_choice.tools.0.name").String() != bridge.name || gjson.GetBytes(out, "tool_choice.tools.0.type").String() != "function" {
@@ -283,7 +284,7 @@ func TestAnthropicCodexWebSearchMessagesHTTP(t *testing.T) {
 			t.Cleanup(func() { codexAlphaSearchURLForTest = previousURL })
 			handler, calls := newAnthropicStreamFailureTestHandler(t, func(call int32, w http.ResponseWriter) {
 				if call == 1 {
-					writeCodexSSE(w, codexSearchTestCompleted(codexSearchTestCall("codex2api_web_search", "Python 官方网站")))
+					writeCodexSSE(w, codexSearchTestCompleted(codexSearchTestCall(CodexWebSearchFunctionName(), "Python 官方网站")))
 				} else {
 					writeCodexSSE(w, codexSearchTestCompleted(map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": "Python: https://www.python.org/"}}}))
 				}
@@ -293,7 +294,7 @@ func TestAnthropicCodexWebSearchMessagesHTTP(t *testing.T) {
 			raw, _ := json.Marshal(map[string]any{"model": "claude-sonnet-5-5", "stream": stream, "max_tokens": 100, "tools": []any{map[string]any{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}}, "messages": []any{map[string]any{"role": "user", "content": "Search Python official website"}}})
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
 			handler.Messages(ctx)
-			if recorder.Code != http.StatusOK || calls.Load() != 2 || searchCalls != 1 || !strings.Contains(recorder.Body.String(), "web_search_tool_result") || !strings.Contains(recorder.Body.String(), "Python: https://www.python.org/") || strings.Contains(recorder.Body.String(), "codex2api_web_search") {
+			if recorder.Code != http.StatusOK || calls.Load() != 2 || searchCalls != 1 || !strings.Contains(recorder.Body.String(), "web_search_tool_result") || !strings.Contains(recorder.Body.String(), "Python: https://www.python.org/") || strings.Contains(recorder.Body.String(), CodexWebSearchFunctionName()) {
 				t.Fatalf("Messages search failed: status=%d rounds=%d searches=%d body=%s", recorder.Code, calls.Load(), searchCalls, recorder.Body.String())
 			}
 		})

@@ -27,6 +27,24 @@ func configureIdentityTimeForTest(t *testing.T, value string) {
 	}
 }
 
+// configureIdentitySourceTimeForTest 设置 CODEX_IDENTITY_SOURCE_TIME 并在测试结束时还原
+// 包级生效值。
+func configureIdentitySourceTimeForTest(t *testing.T, value string) {
+	t.Helper()
+	previous := codexIdentitySourceTimeValue.Load()
+	t.Cleanup(func() {
+		if previous == nil {
+			codexIdentitySourceTimeValue.Store("")
+			return
+		}
+		codexIdentitySourceTimeValue.Store(previous)
+	})
+	t.Setenv(codexIdentitySourceTimeEnv, value)
+	if err := ConfigureCodexIdentitySourceTimeFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func identityTimeMillis(t *testing.T, raw string) int64 {
 	t.Helper()
 	u := uuid.MustParse(raw)
@@ -69,6 +87,9 @@ func TestCodexIdentityTimeConfiguration(t *testing.T) {
 }
 
 func TestCodexIdentityTimeLegacyGoldenAndBoundary(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	// Captured from the pre-upgrade account C wire probe, not calculated by
 	// the new implementation. This existing conversation must keep its ID.
 	const legacy = "01947252-285f-706c-b1fc-de83a71b52aa"
@@ -117,6 +138,9 @@ func TestCodexIdentityTimeOpaqueAndSharedHelpersStayLegacy(t *testing.T) {
 }
 
 func TestCodexIdentityTimeAccountAndAPIKeyIsolationConcurrent(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	configureIdentityTimeForTest(t, "1")
 	var wg sync.WaitGroup
 	for accountID := int64(1); accountID <= 4; accountID++ {
@@ -145,6 +169,9 @@ func TestCodexIdentityTimeAccountAndAPIKeyIsolationConcurrent(t *testing.T) {
 }
 
 func TestCodexIdentityTimeMixedGenerationTopologyAndCarriers(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	configureIdentityTimeForTest(t, strconv.FormatInt(identityTimeFixtureMilli, 10))
 	t.Setenv("CODEX_SESSION_HEADER_MODE", "native")
 	a := fingerprintAccount(t, auth.CodexFingerprintModeSingleMachineMultiWindow)

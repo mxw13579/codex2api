@@ -74,6 +74,9 @@ func TestScopeCodexSessionIDForAccountPassthrough(t *testing.T) {
 
 // 不变量 1、2、4、5：按账号派生、确定、跨"重启"稳定；v7 原值保留时间戳位。
 func TestScopeCodexSessionIDForAccountRules(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	configureIdentityTimeForTest(t, "")
 	pinIdentityNow(t, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	a, b := scopedTestAccount(7, ""), scopedTestAccount(8, "")
@@ -144,6 +147,9 @@ func TestScopeCodexSessionIDForAccountRules(t *testing.T) {
 // 不变量 3、4：近期 v7 原值的 session/thread/context_window/谱系时间戳位等于原值；
 // 非 v7 原值落在 [入池-2h, 入池]。
 func TestCodexIdentityTimeUnifiedRuleAcrossFingerprintModes(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	configureIdentityTimeForTest(t, "")
 	pinIdentityNow(t, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	for _, mode := range []string{auth.CodexFingerprintModeSingleMachineMultiWindow, auth.CodexFingerprintModeSession} {
@@ -273,6 +279,9 @@ func TestCodexIdentityAnchorRoundsToHour(t *testing.T) {
 // 开关为 0 时，ScopeCodexSessionIDForAccount 仍保留近期 v7 的时间戳（无会话 HTTP
 // 请求的每请求 v7 是当前时间），旧占位窗口内的输入照旧走规则 3。
 func TestScopeCodexSessionIDForAccountKeepsRecentV7WhenDisabled(t *testing.T) {
+	// 1.0.29 行为（CODEX_IDENTITY_SOURCE_TIME=keep）逐位不变；shift 下的对应断言见
+	// codex_identity_source_time_test.go。
+	configureIdentitySourceTimeForTest(t, CodexIdentitySourceTimeKeep)
 	configureIdentityTimeForTest(t, "0")
 	now := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	pinIdentityNow(t, now)

@@ -173,7 +173,7 @@ func TestNativeSearchResponsesForcedChoice(t *testing.T) {
 				}
 				body, _ := json.Marshal(map[string]any{
 					"model": "fixture-model", "input": []any{}, "tool_choice": choice,
-					"tools": []any{map[string]any{"type": kind}, map[string]any{"type": "function", "name": "codex2api_web_search"}, map[string]any{"type": "function", "name": "Read"}},
+					"tools": []any{map[string]any{"type": kind}, map[string]any{"type": "function", "name": "search_web"}, map[string]any{"type": "function", "name": "Read"}},
 				})
 				prepared, _ := PrepareResponsesBody(body)
 				out, bridge, err := prepareAnthropicCodexWebSearch(prepared, nil)
@@ -187,7 +187,7 @@ func TestNativeSearchResponsesForcedChoice(t *testing.T) {
 						t.Fatalf("allowed_tools constraints changed: %s", out)
 					}
 				}
-				if bridge.name == "codex2api_web_search" || gjson.GetBytes(out, path+".type").String() != "function" || gjson.GetBytes(out, path+".name").String() != bridge.name || gjson.GetBytes(out, "tools.0.name").String() != bridge.name {
+				if bridge.name != "search_web_2" || gjson.GetBytes(out, path+".type").String() != "function" || gjson.GetBytes(out, path+".name").String() != bridge.name || gjson.GetBytes(out, "tools.0.name").String() != bridge.name {
 					t.Fatalf("forced choice does not refer to the replacement: %s", out)
 				}
 			})

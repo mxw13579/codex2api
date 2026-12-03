@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/codex2api/proxy"
 	"github.com/codex2api/proxy/wsrelay"
 	"github.com/gin-gonic/gin"
 )
@@ -178,6 +179,10 @@ func TestHealthReportsDrainModeFields(t *testing.T) {
 	}
 	if body["status"] != "ok" || body["available"] != float64(3) || body["total"] != float64(4) || body["counts_complete"] != true {
 		t.Fatalf("existing fields changed: %v", body)
+	}
+	if body["codex_identity_source_time"] != proxy.CodexIdentitySourceTime() || body["codex_identity_source_time"] != "shift" ||
+		body["codex_web_search_function_name"] != proxy.CodexWebSearchFunctionName() || body["codex_web_search_function_name"] != "search_web" {
+		t.Fatalf("identity source time / web search name fields = %v / %v", body["codex_identity_source_time"], body["codex_web_search_function_name"])
 	}
 	if body["drain_mode_supported"] != true || body["draining"] != false {
 		t.Fatalf("drain fields=%v/%v, want true/false", body["drain_mode_supported"], body["draining"])
