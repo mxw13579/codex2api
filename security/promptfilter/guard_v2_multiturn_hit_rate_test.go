@@ -60,6 +60,9 @@ func guardV2ReplayConversations(t *testing.T, scenario string, tier string, conv
 	sharedExactGuardSegmentCache = newExactGuardSegmentCache()
 	pipeline := NewGuardPipeline()
 	cfg := guardV2BenchProductionConfig()
+	if profile := os.Getenv("PROMPT_GUARD_V2_BENCH_PROFILE"); profile != "" {
+		cfg = NormalizeConfig(guardV2BenchApplyProfile(t, cfg, profile))
+	}
 	var hits, misses uint64
 	requests := 0
 	for round := 1; round <= turns; round++ {

@@ -70,7 +70,11 @@ func newPromptGuardV2BenchHandler(t *testing.T) *Handler {
 	t.Cleanup(func() { _ = db.Close() })
 	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 2})
 	t.Cleanup(store.Stop)
-	store.SetPromptFilterConfig(promptGuardV2ProductionLayerConfig())
+	cfg := promptGuardV2ProductionLayerConfig()
+	if profile := os.Getenv("PROMPT_GUARD_V2_BENCH_PROFILE"); profile != "" {
+		cfg = promptfilter.NormalizeConfig(promptGuardV2BenchApplyProfile(t, cfg, profile))
+	}
+	store.SetPromptFilterConfig(cfg)
 	return NewHandler(store, db, nil, nil)
 }
 
