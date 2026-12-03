@@ -286,8 +286,8 @@ func (h *Handler) promptConversationRestrictionTTLs() (time.Duration, time.Durat
 	if h != nil && h.store != nil {
 		advanced = promptfilter.NormalizeAdvancedConfig(h.store.GetPromptFilterConfig().Advanced)
 	}
-	return time.Duration(advanced.Enforcement.ConversationLockTTLHours) * time.Hour,
-		time.Duration(advanced.Enforcement.UserCyberCooldownMinutes) * time.Minute
+	policy := advanced.Enforcement.ConversationLockPolicy()
+	return policy.TTL, policy.UserCooldown
 }
 
 func decoratePromptConversationRestriction(item *database.PromptConversationLock, scope string, ttl time.Duration) {

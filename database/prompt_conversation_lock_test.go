@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -182,5 +185,124 @@ func TestUnlockPromptConversationUserCooldownClearsEveryActiveLockForVerifiedUse
 	}
 	if _, err := db.GetActivePromptConversationLock(ctx, locks[2].LockKey); err != nil {
 		t.Fatalf("different user lock was cleared: %v", err)
+	}
+}
+
+// 建表 DDL 每个 DB 实例只成功执行一次：并发的读写热路径只做一次原子读，
+// 不再串行跑 5 条 DDL，也不再争用进程级全局锁。
+func TestPromptConversationLocksSchemaRunsOncePerDB(t *testing.T) {
+	db := newPromptPolicySQLiteTestDB(t)
+	state := &db.promptConversationLocks
+	before := state.schemaApplied.Load()
+	if before > 1 {
+		t.Fatalf("schema applied %d times during startup", before)
+	}
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	errs := make(chan error, 64*3)
+	for index := 0; index < 64; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			key := fmt.Sprintf("%064x", index+1)
+			if _, _, err := db.LockPromptConversation(ctx, PromptConversationLockInput{
+				LockKey: key, Platform: "newapi", NewAPIUserID: "42", DecisionID: fmt.Sprintf("decision-%d", index),
+				ReasonCode: "upstream_cyber_policy",
+			}); err != nil {
+				errs <- err
+			}
+			if _, err := db.GetActivePromptConversationLock(ctx, key); err != nil {
+				errs <- err
+			}
+			if _, err := db.ListActivePromptConversationLocks(ctx, time.Now().Add(-time.Hour), 0); err != nil {
+				errs <- err
+			}
+		}(index)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent lock access: %v", err)
+	}
+	if got := state.schemaApplied.Load(); got != 1 {
+		t.Fatalf("schema applied %d times, want exactly once per DB (startup applied %d)", got, before)
+	}
+
+	other := newPromptPolicySQLiteTestDB(t)
+	if other.promptConversationLocks.schemaApplied.Load() > 1 || state.schemaApplied.Load() != 1 {
+		t.Fatal("schema guard leaked across DB instances")
+	}
+}
+
+// 一次失败（例如调用方 context 已取消）不能被缓存成永久失败。
+func TestPromptConversationLocksSchemaRetriesAfterFailure(t *testing.T) {
+	db := newPromptPolicySQLiteTestDB(t)
+	state := &db.promptConversationLocks
+	state.schemaReady.Store(false)
+	applied := state.schemaApplied.Load()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := db.ensurePromptConversationLocksTable(canceled); err == nil {
+		t.Fatal("canceled context unexpectedly applied the schema")
+	}
+	if state.schemaReady.Load() || state.schemaApplied.Load() != applied {
+		t.Fatal("failed schema attempt was cached as success")
+	}
+	if err := db.ensurePromptConversationLocksTable(t.Context()); err != nil {
+		t.Fatalf("retry after failure: %v", err)
+	}
+	if err := db.ensurePromptConversationLocksTable(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.schemaApplied.Load(); got != applied+1 {
+		t.Fatalf("schema applied %d times after retry, want %d", got, applied+1)
+	}
+}
+
+func TestPromptConversationLockReleaseListenerAndRestoreQuery(t *testing.T) {
+	db := newPromptPolicySQLiteTestDB(t)
+	ctx := t.Context()
+	var mu sync.Mutex
+	var releases []PromptConversationLockRelease
+	remove := db.AddPromptConversationLockReleaseListener(func(release PromptConversationLockRelease) {
+		mu.Lock()
+		releases = append(releases, release)
+		mu.Unlock()
+	})
+	now := time.Now().UTC()
+	inputs := []PromptConversationLockInput{
+		{LockKey: strings.Repeat("a", 64), Platform: "newapi", NewAPIUserID: "42", SessionFingerprint: strings.Repeat("1", 32), SessionHash: "s-a", DecisionID: "d-a", ReasonCode: "upstream_cyber_policy", LockedAt: now.Add(-3 * time.Minute)},
+		{LockKey: strings.Repeat("b", 64), Platform: "newapi", NewAPIUserID: "42", SessionFingerprint: strings.Repeat("2", 32), SessionHash: "s-b", DecisionID: "d-b", ReasonCode: "upstream_cyber_policy", LockedAt: now.Add(-2 * time.Minute)},
+		{LockKey: strings.Repeat("c", 64), Platform: "newapi", NewAPIUserID: "43", DecisionID: "d-c", ReasonCode: "upstream_cyber_policy", LockedAt: now.Add(-2 * time.Hour)},
+	}
+	for _, input := range inputs {
+		if _, _, err := db.LockPromptConversation(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := db.ListActivePromptConversationLocks(ctx, now.Add(-time.Hour), 0)
+	if err != nil || len(rows) != 2 || rows[0].LockKey != inputs[1].LockKey || rows[1].LockKey != inputs[0].LockKey {
+		t.Fatalf("restore rows newest-first = %+v err=%v", rows, err)
+	}
+	if _, err := db.UnlockPromptConversation(ctx, inputs[0].LockKey, "false positive"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UnlockPromptConversationUserCooldown(ctx, "newapi", "42", "false positive"); err != nil {
+		t.Fatal(err)
+	}
+	remove()
+	if _, err := db.UnlockPromptConversation(ctx, inputs[2].LockKey, "after remove"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(releases) != 2 {
+		t.Fatalf("releases = %+v", releases)
+	}
+	if len(releases[0].LockKeys) != 1 || releases[0].LockKeys[0] != inputs[0].LockKey || releases[0].Platform != "" {
+		t.Fatalf("single unlock release = %+v", releases[0])
+	}
+	if len(releases[1].LockKeys) != 1 || releases[1].LockKeys[0] != inputs[1].LockKey || releases[1].Platform != "newapi" || releases[1].NewAPIUserID != "42" {
+		t.Fatalf("user cooldown release = %+v", releases[1])
 	}
 }

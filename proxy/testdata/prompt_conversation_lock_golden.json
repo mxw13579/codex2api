@@ -1,0 +1,650 @@
+{
+  "s1_signed_conversation_cyb": [
+    {
+      "name": "cyb",
+      "blocked": false,
+      "headers": {
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "upstream_cyber_policy",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "extra": {
+        "accepted": true,
+        "conversation_locked": true,
+        "delegated": true,
+        "message": "此内容因可能存在网络安全风险而被标记，本次已记录并锁定当前对话。请新建对话后继续；再次触发可能会停用账号。如果确认是误判，请联系管理员解锁。",
+        "reason_code": "upstream_cyber_policy",
+        "strike_eligible": true
+      }
+    },
+    {
+      "name": "repeat_same_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "conversation_cyber_locked",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "conversation",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "conversation_cyber_locked",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_fc1cbbe30f384c146fec147a",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "conversation_cyber_locked",
+            "request_id": "golden-s1-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "conversation",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "conversation_cyber_locked"
+          },
+          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "other_user",
+      "blocked": false
+    },
+    {
+      "name": "same_user_other_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "user_cyber_cooldown",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "user_cooldown",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "user_cyber_cooldown",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_fc1cbbe30f384c146fec147a",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "user_cyber_cooldown",
+            "request_id": "golden-s1-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "user_cooldown",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "user_cyber_cooldown"
+          },
+          "message": "该用户因上游 CYB 进入安全冷却，剩余约 \u003cremaining\u003e；冷却期间所有新请求均不会转发，也不会重复累计处罚。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 用户详情」解除冷却。错误码：user_cyber_cooldown。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "anthropic_same_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "conversation_cyber_locked",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "conversation",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_fc1cbbe30f384c146fec147a",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "conversation_cyber_locked",
+            "request_id": "golden-s1-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "conversation",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "conversation_cyber_locked"
+          },
+          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "type": "invalid_request_error"
+        },
+        "type": "error"
+      }
+    },
+    {
+      "name": "websocket_same_session",
+      "blocked": false,
+      "extra": {
+        "delegated": false
+      }
+    }
+  ],
+  "s2_signed_sessionless_cooldown": [
+    {
+      "name": "cyb_sessionless",
+      "blocked": false,
+      "headers": {
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "upstream_cyber_policy",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "extra": {
+        "accepted": true,
+        "conversation_locked": false,
+        "delegated": true,
+        "message": "此内容因可能存在网络安全风险而被标记，本次已记录。请重新表述请求；再次触发可能会停用账号。如果确认是误判，请联系管理员。",
+        "reason_code": "upstream_cyber_policy",
+        "strike_eligible": true
+      }
+    },
+    {
+      "name": "repeat_sessionless",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "user_cyber_cooldown",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "user_cooldown",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "user_cyber_cooldown",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_c3afa53f0558a0b4cf629d2c",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "user_cyber_cooldown",
+            "request_id": "golden-s2-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "user_cooldown",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "user_cyber_cooldown"
+          },
+          "message": "该用户因上游 CYB 进入安全冷却，剩余约 \u003cremaining\u003e；冷却期间所有新请求均不会转发，也不会重复累计处罚。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 用户详情」解除冷却。错误码：user_cyber_cooldown。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "later_with_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "user_cyber_cooldown",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "user_cooldown",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "user_cyber_cooldown",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_c3afa53f0558a0b4cf629d2c",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "user_cyber_cooldown",
+            "request_id": "golden-s2-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "user_cooldown",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "user_cyber_cooldown"
+          },
+          "message": "该用户因上游 CYB 进入安全冷却，剩余约 \u003cremaining\u003e；冷却期间所有新请求均不会转发，也不会重复累计处罚。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 用户详情」解除冷却。错误码：user_cyber_cooldown。",
+          "type": "invalid_request_error"
+        }
+      }
+    }
+  ],
+  "s3_codex_session_cyb": [
+    {
+      "name": "cyb_codex_session",
+      "blocked": false,
+      "extra": {
+        "accepted": true,
+        "delegated": false
+      }
+    },
+    {
+      "name": "repeat_same_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "conversation"
+      },
+      "body": {
+        "error": {
+          "code": "conversation_cyber_locked",
+          "details": {
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "upstream-cy:\u003cuuid\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "reason_code": "conversation_cyber_locked",
+            "request_id": "\u003cuuid\u003e",
+            "restriction_scope": "conversation",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "trigger_reason_code": "conversation_cyber_locked"
+          },
+          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "other_session",
+      "blocked": false
+    },
+    {
+      "name": "same_session_other_key",
+      "blocked": false
+    }
+  ],
+  "s4_fingerprint_replay": [
+    {
+      "name": "cyb_fingerprint",
+      "blocked": false,
+      "extra": {
+        "accepted": true,
+        "delegated": false
+      }
+    },
+    {
+      "name": "repeat_same_fingerprint",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "fingerprint_replay"
+      },
+      "body": {
+        "error": {
+          "code": "fingerprint_replay_cooldown",
+          "details": {
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "upstream-cy:\u003cuuid\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "reason_code": "fingerprint_replay_cooldown",
+            "request_id": "\u003cuuid\u003e",
+            "restriction_scope": "fingerprint_replay",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "trigger_reason_code": "fingerprint_replay_cooldown"
+          },
+          "message": "相同 Prompt 指纹近期已收到上游 CYB，当前请求进入精确重放冷却，剩余约 \u003cremaining\u003e；不会封禁整个 API Key。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」手动解锁。错误码：fingerprint_replay_cooldown。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "other_ip",
+      "blocked": false
+    },
+    {
+      "name": "other_prompt",
+      "blocked": false
+    }
+  ],
+  "s5_signed_local_block": [
+    {
+      "name": "local_block",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "terminal_policy_match",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "request_policy_violation",
+          "details": {
+            "action": "block",
+            "decision_id": "dec_1d481c82d1c8c6ebbfaaa23e",
+            "evidence_sha256": "\u003csignature\u003e",
+            "profile": "balanced",
+            "reason_code": "terminal_policy_match",
+            "request_id": "golden-s5-blatant",
+            "response_signature": "\u003csignature\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": true
+          },
+          "message": "Request contains content blocked by prompt filter",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "evasive_same_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "conversation_cyber_locked",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "conversation",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "conversation_cyber_locked",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "local-block:\u003cuuid\u003e",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "conversation_cyber_locked",
+            "request_id": "golden-s5-evasive",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "conversation",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "1bde694e51fecb12",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "conversation_cyber_locked"
+          },
+          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "clean_other_session",
+      "blocked": false
+    }
+  ],
+  "s6_codex_session_local_block": [
+    {
+      "name": "local_block",
+      "blocked": true,
+      "status": 400,
+      "body": {
+        "error": {
+          "code": "prompt_blocked",
+          "message": "Request contains content blocked by prompt filter",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "evasive_same_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "conversation"
+      },
+      "body": {
+        "error": {
+          "code": "conversation_cyber_locked",
+          "details": {
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "local-block:\u003cuuid\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "reason_code": "conversation_cyber_locked",
+            "restriction_scope": "conversation",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "trigger_reason_code": "conversation_cyber_locked"
+          },
+          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "type": "invalid_request_error"
+        }
+      }
+    },
+    {
+      "name": "clean_other_session",
+      "blocked": false
+    }
+  ],
+  "s7_lock_disabled": [
+    {
+      "name": "cyb_lock_disabled",
+      "blocked": false,
+      "headers": {
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "upstream_cyber_policy",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "extra": {
+        "accepted": true,
+        "conversation_locked": false,
+        "delegated": true,
+        "message": "此内容因可能存在网络安全风险而被标记，本次已记录。请重新表述请求；再次触发可能会停用账号。如果确认是误判，请联系管理员。",
+        "reason_code": "upstream_cyber_policy",
+        "strike_eligible": true
+      }
+    },
+    {
+      "name": "repeat_same_session",
+      "blocked": false
+    },
+    {
+      "name": "cyb_unsigned_lock_disabled",
+      "blocked": false,
+      "extra": {
+        "accepted": true,
+        "delegated": false
+      }
+    },
+    {
+      "name": "unsigned_repeat",
+      "blocked": false
+    }
+  ],
+  "s8_expired_lock": [
+    {
+      "name": "expired_lock",
+      "blocked": false
+    }
+  ],
+  "s9_configured_user_cooldown": [
+    {
+      "name": "cyb",
+      "blocked": false,
+      "headers": {
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "upstream_cyber_policy",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "extra": {
+        "accepted": true,
+        "conversation_locked": true,
+        "delegated": true,
+        "message": "此内容因可能存在网络安全风险而被标记，本次已记录并锁定当前对话。请新建对话后继续；再次触发可能会停用账号。如果确认是误判，请联系管理员解锁。",
+        "reason_code": "upstream_cyber_policy",
+        "strike_eligible": true
+      }
+    },
+    {
+      "name": "same_user_other_session",
+      "blocked": true,
+      "status": 400,
+      "headers": {
+        "Retry-After": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Action": "block",
+        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Profile": "balanced",
+        "X-Codex2API-Policy-Reason": "user_cyber_cooldown",
+        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
+        "X-Codex2API-Policy-Restriction-Scope": "user_cooldown",
+        "X-Codex2API-Policy-Severity": "critical",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
+        "X-Codex2API-Policy-Violation": "true"
+      },
+      "body": {
+        "error": {
+          "code": "user_cyber_cooldown",
+          "details": {
+            "action": "block",
+            "audit_reference": "\u003cid\u003e",
+            "decision_id": "dec_f840da5eb7c459382e31c2e4",
+            "evidence_sha256": "\u003csignature\u003e",
+            "expires_at": "\u003ctime\u003e",
+            "incident_id": "\u003cid\u003e",
+            "locked_at": "\u003ctime\u003e",
+            "manual_unlock_path": "/admin/prompt-filter/profiles",
+            "profile": "balanced",
+            "reason_code": "user_cyber_cooldown",
+            "request_id": "golden-s9-first",
+            "response_signature": "\u003csignature\u003e",
+            "restriction_scope": "user_cooldown",
+            "retry_after_seconds": "\u003cpositive\u003e",
+            "rule_version": "b3ec64ccc6b8f919",
+            "severity": "critical",
+            "signature_version": "v1",
+            "strike_eligible": false,
+            "trigger_reason_code": "user_cyber_cooldown"
+          },
+          "message": "该用户因上游 CYB 进入安全冷却，剩余约 \u003cremaining\u003e；冷却期间所有新请求均不会转发，也不会重复累计处罚。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 用户详情」解除冷却。错误码：user_cyber_cooldown。",
+          "type": "invalid_request_error"
+        }
+      },
+      "extra": {
+        "retry_after_within_cooldown": true
+      }
+    }
+  ]
+}
