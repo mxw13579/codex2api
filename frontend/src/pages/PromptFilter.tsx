@@ -17,6 +17,9 @@ import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { formatBeijingTime, formatRelativeTime } from '../utils/time'
 import { getErrorMessage } from '../utils/error'
 import { getPromptFilterScoreBand, normalizePromptFilterScore } from '../lib/promptFilterScore'
+import { optionalOverrideValue, readOptionalPositiveInteger, readPromptGuardStrictOnly, resolvePromptGuardEffectiveState, strictOnlySettingValue } from '../lib/promptGuardSettings'
+import type { PromptGuardEffectiveState, PromptGuardStrictOnlySetting } from '../lib/promptGuardSettings'
+import { parseDraftNumber } from '../lib/numberInputDraft'
 import { parseAdvancedConfigDocument, patchAdvancedConfigDocument, readAdvancedConfigPath } from '../types'
 import type { AdvancedConfigObject, AdvancedConfigPatch, PromptFilterLog, PromptFilterMatch, PromptFilterRule, PromptFilterRulesResponse, PromptFilterTestResponse, PromptGuardConfig, PromptGuardLayer, PromptGuardMode, PromptGuardProfile, PromptGuardProvider, PromptIdentityUpdateMode, PromptIntelligenceAIAnalysisResponse, PromptIntelligenceAIProvider, PromptIntelligenceCandidate, PromptIntelligenceEvidenceResponse, PromptIntelligenceGatewayKey, PromptIntelligenceRun, PromptPolicyAuditHealth, PromptPolicyIncident, PromptPolicyIncidentDetailResponse, PromptReviewAPIKeyDescriptor, PromptReviewKeyTestResult, PromptReviewProfile, PromptReviewTestResponse, PromptRiskProfile, PromptRiskProfileDetailResponse, SystemSettings, PromptLogRetention, PromptRiskIncidentSubject, PromptIntelligenceDraftSuggestion } from '../types'
 import { Badge } from '@/components/ui/badge'
@@ -211,7 +214,22 @@ type PromptGuardEditorConfig = Omit<PromptGuardConfig, 'performance'>
 
 type AdvancedProtectionConfig = {
   guard: PromptGuardEditorConfig
-  enforcement: { terminal_categories: string[]; terminal_bypass_models: string[]; approval_review_models: string[]; local_block_message: string; conversation_lock_enabled: boolean; conversation_lock_ttl_hours: number; user_cyber_cooldown_minutes: number; cyb_strike_enabled: boolean; local_severe_strike_enabled: boolean; authorized_pentest_allowed: boolean }
+  enforcement: {
+    terminal_categories: string[]
+    terminal_bypass_models: string[]
+    approval_review_models: string[]
+    local_block_message: string
+    conversation_lock_enabled: boolean
+    conversation_lock_ttl_hours: number
+    user_cyber_cooldown_minutes: number
+    cyb_strike_enabled: boolean
+    local_severe_strike_enabled: boolean
+    authorized_pentest_allowed: boolean
+    // Optional (backend omitempty): undefined means "not written, use backend default".
+    conversation_lock_trigger_count?: number
+    conversation_lock_window_minutes?: number
+    conversation_lock_ttl_minutes?: number
+  }
   normalization: {
     enabled: boolean
     decode_url: boolean
@@ -253,6 +271,12 @@ type AdvancedProtectionConfig = {
 
 const promptGuardModes: PromptGuardMode[] = ['inherit', 'off', 'shadow', 'warn', 'enforce']
 const promptGuardAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow']
+// Auxiliary layers that may be explicitly set to warn/enforce. They count strict
+// rules only, use a higher default threshold and never create user strikes.
+const promptGuardEnforceableAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow', 'warn', 'enforce']
+const promptGuardEnforceableAuxiliaryLayers: PromptGuardLayer[] = ['tool_arguments', 'tool_output', 'system', 'developer']
+const promptGuardStrictOnlySettings: PromptGuardStrictOnlySetting[] = ['default', 'true', 'false']
+const promptGuardLayerThresholdMax = 1000
 const promptGuardProfiles: PromptGuardProfile[] = ['balanced', 'strict', 'research']
 const promptGuardProviders: PromptGuardProvider[] = ['openai', 'anthropic', 'xai', 'unknown']
 const promptGuardLayers: PromptGuardLayer[] = ['current_user', 'history', 'system', 'developer', 'instructions', 'tool_output', 'tool_arguments', 'attachment_refs', 'session_context', 'attachment_content']
@@ -372,13 +396,19 @@ function parsePromptGuard(value: unknown): PromptGuardEditorConfig {
     const rawLayer = rawLayers[layer] && typeof rawLayers[layer] === 'object'
       ? rawLayers[layer] as Record<string, unknown>
       : {}
-    layers[layer] = { mode: parsePromptGuardMode(rawLayer.mode) }
+    const strictOnly = strictOnlySettingValue(readPromptGuardStrictOnly(rawLayer.strict_only))
+    layers[layer] = {
+      mode: parsePromptGuardMode(rawLayer.mode),
+      threshold: readOptionalPositiveInteger(rawLayer.threshold),
+      strict_only: strictOnly,
+    }
   }
 
   return {
     mode: parsePromptGuardMode(raw.mode),
     default_profile: parsePromptGuardProfile(raw.default_profile),
     allow_trusted_overrides: raw.allow_trusted_overrides === true,
+    cyber_only_enforcement: raw.cyber_only_enforcement === true,
     provider_profiles: providerProfiles,
     layers,
   }
@@ -422,6 +452,9 @@ function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectio
       authorized_pentest_allowed: typeof enforcement.authorized_pentest_allowed === 'boolean'
         ? enforcement.authorized_pentest_allowed
         : defaultAdvancedProtection.enforcement.authorized_pentest_allowed,
+      conversation_lock_trigger_count: readOptionalPositiveInteger(enforcement.conversation_lock_trigger_count),
+      conversation_lock_window_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_window_minutes),
+      conversation_lock_ttl_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_ttl_minutes),
     },
     normalization: { ...defaultAdvancedProtection.normalization, ...(value.normalization || {}) },
     context_discount: { ...defaultAdvancedProtection.context_discount, ...(value.context_discount || {}) },
@@ -801,6 +834,8 @@ export default function PromptFilter() {
               setData((current) => ({ ...current, settings }))
             }}
             onSave={() => void saveSettings()}
+            persistedSettings={data.settings}
+            onSaveForm={(next) => saveSettings(promptFilterSavePayload(next))}
           />
         ) : null}
 
@@ -920,6 +955,14 @@ function AdvancedProtectionEditor({
     value: mode,
     label: t(`promptFilter.guard.modes.${mode}.label`),
   }))
+  const guardEnforceableAuxiliaryModeOptions = promptGuardEnforceableAuxiliaryModes.map((mode) => ({
+    value: mode,
+    label: t(`promptFilter.guard.modes.${mode}.label`),
+  }))
+  const guardStrictOnlyOptions = promptGuardStrictOnlySettings.map((setting) => ({
+    value: setting,
+    label: t(`promptFilter.guard.strictOnlyOptions.${setting}`),
+  }))
   const guardProfileOptions = promptGuardProfiles.map((profile) => ({
     value: profile,
     label: t(`promptFilter.guard.profiles.${profile}.label`),
@@ -961,6 +1004,17 @@ function AdvancedProtectionEditor({
   }
   const updateGuardLayer = (layer: PromptGuardLayer, mode: PromptGuardMode) => {
     applyPatches([{ path: ['guard', 'layers', layer, 'mode'], value: mode }])
+  }
+  // Optional overrides: undefined clears the stored key (null in the merge
+  // patch) instead of writing 0/false over the backend default.
+  const updateGuardLayerOverride = (layer: PromptGuardLayer, key: 'threshold' | 'strict_only', next: number | boolean | undefined) => {
+    applyPatches([{ path: ['guard', 'layers', layer, key], value: optionalOverrideValue(next) }])
+  }
+  const updateEnforcementOverride = (
+    key: 'conversation_lock_trigger_count' | 'conversation_lock_window_minutes' | 'conversation_lock_ttl_minutes',
+    next: number | undefined,
+  ) => {
+    applyPatches([{ path: ['enforcement', key], value: optionalOverrideValue(next) }])
   }
 
   if (!document.ok) {
@@ -1023,7 +1077,15 @@ function AdvancedProtectionEditor({
                 onCheckedChange={(next) => updateGuard({ allow_trusted_overrides: next })}
               />
             </div>
-            <div className="flex items-start gap-3 rounded-lg border border-[hsl(var(--info))]/25 bg-[hsl(var(--info-bg))] p-3 text-sm">
+            <div className="rounded-lg border border-foreground/10 bg-muted/15 p-3 dark:border-foreground/15">
+              <SwitchField
+                label={t('promptFilter.guard.cyberOnlyEnforcement')}
+                hint={t('promptFilter.guard.cyberOnlyEnforcementHint')}
+                checked={config.guard.cyber_only_enforcement === true}
+                onCheckedChange={(next) => applyPatches([{ path: ['guard', 'cyber_only_enforcement'], value: next }])}
+              />
+            </div>
+            <div className="flex items-start gap-3 rounded-lg border border-[hsl(var(--info))]/25 bg-[hsl(var(--info-bg))] p-3 text-sm lg:col-span-2 xl:col-span-4">
               <Shield className="mt-0.5 size-4 shrink-0 text-[hsl(var(--info))]" />
               <div className="min-w-0">
                 <div className="font-medium text-foreground">{t('promptFilter.guard.compatibilityTitle')}</div>
@@ -1124,27 +1186,57 @@ function AdvancedProtectionEditor({
                 <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.layersDescription')}</p>
               </div>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {promptGuardLayers.map((layer) => {
-                const layerModeOptions = layer === 'current_user' ? guardModeOptions : guardAuxiliaryModeOptions
+                const enforceableAuxiliary = promptGuardEnforceableAuxiliaryLayers.includes(layer)
+                const layerModeOptions = layer === 'current_user'
+                  ? guardModeOptions
+                  : enforceableAuxiliary ? guardEnforceableAuxiliaryModeOptions : guardAuxiliaryModeOptions
                 const selection = selectWithPreservedUnknown(
                   readAdvancedConfigPath(document.value, ['guard', 'layers', layer, 'mode']),
                   config.guard.layers[layer].mode,
                   layerModeOptions,
                   unknownEnumLabel,
                 )
+                const layerConfig = config.guard.layers[layer]
+                const showAuxiliaryEnforceHint = enforceableAuxiliary && (selection.value === 'warn' || selection.value === 'enforce')
                 return (
-                  <CompactField
-                    key={layer}
-                    label={t(`promptFilter.guard.layers.${layer}.label`)}
-                    hint={t(`promptFilter.guard.layers.${layer}.description`)}
-                  >
-                    <Select
-                      value={selection.value}
-                      onValueChange={(next) => updateGuardLayer(layer, next as PromptGuardMode)}
-                      options={selection.options}
-                    />
-                  </CompactField>
+                  <div key={layer} className="min-w-0 space-y-2.5 rounded-md border border-foreground/10 bg-muted/10 p-2.5 dark:border-foreground/15">
+                    <CompactField
+                      label={t(`promptFilter.guard.layers.${layer}.label`)}
+                      hint={t(`promptFilter.guard.layers.${layer}.description`)}
+                    >
+                      <Select
+                        value={selection.value}
+                        onValueChange={(next) => updateGuardLayer(layer, next as PromptGuardMode)}
+                        options={selection.options}
+                      />
+                    </CompactField>
+                    {showAuxiliaryEnforceHint ? (
+                      <p className="flex items-start gap-1.5 rounded-md border border-[hsl(var(--warning))]/25 bg-[hsl(var(--warning-bg))] px-2 py-1.5 text-[11px] leading-[1.45] text-muted-foreground">
+                        <AlertTriangle className="mt-px size-3 shrink-0 text-[hsl(var(--warning))]" />
+                        <span>{t('promptFilter.guard.auxiliaryEnforceHint')}</span>
+                      </p>
+                    ) : null}
+                    <div className="grid grid-cols-2 gap-2">
+                      <CompactField label={t('promptFilter.guard.layerThreshold')} hint={t('promptFilter.guard.layerThresholdHint')}>
+                        <OptionalNumberInput
+                          value={layerConfig.threshold}
+                          min={1}
+                          max={promptGuardLayerThresholdMax}
+                          placeholder={t('promptFilter.guard.layerThresholdPlaceholder')}
+                          onValueChange={(next) => updateGuardLayerOverride(layer, 'threshold', next)}
+                        />
+                      </CompactField>
+                      <CompactField label={t('promptFilter.guard.layerStrictOnly')} hint={t('promptFilter.guard.layerStrictOnlyHint')}>
+                        <Select
+                          value={readPromptGuardStrictOnly(layerConfig.strict_only)}
+                          onValueChange={(next) => updateGuardLayerOverride(layer, 'strict_only', strictOnlySettingValue(next as PromptGuardStrictOnlySetting))}
+                          options={guardStrictOnlyOptions}
+                        />
+                      </CompactField>
+                    </div>
+                  </div>
                 )
               })}
             </div>
@@ -1225,9 +1317,39 @@ function AdvancedProtectionEditor({
               />
             </CompactField>
             <SwitchField label={t('promptFilter.conversationLockEnabled')} hint={t('promptFilter.help.conversationLockEnabled')} checked={config.enforcement.conversation_lock_enabled} onCheckedChange={(next) => update('enforcement', { conversation_lock_enabled: next })} />
-            {config.enforcement.conversation_lock_enabled ? <div className="grid gap-3 sm:grid-cols-2">
-              <CompactField label={t('promptFilter.conversationLockTTL')} hint={t('promptFilter.help.conversationLockTTL')}><DraftNumberInput min={1} max={720} value={config.enforcement.conversation_lock_ttl_hours} onValueChange={(next) => update('enforcement', { conversation_lock_ttl_hours: next })} /></CompactField>
-              <CompactField label={t('promptFilter.userCyberCooldownMinutes')} hint={t('promptFilter.help.userCyberCooldownMinutes')}><DraftNumberInput min={1} max={1440} value={config.enforcement.user_cyber_cooldown_minutes} onValueChange={(next) => update('enforcement', { user_cyber_cooldown_minutes: next })} /></CompactField>
+            {config.enforcement.conversation_lock_enabled ? <div className="space-y-2">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <CompactField label={t('promptFilter.conversationLockTTL')} hint={t('promptFilter.help.conversationLockTTL')}><DraftNumberInput min={1} max={720} value={config.enforcement.conversation_lock_ttl_hours} onValueChange={(next) => update('enforcement', { conversation_lock_ttl_hours: next })} /></CompactField>
+                <CompactField label={t('promptFilter.conversationLockTTLMinutes')} hint={t('promptFilter.help.conversationLockTTLMinutes')}>
+                  <OptionalNumberInput
+                    min={1}
+                    max={43200}
+                    value={config.enforcement.conversation_lock_ttl_minutes}
+                    placeholder={t('promptFilter.conversationLockTTLMinutesPlaceholder')}
+                    onValueChange={(next) => updateEnforcementOverride('conversation_lock_ttl_minutes', next)}
+                  />
+                </CompactField>
+                <CompactField label={t('promptFilter.conversationLockTriggerCount')} hint={t('promptFilter.help.conversationLockTriggerCount')}>
+                  <OptionalNumberInput
+                    min={1}
+                    max={10}
+                    value={config.enforcement.conversation_lock_trigger_count}
+                    placeholder={t('promptFilter.conversationLockTriggerCountPlaceholder')}
+                    onValueChange={(next) => updateEnforcementOverride('conversation_lock_trigger_count', next)}
+                  />
+                </CompactField>
+                <CompactField label={t('promptFilter.conversationLockWindowMinutes')} hint={t('promptFilter.help.conversationLockWindowMinutes')}>
+                  <OptionalNumberInput
+                    min={1}
+                    max={1440}
+                    value={config.enforcement.conversation_lock_window_minutes}
+                    placeholder={t('promptFilter.conversationLockWindowMinutesPlaceholder')}
+                    onValueChange={(next) => updateEnforcementOverride('conversation_lock_window_minutes', next)}
+                  />
+                </CompactField>
+                <CompactField label={t('promptFilter.userCyberCooldownMinutes')} hint={t('promptFilter.help.userCyberCooldownMinutes')}><DraftNumberInput min={1} max={1440} value={config.enforcement.user_cyber_cooldown_minutes} onValueChange={(next) => update('enforcement', { user_cyber_cooldown_minutes: next })} /></CompactField>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.conversationLockOptionalHint')}</p>
             </div> : null}
             <SwitchField label={t('promptFilter.cybStrikeEnabled')} hint={t('promptFilter.help.cybStrikeEnabled')} checked={config.enforcement.cyb_strike_enabled} onCheckedChange={(next) => update('enforcement', { cyb_strike_enabled: next })} />
             <SwitchField label={t('promptFilter.localSevereStrikeEnabled')} hint={t('promptFilter.help.localSevereStrikeEnabled')} checked={config.enforcement.local_severe_strike_enabled} onCheckedChange={(next) => update('enforcement', { local_severe_strike_enabled: next })} />
@@ -1541,6 +1663,46 @@ function SwitchField({
         <Switch checked={checked} onCheckedChange={onCheckedChange} />
       </div>
     </div>
+  )
+}
+
+// Integer input for optional overrides: an empty field reports undefined so the
+// caller can leave the backend default in place instead of writing 0.
+function OptionalNumberInput({
+  value,
+  onValueChange,
+  min,
+  max,
+  placeholder,
+}: {
+  value: number | undefined
+  onValueChange: (value: number | undefined) => void
+  min: number
+  max: number
+  placeholder?: string
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  return (
+    <Input
+      type="number"
+      inputMode="numeric"
+      step={1}
+      min={min}
+      max={max}
+      placeholder={placeholder}
+      value={draft ?? (value === undefined ? '' : String(value))}
+      onChange={(event) => {
+        const raw = event.currentTarget.value
+        setDraft(raw)
+        if (!raw.trim()) {
+          if (value !== undefined) onValueChange(undefined)
+          return
+        }
+        const parsed = parseDraftNumber(raw, { integer: true, min, max })
+        if (parsed !== null && parsed !== value) onValueChange(parsed)
+      }}
+      onBlur={() => setDraft(null)}
+    />
   )
 }
 
@@ -2895,6 +3057,8 @@ function OverviewView({
   settingsSaveRevision,
   onSettingsChanged,
   onSave,
+  persistedSettings,
+  onSaveForm,
 }: {
   form: PromptFilterForm
   setForm: Dispatch<SetStateAction<PromptFilterForm>>
@@ -2917,9 +3081,22 @@ function OverviewView({
   settingsSaveRevision: number
   onSettingsChanged: (settings: SystemSettings) => void
   onSave: () => void
+  persistedSettings: SystemSettings | null
+  onSaveForm: (next: PromptFilterForm) => Promise<void>
 }) {
   const { t } = useTranslation()
   const { showToast } = useToast()
+  // The banner reflects the saved configuration (what is actually running),
+  // not unsaved drafts in the form.
+  const persistedGuardState = useMemo(() => {
+    if (!persistedSettings) return null
+    const persistedDocument = parseAdvancedConfigDocument(persistedSettings.prompt_filter_advanced_config || '{}')
+    return resolvePromptGuardEffectiveState({
+      enabled: persistedSettings.prompt_filter_enabled,
+      outerMode: persistedSettings.prompt_filter_mode,
+      guardMode: readAdvancedConfigPath(persistedDocument.value, ['guard', 'mode']),
+    })
+  }, [persistedSettings])
   const stats = useMemo(() => ({
     blocks: recentLogs.filter((log) => log.action === 'block').length,
     latest: recentLogs[0]?.created_at,
@@ -3247,9 +3424,37 @@ function OverviewView({
     })
     showToast(t('promptFilter.recommendedAppliedWithStrength', { strength: t(`promptFilter.recommendedStrength.${recommendedStrength}.label`) }))
   }
+  const switchGuardToShadow = async () => {
+    const approved = await confirm({
+      title: t('promptFilter.guard.effectiveBanner.switchConfirmTitle'),
+      description: t('promptFilter.guard.effectiveBanner.switchConfirmDescription'),
+      confirmText: t('promptFilter.guard.effectiveBanner.switchConfirm'),
+      tone: 'warning',
+    })
+    if (!approved) return
+    // Same path as editing the global mode and pressing Save: patch the draft
+    // and submit the whole form through the regular settings save.
+    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['guard', 'mode'], value: 'shadow' }])
+    if (!patched.ok) {
+      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
+      return
+    }
+    const next = { ...form, prompt_filter_advanced_config: patched.serialized }
+    setForm(next)
+    await onSaveForm(next)
+  }
 
   return (
     <>
+      {persistedGuardState?.mismatch ? (
+        <PromptGuardEffectiveBanner
+          state={persistedGuardState}
+          outerModeLabel={modeOptions.find((item) => item.value === persistedGuardState.outerMode)?.label ?? persistedGuardState.outerMode}
+          saving={saving}
+          onSwitchToShadow={() => void switchGuardToShadow()}
+        />
+      ) : null}
+
       <div className="mb-4 grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-3">
         <StatTile
           label={t('promptFilter.status')}
@@ -3754,6 +3959,61 @@ function OverviewView({
       </Card>
       {confirmDialog}
     </>
+  )
+}
+
+function PromptGuardEffectiveBanner({
+  state,
+  outerModeLabel,
+  saving,
+  onSwitchToShadow,
+}: {
+  state: PromptGuardEffectiveState
+  outerModeLabel: string
+  saving: boolean
+  onSwitchToShadow: () => void
+}) {
+  const { t } = useTranslation()
+  const stricter = state.stricterThanOuter
+  const values = {
+    outer: outerModeLabel,
+    guard: t(`promptFilter.guard.modes.${state.guardMode}.label`),
+  }
+  const title = stricter
+    ? t(state.actionLevel === 'enforce' ? 'promptFilter.guard.effectiveBanner.enforceTitle' : 'promptFilter.guard.effectiveBanner.warnTitle')
+    : t('promptFilter.guard.effectiveBanner.relaxedTitle')
+  const description = stricter
+    ? t(state.actionLevel === 'enforce' ? 'promptFilter.guard.effectiveBanner.enforceDescription' : 'promptFilter.guard.effectiveBanner.warnDescription', values)
+    : t('promptFilter.guard.effectiveBanner.relaxedDescription', {
+        ...values,
+        effect: t(`promptFilter.guard.effectiveBanner.relaxedEffect.${state.actionLevel}`),
+      })
+  return (
+    <div
+      role={stricter ? 'alert' : 'status'}
+      className={cn(
+        'mb-4 flex flex-col gap-3 rounded-xl border p-4 sm:flex-row sm:items-start sm:justify-between',
+        stricter
+          ? 'border-destructive/40 bg-destructive/[0.07]'
+          : 'border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))]',
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-3">
+        {stricter
+          ? <ShieldAlert className="mt-0.5 size-5 shrink-0 text-destructive" />
+          : <AlertTriangle className="mt-0.5 size-5 shrink-0 text-[hsl(var(--warning))]" />}
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-foreground">{title}</div>
+          <p className="mt-1 text-sm leading-6 text-muted-foreground">{description}</p>
+        </div>
+      </div>
+      {stricter ? (
+        <Button variant="outline" className="shrink-0" disabled={saving} onClick={onSwitchToShadow}>
+          <Shield className="size-4" />
+          {t('promptFilter.guard.effectiveBanner.switchToShadow')}
+        </Button>
+      ) : null}
+    </div>
   )
 }
 

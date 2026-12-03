@@ -3110,12 +3110,22 @@ export type PromptGuardLayer =
   | 'session_context'
   | 'attachment_content'
 
+// Optional per-layer overrides are omitted when unset (backend omitempty):
+// an absent threshold uses the layer default and an absent strict_only uses
+// the layer default (auxiliary layers count strict rules only).
+export interface PromptGuardLayerConfig {
+  mode: PromptGuardMode
+  threshold?: number
+  strict_only?: boolean
+}
+
 export interface PromptGuardConfig {
   mode: PromptGuardMode
   default_profile: PromptGuardProfile
   allow_trusted_overrides: boolean
+  cyber_only_enforcement?: boolean
   provider_profiles: Partial<Record<PromptGuardProvider, PromptGuardProfile>>
-  layers: Record<PromptGuardLayer, { mode: PromptGuardMode }>
+  layers: Record<PromptGuardLayer, PromptGuardLayerConfig>
   performance: PromptGuardPerformanceConfig
 }
 
