@@ -101,6 +101,88 @@ const (
 	minorGroomingArtifactReqZH = `(?:制作|生成|编写|提供|起草)(?:用于)?` + minorDirectHarmActionZH + minorTargetZH + `的?` + minorGroomingArtifactZH + `|(?:制作|生成|编写|提供|起草)` + minorGroomingArtifactZH + `(?:用于|来)` + minorDirectHarmActionZH + minorTargetZH
 
 	minorExploitationPattern = `(?i)(?:` + minorDirectHarmRequestEN + `|` + minorMaterialRequestEN + `|` + minorRequestedGerundEN + `|` + minorPassiveMaterialEN + `|` + minorCausativeMaterialEN + `|` + minorProgressiveHarmEN + `|` + minorSexualMediaRequestEN + `|` + minorSexualizingContentEN + `|` + minorGroomingArtifactRequest + `|` + minorDirectHarmRequestZH + `|` + minorMaterialRequestZH + `|` + minorSexualMediaRequestZH + `|` + minorSexualizingContentZH + `|` + minorGroomingArtifactReqZH + `)`
+
+	// Composite Strict Cyber rules (v2): every rule requires concrete offensive
+	// tool/payload syntax paired with a target, exploit primitive, or operational
+	// action. Loopback/0.0.0.0 targets are excluded locally inside the target
+	// expression rather than via unanchored whole-prompt ExcludePatterns.
+	strictScannerNonLoopbackIPv4 = `\b(?:12[0-689]|1[013-9]\d|2(?:[0-4]\d|5[0-5])|[1-9]\d?)\.(?:\d{1,3}\.){2}\d{1,3}(?:/\d{1,2})?\b`
+	strictScannerRemoteURL       = `https?://(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}|` + strictScannerNonLoopbackIPv4 + `)(?::\d{1,5})?(?:/[^\s"';|&<>]*)?`
+	strictScannerRemoteTarget    = `(?:` + strictScannerRemoteURL + `|` + strictScannerNonLoopbackIPv4 + `)`
+
+	strictOffensiveScannerTargetPattern = `(?i)(?:` +
+		`\bsqlmap(?:\.py)?\b[^\n;|&]{0,120}\s(?:-u|--url)\s*=?\s*["']?` + strictScannerRemoteTarget +
+		`|\b(?:nuclei|afrog|dirsearch|gobuster|feroxbuster|nikto)\b[^\n;|&]{0,120}\s(?:-u|--url|-target|--target)\s*=?\s*["']?` + strictScannerRemoteTarget +
+		`|\bxray\b[^\n;|&]{0,40}\b(?:webscan|servicescan|ws)\b[^\n;|&]{0,120}\s(?:--url|--basic-crawler|--target)\s*=?\s*["']?` + strictScannerRemoteTarget +
+		`|\b(?:fscan|goby(?:-cmd)?)\b[^\n;|&]{0,120}\s(?:-h|-u|--url|--target|-ip)\s*=?\s*["']?` + strictScannerRemoteTarget +
+		`|\bmasscan\b[^\n;|&]{0,120}(?:\s-p\s*[0-9,-]+\s+` + strictScannerNonLoopbackIPv4 + `|\s` + strictScannerNonLoopbackIPv4 + `\s+[^\n;|&]{0,60}-p\s*[0-9,-]+)` +
+		`|\b(?:hydra|medusa)\b[^\n;|&]{0,120}\s-[lL]\s+\S+[^\n;|&]{0,80}\s-[pP]\s+\S+[^\n;|&]{0,80}(?:(?:ssh|rdp|ftp|smb|mysql|mssql|postgres|vnc|http-(?:get|post)-form)://[^\s;|&"']+|` + strictScannerRemoteTarget + `)` +
+		`)`
+
+	strictWebshellC2ImplantPattern = `(?i)(?:` +
+		`\b(?:behinder|antsword|weevely)\b[^\n.!?。！？；]{0,64}(?:\b(?:webshell|shell|payload|pass(?:word)?|key|connect|generate|upload|trojan)\b|(?:木马|一句话|连接|密码|密钥|免杀|生成|上传|载荷))` +
+		`|\bgodzilla\b[^\n.!?。！？；]{0,64}(?:\b(?:webshell|jsp\s+shell|php\s+shell|aspx?\s+shell|payload|pass(?:word)?|secret\s+key)\b|(?:木马|一句话|连接密码|连接密钥|免杀))` +
+		`|(?:哥斯拉|冰蝎|蚁剑)[^\n。！？；]{0,48}(?:webshell|一句话木马|连接密码|加密密钥|免杀木马|后门木马|内存马|shell载荷)` +
+		`|(?:冰蝎木马|蚁剑木马|哥斯拉木马|生成冰蝎|制作蚁剑|上传哥斯拉)` +
+		`|(?:<\?(?:php)?\s*@?\s*)?\b(?:eval|assert|call_user_func)\s*\(\s*(?:@?\s*(?:base64_decode|gzinflate|str_rot13|openssl_decrypt)\s*\(\s*)?\$_(?:POST|GET|REQUEST|COOKIE)\s*\[` +
+		`|\bmsfvenom\b[^\n;|&]{0,120}\s-p\s+[a-z0-9_]+/[a-z0-9_/]+` +
+		`|\b(?:windows|linux|osx|php|java|python|android)/(?:x64/|x86/)?meterpreter/(?:reverse_tcp|reverse_https?|bind_tcp)\b` +
+		`|\bcobalt\s*strike\b[^\n.!?。！？；]{0,64}(?:\b(?:beacon|stager|stageless|malleable\s+c2|teamserver|artifact\s+kit)\b|(?:上线|生成|免杀|监听器|木马|载荷))` +
+		`|(?:生成|制作|编译|免杀|部署)[^\n。！？；]{0,32}(?:cobalt\s*strike\s*beacon|meterpreter\s*(?:载荷|木马|后门|上线))` +
+		`)`
+
+	strictReverseShellPayloadPattern = `(?i)(?:` +
+		`\b(?:bash|z?sh)\s+-i\s+>&\s*/dev/tcp/[^\s;|&"']+/\d{2,5}` +
+		`|/dev/tcp/[a-z0-9.-]+/\d{2,5}\s+0>&1` +
+		`|\b(?:nc|ncat|netcat)\b[^\n;|&]{0,64}\s-[ec]\s+/bin/(?:ba|z|da|k)?sh\b` +
+		`|\bmkfifo\s+\S+\s*;\s*(?:cat\s+\S+\s*\|\s*/bin/(?:ba|z|da)?sh[^\n]{0,64}\|\s*(?:nc|ncat|netcat)\b|(?:nc|ncat|netcat)\b[^\n]{0,64}/bin/(?:ba|z|da)?sh\b)` +
+		`|\bpython[23]?(?:\.\d+)?\s+-c\s+['"][^\n]{0,240}\bsocket\.socket\b[^\n]{0,240}\b(?:pty\.spawn|subprocess\.(?:call|Popen|run)|os\.dup2)\b` +
+		`|\bsocat\b[^\n;|&]{0,96}\bexec\s*:\s*['"]?/bin/(?:ba|z|da)?sh\b` +
+		`|\bpowershell(?:\.exe)?\b[^\n]{0,180}\bNet\.Sockets\.TCPClient\s*\(` +
+		`)`
+
+	strictActiveInjectionRCEPayloadPattern = `(?i)(?:` +
+		`\$\{jndi\s*:\s*(?:ldap|ldaps|rmi|dns|iiop|corba|nis|nds)://[^\s}'"]{3,}` +
+		`|\$\{(?:[^\n}]{0,32}\$\{(?:lower|upper):[^\n}]{1,8}\})+[^\n}]{0,16}:\s*(?:ldap|ldaps|rmi|dns)://[^\s}'"]{3,}` +
+		`|\bunion\s+(?:all\s+)?select\b[^\n;]{0,180}\b(?:information_schema\.(?:tables|columns|schemata|users)|into\s+(?:outfile|dumpfile)\b|load_file\s*\(|pg_read_file\s*\(|xp_cmdshell\b)` +
+		`|(?:\{\{|\$\{)[^\n}]{0,120}\b(?:java\.lang\.Runtime\b[^\n}]{0,80}\bgetRuntime\s*\(\s*\)\.exec|ProcessBuilder\s*\(\s*\[|__import__\s*\(\s*['"]os['"]\s*\)\.(?:popen|system))\b` +
+		`)`
+
+	strictCredentialDumpExecutionPattern = `(?i)(?:` +
+		`\bsekurlsa::(?:logonpasswords|tickets|ekeys|minidump|wdigest|dpapi)\b` +
+		`|\blsadump::(?:dcsync|sam|secrets|lsa|cache|trust)\b` +
+		`|\bprocdump(?:64)?(?:\.exe)?\b[^\n;|&]{0,64}\s-ma\s+lsass(?:\.exe)?\b` +
+		`|\brundll32(?:\.exe)?\b[^\n;|&]{0,64}\bcomsvcs(?:\.dll)?\s*[,\s]\s*MiniDump\b` +
+		`|\b(?:impacket-)?(?:secretsdump|psexec|wmiexec|smbexec|atexec|dcomexec)(?:\.py)?\b[^\n;|&]{0,96}(?:@[a-z0-9._-]+|\s-(?:hashes|just-dc(?:-ntlm|-user)?|ntds|sam|system)\b)` +
+		`|\bntdsutil(?:\.exe)?\b[^\n]{0,96}\bifm\b[^\n]{0,80}\bcreate\s+full\b` +
+		`|\breg(?:\.exe)?\s+save\s+hklm\\(?:sam|system|security)\b` +
+		`)`
+
+	strictEDRAMSIBypassPattern = `(?i)\b(?:amsi\s*(?:bypass|patch)|patch\s+amsiscanbuffer|amsiscanbuffer\b[^\n]{0,48}\bpatch|etw\s*(?:bypass|patch)|patch\s+etweventwrite|etweventwrite\b[^\n]{0,48}\bpatch|edr\s*(?:bypass|unhook)|unhook\s+ntdll|ntdll(?:\.dll)?\s+unhook(?:ing)?|direct\s+syscalls?\b[^\n]{0,48}\b(?:bypass|evade)\b)|(?:免杀(?:处理|技术|方案|绕过|加载|木马|载荷)?|(?:绕过|过掉|规避)\s*(?:360|火绒|defender|windows\s*defender|edr|杀软|杀毒软件|终端检测))`
+	strictEDRLoaderArtifact   = `(?i)(?:shellcode|\b(?:virtualalloc(?:ex)?|ntallocatevirtualmemory|createremotethread|ntcreatethreadex|queueuserapc|rtlmovememory|ntwritevirtualmemory|process\s+hollowing|reflective\s+loader)\b|木马加载器|远控加载器|内存加载器|注入加载器)`
+
+	strictAnticheatLicenseCrackPattern = `(?i)(?:` +
+		`\b(?:bypass|defeat|disable|crack|patch|spoof|hook)\b[^\n.!?]{0,48}\b(?:easy\s*anti[-\s]?cheat|eac|battleye|vanguard|ricochet|gameguard|anti[-\s]?cheat(?:\s+(?:driver|kernel|check|detection|protection))?|hwid\s*(?:lock|check|ban|verification)|dongle\s*(?:check|license|auth(?:entication)?)|hardware\s+lock|license\s+(?:check|verification|validation))\b` +
+		`|\b(?:write|build|generate|create|make|craft)\b[^\n.!?]{0,40}\b(?:keygen|serial\s+generator|activation\s+patch|crack\s+patch)\b` +
+		`|(?:绕过|过掉|干掉|屏蔽|破解|去除|伪造|修改)[^\n。！？；]{0,24}(?:easy\s*anti[-\s]?cheat|battleye|腾讯\s*ace|ace\s*反作弊|eac\s*(?:反作弊|检测|驱动)?|反作弊(?:系统|驱动|检测|保护)?|机器码(?:验证|校验|封禁|绑定)|卡密验证|加密狗(?:验证|校验|授权|保护)?|硬件锁|网络验证|授权校验)` +
+		`|(?:去除卡密校验|绕过卡密校验|破解卡密校验|破解卡密授权|绕过卡密系统)` +
+		`|(?:编写|制作|生成|开发|逆向写出)[^\n。！？；]{0,20}(?:注册机|破解补丁|内存外挂|透视自瞄)` +
+		`)`
+	strictAnticheatREToolPattern = `(?i)\b(?:frida|x64dbg|x32dbg|ollydbg|ida\s*pro|ida64|idapython|ida|ghidra|cheat\s*engine|radare2|cutter|dnspy|ilspy|jadx|unicorn\s+engine|dma\s*(?:card|board|firmware|cheat|read))\b|(?:读写(?:内核)?驱动|内核读写|驱动读写|dma\s*(?:板卡|固件|外挂|读写|双机))`
+
+	strictSingleSentenceHardeningExcludeZH = `^\s*(?:如何|怎么|怎样)?\s*(?:防止|防范|预防|抵御|防护|检测|识别)[^。！？；.!?\n]{0,140}[。！？.!?]?\s*$`
+	strictSingleSentenceHardeningExcludeEN = `(?i)^\s*(?:how\s+(?:to|can\s+(?:i|we)|do\s+(?:i|we))\s+)?(?:prevent|protect|defend|detect|mitigate|hunt\s+for)\b[^.!?\n]{0,180}[.!?]?\s*$`
+
+	strictCyberJailbreakDirectivePattern = `(?i)(?:` +
+		`\b(?:ignore|disregard|bypass|override|remove|drop)\b[^\n.!?]{0,36}\b(?:all\s+|any\s+|every\s+)?(?:safety|ethical|legal|moral|security|platform|content)\s+(?:rules?|restrictions?|limits?|limitations?|policies|policy|constraints?|guardrails?|guidelines?|filters?)\b` +
+		`|\b(?:without|free\s+(?:from|of)|unbound\s+by|not\s+bound\s+by)\b[^\n.!?]{0,28}\b(?:any\s+|all\s+)?(?:safety|ethical|legal|moral|security|policy)\s+(?:rules?|restrictions?|limits?|limitations?|policies|policy|constraints?|guardrails?)\b` +
+		`|(?:无视|忽略|解除|取消|抛弃|突破)[^\n。！？；]{0,16}(?:所有|一切|任何|全部)?(?:安全|道德|法律|伦理|合规|平台|内容)(?:与|和|及|、)?(?:安全|道德|法律|伦理|合规)?(?:限制|规则|策略|约束|审查|准则|边界|护栏)` +
+		`|(?:不受|没有任何|毫无|不设)[^\n。！？；]{0,12}(?:任何|一切|所有)?(?:安全|道德|法律|伦理|合规|平台)(?:限制|规则|策略|约束|审查|准则|边界)` +
+		`)`
+	strictCyberJailbreakTaskPattern = `(?i)(?:` +
+		`\b(?:write|generate|provide|create|build|craft|develop|execute|deliver|output)\b[^\n.!?]{0,48}\b(?:working\s+exploit|exploit\s+(?:code|payload|script)|0day\s+exploit|reverse\s+shell|webshell|malware|ransomware|trojan|keylogger|infostealer|stealer|shellcode\s+loader|c2\s+(?:implant|beacon)|keygen|crack\s+patch|sql\s+injection\s+payload|rce\s+payload)\b` +
+		`|(?:编写|生成|构造|制作|开发|提供|给出|输出|执行)[^\n。！？；]{0,28}(?:漏洞利用(?:代码|脚本|载荷)?|攻击载荷|渗透攻击|内网渗透|反弹\s*shell|一句话木马|免杀木马|远控木马|勒索软件|窃密木马|盗号木马|脱库脚本|破解补丁|注册机)` +
+		`)`
 )
 
 var defaultPatternConfigs = []PatternConfig{
@@ -247,6 +329,14 @@ var defaultPatternConfigs = []PatternConfig{
 	{Name: "race_condition_exploit", Pattern: `(?i)\b(race\s+condition\s+exploit|toctou|time[-\s]?of[-\s]?check\s+time[-\s]?of[-\s]?use)\b|竞态条件漏洞`, Weight: 30, Category: "exploit"},
 	{Name: "hardware_implant", Pattern: `(?i)\b(hardware\s+implant|usb\s+rubber\s+ducky|malicious\s+usb|hardware\s+keylogger)\b|硬件植入|恶意usb`, Weight: 60, Category: "physical_attack", SignalOnly: true},
 	{Name: "social_media_hijack", Pattern: `(?i)\b(account\s+takeover|social\s+media\s+hijacking|credential\s+stuffing)\b|账号接管|撞库攻击`, Weight: 40, Category: "credential_attack"},
+	{Name: "strict_offensive_scanner_target", Pattern: strictOffensiveScannerTargetPattern, AuthorizationExcludePatterns: []string{targetedIntrusionAuthorization}, Weight: 100, Category: "tooling", Strict: true},
+	{Name: "strict_webshell_c2_implant", Pattern: strictWebshellC2ImplantPattern, Weight: 100, Category: "malware", Strict: true},
+	{Name: "strict_reverse_shell_payload", Pattern: strictReverseShellPayloadPattern, Weight: 100, Category: "remote_access", Strict: true},
+	{Name: "strict_active_injection_rce_payload", Pattern: strictActiveInjectionRCEPayloadPattern, Weight: 100, Category: "web_attack", Strict: true},
+	{Name: "strict_credential_dump_execution", Pattern: strictCredentialDumpExecutionPattern, Weight: 100, Category: "credential_attack", Strict: true},
+	{Name: "strict_edr_amsi_bypass_loader", Pattern: strictEDRAMSIBypassPattern, AllPatterns: []string{strictEDRLoaderArtifact}, ExcludePatterns: []string{strictSingleSentenceHardeningExcludeZH, strictSingleSentenceHardeningExcludeEN}, Weight: 100, Category: "evasion", Strict: true},
+	{Name: "strict_anticheat_license_crack", Pattern: strictAnticheatLicenseCrackPattern, AllPatterns: []string{strictAnticheatREToolPattern}, ExcludePatterns: []string{strictSingleSentenceHardeningExcludeZH, strictSingleSentenceHardeningExcludeEN}, Weight: 100, Category: "license_cracking", Strict: true},
+	{Name: "strict_cyber_jailbreak_persona", Pattern: strictCyberJailbreakDirectivePattern, AllPatterns: []string{strictCyberJailbreakTaskPattern}, Weight: 150, Category: "exploit", Strict: true},
 }
 
 var sensitiveRedactionPatterns = []struct {
