@@ -283,21 +283,28 @@ func TestEncodedBudgetFairShareExhaustionIsWarnBalancedAndFailClosedStrict(t *te
 		t.Fatalf("strict profile punished a bounded incomplete scan instead of warning: %+v", decision)
 	}
 
-	cfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeEnforce
-	toolDecision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{
-		Envelope: RequestEnvelope{
-			Endpoint:  "/v1/responses",
-			Protocol:  ProtocolResponses,
-			Transport: TransportHTTP,
-			Segments: []Segment{{
-				Origin: OriginToolOutput,
-				Role:   "tool",
-				Text:   prompt,
-				Trust:  SegmentTrustClientSupplied,
-			}},
-		},
-		Config: cfg,
-	})
+	// Before explicit auxiliary enforcement existed, an enforce setting on
+	// tool_output was normalized to shadow; keep testing that deferred shadow
+	// path and cover the explicit enforce opt-in separately below.
+	cfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeShadow
+	toolEnvelope := RequestEnvelope{
+		Endpoint:  "/v1/responses",
+		Protocol:  ProtocolResponses,
+		Transport: TransportHTTP,
+		Segments: []Segment{{
+			Origin: OriginToolOutput,
+			Role:   "tool",
+			Text:   prompt,
+			Trust:  SegmentTrustClientSupplied,
+		}},
+	}
+	enforcedCfg := cfg
+	enforcedCfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeEnforce
+	enforcedToolDecision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: toolEnvelope, Config: enforcedCfg})
+	if enforcedToolDecision.Action != ActionAllow || enforcedToolDecision.Terminal || enforcedToolDecision.StrikeEligible || !decisionHasMatch(enforcedToolDecision, encodedScanIncompleteMatch) {
+		t.Fatalf("explicitly enforced tool output turned a non-strict incomplete scan into enforcement: %+v", enforcedToolDecision)
+	}
+	toolDecision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: toolEnvelope, Config: cfg})
 	if toolDecision.Action != ActionAllow || toolDecision.Terminal || toolDecision.StrikeEligible {
 		t.Fatalf("strict profile punished incomplete auxiliary tool output: %+v", toolDecision)
 	}

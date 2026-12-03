@@ -616,8 +616,11 @@ func promptGuardReviewText(decision promptfilter.Decision, envelope promptfilter
 }
 
 func promptGuardAuxiliaryCompatibilityBlock(decision promptfilter.Decision) bool {
+	// An explicitly enforced auxiliary layer (prompt_context_blocked) is held to
+	// the same rule as the tool-output compatibility block: review sees the
+	// exact auxiliary evidence and cannot clear the deterministic block.
 	return decision.Action == promptfilter.ActionBlock &&
-		decision.PrimaryOrigin == promptfilter.OriginToolOutput &&
+		(decision.PrimaryOrigin == promptfilter.OriginToolOutput || promptContextBlockDecision(decision)) &&
 		!decision.StrikeEligible && !decision.Terminal &&
 		strings.TrimSpace(decision.ReviewText) != ""
 }
@@ -660,7 +663,7 @@ func applyPromptGuardTerminalModelBypass(verdict promptfilter.Verdict, envelope 
 }
 
 func promptGuardAuditText(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope) string {
-	if decision.Action == promptfilter.ActionBlock && decision.PrimaryOrigin == promptfilter.OriginToolOutput {
+	if decision.Action == promptfilter.ActionBlock && (decision.PrimaryOrigin == promptfilter.OriginToolOutput || promptContextBlockDecision(decision)) {
 		if evidence := strings.TrimSpace(decision.ReviewText); evidence != "" {
 			return evidence
 		}

@@ -99,7 +99,7 @@ func (h *Handler) inspectPromptFilterOpenAIWithBlockWriter(c *gin.Context, rawBo
 		return true
 	}
 	api.SendErrorWithStatus(c, api.NewAPIError(
-		api.ErrorCode("prompt_blocked"),
+		promptLocalBlockErrorCode(evaluation.Decision),
 		localPromptBlockMessage(cfg),
 		api.ErrorTypeInvalidRequest,
 	), http.StatusBadRequest)
