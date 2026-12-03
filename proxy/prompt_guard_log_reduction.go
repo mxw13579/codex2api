@@ -1,0 +1,233 @@
+package proxy
+
+import (
+	"crypto/sha256"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/codex2api/security/promptfilter"
+)
+
+// PROMPT_GUARD_LOG_ALL_EVALUATIONS=true restores the previous behaviour of
+// persisting every local-filter evaluation that carries matched evidence,
+// without the no-evidence skip or the auxiliary shadow deduplication below.
+// It is resolved once per process; changing it requires a restart.
+const promptGuardLogAllEvaluationsEnv = "PROMPT_GUARD_LOG_ALL_EVALUATIONS"
+
+const (
+	promptGuardShadowLogDedupTTL     = 30 * time.Minute
+	promptGuardShadowLogDedupMaxKeys = 16384
+)
+
+const (
+	promptGuardLogAllUnresolved int32 = iota
+	promptGuardLogAllDisabled
+	promptGuardLogAllEnabled
+)
+
+var promptGuardLogAllEvaluationsState atomic.Int32
+
+var defaultPromptGuardShadowLogDeduper = newPromptGuardShadowLogDeduper(promptGuardShadowLogDedupTTL, promptGuardShadowLogDedupMaxKeys)
+
+func promptGuardLogAllEvaluations() bool {
+	switch promptGuardLogAllEvaluationsState.Load() {
+	case promptGuardLogAllEnabled:
+		return true
+	case promptGuardLogAllDisabled:
+		return false
+	}
+	enabled := parsePromptGuardLogAllEvaluations(os.Getenv(promptGuardLogAllEvaluationsEnv))
+	resolved := promptGuardLogAllDisabled
+	if enabled {
+		resolved = promptGuardLogAllEnabled
+	}
+	promptGuardLogAllEvaluationsState.CompareAndSwap(promptGuardLogAllUnresolved, resolved)
+	return enabled
+}
+
+func parsePromptGuardLogAllEvaluations(raw string) bool {
+	enabled, err := strconv.ParseBool(strings.TrimSpace(raw))
+	return err == nil && enabled
+}
+
+// promptGuardEvaluationLogSkippable reports whether a local-filter evaluation
+// has nothing worth persisting: it was allowed, not model-reviewed, raised no
+// review error, and its decision neither scored, suggested warn/block, nor
+// reached the audit threshold. The adapter-unclassified audit has no score by
+// construction but is an explicit audit state, so it is never skipped here.
+func promptGuardEvaluationLogSkippable(source string, verdict promptfilter.Verdict, decision *promptfilter.Decision) bool {
+	if source != "local_filter" || verdict.Action != promptfilter.ActionAllow || verdict.ReviewError != "" || verdict.Reviewed {
+		return false
+	}
+	if decision == nil {
+		return true
+	}
+	if promptFilterDecisionRequiresAudit(decision) {
+		return false
+	}
+	return decision.Score == 0 &&
+		decision.WouldAction != promptfilter.ActionWarn &&
+		decision.WouldAction != promptfilter.ActionBlock &&
+		decision.AuditScore < verdict.Threshold
+}
+
+// promptGuardAuxiliaryShadowHit reports whether an allowed evaluation is an
+// auxiliary-layer shadow hit at or above the audit threshold. Such rows repeat
+// on every turn of a session that keeps resending the same system prompt or
+// tool context, so they are deduplicated per session, origin and rule set.
+func promptGuardAuxiliaryShadowHit(source string, verdict promptfilter.Verdict, decision *promptfilter.Decision) bool {
+	if source != "local_filter" || decision == nil || verdict.Action != promptfilter.ActionAllow || verdict.ReviewError != "" || verdict.Reviewed {
+		return false
+	}
+	switch decision.PrimaryOrigin {
+	case "", promptfilter.OriginCurrentUser, promptfilter.OriginApplicationCandidate:
+		return false
+	}
+	return verdict.Threshold > 0 && decision.AuditScore >= verdict.Threshold
+}
+
+type promptGuardShadowLogDedupKey [sha256.Size]byte
+
+// promptGuardShadowLogDedupKeyFor derives the (session_hash, primary_origin,
+// matched_rules_digest) key. Requests without a session identity are never
+// deduplicated: an empty session hash would merge unrelated callers.
+func promptGuardShadowLogDedupKeyFor(sessionHash string, origin promptfilter.SegmentOrigin, matches []promptfilter.Match) (promptGuardShadowLogDedupKey, bool) {
+	sessionHash = strings.TrimSpace(sessionHash)
+	if sessionHash == "" || origin == "" || len(matches) == 0 {
+		return promptGuardShadowLogDedupKey{}, false
+	}
+	rules := make([]string, 0, len(matches))
+	for _, match := range matches {
+		rules = append(rules, strings.TrimSpace(match.Name)+"\x00"+strings.TrimSpace(match.Category))
+	}
+	sort.Strings(rules)
+	digest := sha256.New()
+	digest.Write([]byte("prompt-guard-shadow-log-dedup-v1\x00"))
+	digest.Write([]byte(sessionHash))
+	digest.Write([]byte{0})
+	digest.Write([]byte(origin))
+	digest.Write([]byte{0})
+	previous := ""
+	for index, rule := range rules {
+		if index > 0 && rule == previous {
+			continue
+		}
+		previous = rule
+		digest.Write([]byte(rule))
+		digest.Write([]byte{1})
+	}
+	var key promptGuardShadowLogDedupKey
+	copy(key[:], digest.Sum(nil))
+	return key, true
+}
+
+type promptGuardShadowLogDedupEntry struct {
+	key       promptGuardShadowLogDedupKey
+	expiresAt time.Time
+}
+
+// promptGuardShadowLogDeduper is a process-local TTL set bounded by maxKeys.
+// The TTL is constant, so insertion order equals expiry order and a ring
+// buffer both expires and evicts the oldest key in O(1).
+type promptGuardShadowLogDeduper struct {
+	mu      sync.Mutex
+	ttl     time.Duration
+	maxKeys int
+	expires map[promptGuardShadowLogDedupKey]time.Time
+	ring    []promptGuardShadowLogDedupEntry
+	head    int
+	size    int
+}
+
+func newPromptGuardShadowLogDeduper(ttl time.Duration, maxKeys int) *promptGuardShadowLogDeduper {
+	if maxKeys < 1 {
+		maxKeys = 1
+	}
+	return &promptGuardShadowLogDeduper{ttl: ttl, maxKeys: maxKeys}
+}
+
+// admit records key and returns true when it was not seen within the TTL.
+// The returned expiry identifies this admission for release.
+func (d *promptGuardShadowLogDeduper) admit(key promptGuardShadowLogDedupKey, now time.Time) (time.Time, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ring == nil {
+		d.ring = make([]promptGuardShadowLogDedupEntry, d.maxKeys)
+		d.expires = make(map[promptGuardShadowLogDedupKey]time.Time)
+	}
+	for d.size > 0 && !now.Before(d.ring[d.head].expiresAt) {
+		d.removeOldestLocked()
+	}
+	if _, exists := d.expires[key]; exists {
+		return time.Time{}, false
+	}
+	if d.size == len(d.ring) {
+		d.removeOldestLocked()
+	}
+	expiresAt := now.Add(d.ttl)
+	d.ring[(d.head+d.size)%len(d.ring)] = promptGuardShadowLogDedupEntry{key: key, expiresAt: expiresAt}
+	d.size++
+	d.expires[key] = expiresAt
+	return expiresAt, true
+}
+
+// release forgets an admission whose log could not be enqueued, so the next
+// duplicate is persisted instead of being suppressed without any stored row.
+// The ring slot stays until it ages out; removeOldestLocked ignores it.
+func (d *promptGuardShadowLogDeduper) release(key promptGuardShadowLogDedupKey, expiresAt time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if current, exists := d.expires[key]; exists && current.Equal(expiresAt) {
+		delete(d.expires, key)
+	}
+}
+
+func (d *promptGuardShadowLogDeduper) removeOldestLocked() {
+	oldest := d.ring[d.head]
+	if current, exists := d.expires[oldest.key]; exists && current.Equal(oldest.expiresAt) {
+		delete(d.expires, oldest.key)
+	}
+	d.ring[d.head] = promptGuardShadowLogDedupEntry{}
+	d.head = (d.head + 1) % len(d.ring)
+	d.size--
+}
+
+func (d *promptGuardShadowLogDeduper) keyCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.expires)
+}
+
+// promptGuardShadowLogClaim is a held deduplication admission for one log.
+type promptGuardShadowLogClaim struct {
+	deduper   *promptGuardShadowLogDeduper
+	key       promptGuardShadowLogDedupKey
+	expiresAt time.Time
+}
+
+func (claim promptGuardShadowLogClaim) release() {
+	if claim.deduper != nil {
+		claim.deduper.release(claim.key, claim.expiresAt)
+	}
+}
+
+// claimPromptGuardShadowLog applies the auxiliary shadow deduplication. It
+// returns false when the log duplicates one admitted within the TTL; otherwise
+// the claim must be released if the log is not enqueued.
+func claimPromptGuardShadowLog(sessionHash string, verdict promptfilter.Verdict, decision *promptfilter.Decision, now time.Time) (promptGuardShadowLogClaim, bool) {
+	key, ok := promptGuardShadowLogDedupKeyFor(sessionHash, decision.PrimaryOrigin, verdict.Matched)
+	if !ok {
+		return promptGuardShadowLogClaim{}, true
+	}
+	deduper := defaultPromptGuardShadowLogDeduper
+	expiresAt, admitted := deduper.admit(key, now)
+	if !admitted {
+		return promptGuardShadowLogClaim{}, false
+	}
+	return promptGuardShadowLogClaim{deduper: deduper, key: key, expiresAt: expiresAt}, true
+}
