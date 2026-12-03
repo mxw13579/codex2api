@@ -487,8 +487,8 @@ func DefaultGuardConfig() GuardConfig {
 		ProviderProfiles: map[string]string{},
 		Performance: GuardPerformanceConfig{
 			ExactSegmentCacheEnabled:    true,
-			ExactSegmentCacheEntries:    4096,
-			ExactSegmentCacheTTLSeconds: 600,
+			ExactSegmentCacheEntries:    32768,
+			ExactSegmentCacheTTLSeconds: 1800,
 			// Compatibility defaults intentionally mirror the pre-budget
 			// MaxTextLength behavior. Fresh installs and the explicit recommended
 			// preset use the tighter, source-specific values above.
