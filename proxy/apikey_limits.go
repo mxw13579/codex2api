@@ -306,7 +306,7 @@ func applyImageGenerationStripPolicy(c *gin.Context, body []byte) []byte {
 	if apiKeyImageGenerationPolicy(c) != database.ImageGenerationPolicyStrip {
 		return body
 	}
-	return stripResponsesImageGenerationCapabilities(body)
+	return stripResponsesImageGenerationCapabilitiesWith(requestBodyFieldsFromGin(c), body)
 }
 
 // SendAPIKeyLimitError writes a standard /v1 API key limit error response.

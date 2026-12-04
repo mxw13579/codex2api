@@ -128,6 +128,13 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 顶层字段查找与 ExecuteRequest 共用同一份快照（经 ctx 传入，由它在返回时释放）。
+	// 直接调用时快照是这里建的：返回时释放，不让它在读流期间持有帧体。
+	ownsFields := proxy.RequestBodyFields(ctx) == nil
+	ctx, fields := proxy.EnsureRequestBodyFields(ctx)
+	if ownsFields {
+		defer fields.Release()
+	}
 
 	account.Mu().RLock()
 	accessToken := account.AccessToken
@@ -139,7 +146,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	}
 
 	// 准备请求体
-	wsBody := e.prepareWebsocketBody(requestBody, sessionID)
+	wsBody := e.prepareWebsocketBodyWith(fields, requestBody, sessionID)
 
 	headerSessionID := resolveHandshakeSessionID(sessionID, poolRouteKey, wsBody)
 
@@ -152,12 +159,12 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	if !proxy.IsStatelessWebsocketSessionID(sessionID) {
 		aligned = proxy.CodexAlignedCacheKeyFromContext(ctx)
 	}
-	if cacheKey := gjson.GetBytes(wsBody, "prompt_cache_key").String(); cacheKey != "" {
+	if cacheKey := fields.String(wsBody, "prompt_cache_key"); cacheKey != "" {
 		outbound := aligned
 		if outbound == "" {
 			outbound = proxy.ScopeCodexSessionIDForAccount(account, cacheKey)
 		}
-		wsBody = jsonbody.SetString(wsBody, "prompt_cache_key", outbound)
+		wsBody = jsonbody.SetStringWith(fields, wsBody, "prompt_cache_key", outbound)
 	}
 	outboundHeaderSessionID := headerSessionID
 	if outboundHeaderSessionID != "" {
@@ -189,9 +196,9 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	}
 	// 握手头在复用连接上不会重发；每轮必须把最终状态同步到 response.create。
 	if state := headers.Get("X-Codex-Turn-State"); state != "" {
-		wsBody = jsonbody.SetString(wsBody, "client_metadata.x-codex-turn-state", state)
+		wsBody = jsonbody.SetStringWith(fields, wsBody, "client_metadata.x-codex-turn-state", state)
 	} else {
-		wsBody = jsonbody.DeletePath(wsBody, "client_metadata.x-codex-turn-state")
+		wsBody = jsonbody.DeletePathWith(fields, wsBody, "client_metadata.x-codex-turn-state")
 	}
 	proxy.FinalizeCodexWebsocketHandshakeHeaders(headers, account)
 	// Record the attempted handshake UA immediately so failed handshakes are
@@ -224,17 +231,17 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// 不与用户在飞轮次同键排队；Desktop 走 HTTP 时元数据只在请求体里。
 	// The original envelope owns local lane isolation. Its stream_id is not a
 	// Codex backend field and has already been removed from the outbound body.
-	poolSessionID := proxy.ResolveCodexWebsocketTransportSessionKeyWithBody(sessionID, ginHeaders, requestBody)
+	poolSessionID := proxy.ResolveCodexWebsocketTransportSessionKeyWithFields(fields, sessionID, ginHeaders, requestBody)
 	ctx = withConnectionCapacityKind(ctx, ginHeaders, wsBody)
 	var wc *WsConnection
 	var pr *PendingRequest
 	var err2 error
 	acquireStart := time.Now()
-	requiresWebSearch := proxy.CodexBodyDeclaresHostedWebSearch(wsBody)
-	if prevRespID := strings.TrimSpace(gjson.GetBytes(wsBody, "previous_response_id").String()); prevRespID != "" {
+	requiresWebSearch := proxy.CodexBodyDeclaresHostedWebSearchWith(fields, wsBody)
+	if prevRespID := strings.TrimSpace(fields.String(wsBody, "previous_response_id")); prevRespID != "" {
 		wc, pr, poolSessionID, err2 = e.acquireContinuation(ctx, websocketContinuation{
 			responseID: prevRespID, accountID: account.ID(), apiKey: apiKey, identity: websocketClientIdentity(headers),
-			model: gjson.GetBytes(wsBody, "model").String(), url: wsURL, proxyURL: requestProxyKey(ctx, account, proxyOverride),
+			model: fields.String(wsBody, "model"), url: wsURL, proxyURL: requestProxyKey(ctx, account, proxyOverride),
 			requiresWebSearch: requiresWebSearch,
 		})
 		if err2 != nil {
@@ -250,7 +257,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// lookup so a later model cannot reuse a connection whose turn-state was frozen
 	// for a different template identity. prompt_cache_key / session header isolation
 	// comments above are unchanged.
-	baseKey = reusablePoolBaseKeyWithModel(baseKey, gjson.GetBytes(wsBody, "model").String())
+	baseKey = reusablePoolBaseKeyWithModel(baseKey, fields.String(wsBody, "model"))
 	baseKey = websocketClientPoolKey(baseKey, headers)
 	if wc == nil {
 		poolSessionID = websocketClientPoolKey(poolSessionID, headers)
@@ -288,7 +295,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	// 发送请求，失败时最多重试 2 次（重建连接）。
 	// 用 DiscardConnection 按连接指针精确清理：续链亲和取回的连接其 PoolKey
 	// 可能与当前请求的 proxy 组合不同，按参数重算 key 会漏删。
-	if err := proxy.ConsumeAPIKeyModelRequestQuota(ctx, gjson.GetBytes(wsBody, "model").String()); err != nil {
+	if err := proxy.ConsumeAPIKeyModelRequestQuota(ctx, fields.String(wsBody, "model")); err != nil {
 		if !wc.cancelUnsentReadLease(pr.RequestID) {
 			e.manager.DiscardConnection(wc)
 		}
@@ -297,7 +304,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		return nil, err
 	}
 	sendErr := e.sendRequest(wc, wsBody, pr.RequestID)
-	if sendErr != nil && gjson.GetBytes(wsBody, "previous_response_id").String() != "" {
+	if sendErr != nil && fields.Get(wsBody, "previous_response_id").String() != "" {
 		wc.session.RemovePendingRequest(pr.RequestID)
 		e.manager.DiscardConnection(wc)
 		return nil, &proxy.ResponsesContinuationLostError{Reason: "original_connection_send_failed"}
@@ -336,11 +343,11 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		sessionID:         poolSessionID,
 		manager:           e.manager,
 		apiKey:            apiKey,
-		model:             gjson.GetBytes(wsBody, "model").String(),
+		model:             fields.String(wsBody, "model"),
 		readErrChan:       make(chan error, 1),
 		upstreamUserAgent: wc.upstreamUserAgent,
 		upstreamVersion:   wc.upstreamVersion,
-		cookieTrace:       wc.cookieTrace.BeginTurn(ctx, pr.RequestID, gjson.GetBytes(wsBody, "model").String()),
+		cookieTrace:       wc.cookieTrace.BeginTurn(ctx, pr.RequestID, fields.String(wsBody, "model")),
 		downstreamDone:    proxy.DownstreamWebsocketSessionDone(ctx),
 	}, nil
 }
@@ -365,6 +372,12 @@ func shouldRetryWebsocketSendError(err error) bool {
 
 // prepareWebsocketBody 准备 WebSocket 请求体
 func (e *Executor) prepareWebsocketBody(body []byte, sessionID string) []byte {
+	return e.prepareWebsocketBodyWith(nil, body, sessionID)
+}
+
+// prepareWebsocketBodyWith 同 prepareWebsocketBody；顶层字段经 fields 读取（nil 时逐路径
+// 查找）。改写内容与顺序不变。
+func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte, sessionID string) []byte {
 	if len(body) == 0 {
 		return nil
 	}
@@ -373,32 +386,32 @@ func (e *Executor) prepareWebsocketBody(body []byte, sessionID string) []byte {
 	wsBody := bytes.Clone(body)
 
 	// Keep missing instructions absent for the verified official payload shape.
-	if !gjson.GetBytes(wsBody, "instructions").Exists() && !proxy.PreserveCodexOfficialRequestFields(wsBody) {
+	if !fields.Get(wsBody, "instructions").Exists() && !proxy.PreserveCodexOfficialRequestFieldsWith(fields, wsBody) {
 		wsBody, _ = sjson.SetBytes(wsBody, "instructions", "")
 	}
 
 	// 2. 清理多余字段（prompt_cache_retention 上游不接受，会返回 400 Unsupported parameter，必须删除）
-	wsBody = jsonbody.DeletePath(wsBody, "prompt_cache_retention")
-	wsBody = jsonbody.DeletePath(wsBody, "safety_identifier")
-	wsBody = jsonbody.DeletePath(wsBody, "disable_response_storage")
+	wsBody = jsonbody.DeletePathWith(fields, wsBody, "prompt_cache_retention")
+	wsBody = jsonbody.DeletePathWith(fields, wsBody, "safety_identifier")
+	wsBody = jsonbody.DeletePathWith(fields, wsBody, "disable_response_storage")
 	// Downstream named lanes are multiplexed locally onto independent leases.
 	// Their routing envelope must not reach the single-response Codex socket.
-	wsBody = jsonbody.DeletePath(wsBody, "stream_id")
+	wsBody = jsonbody.DeletePathWith(fields, wsBody, "stream_id")
 
 	// 3. 注入 prompt_cache_key
 	// stateless sessionID 只是连接池隔离用的一次性随机 ID，注入它会让上游
 	// prompt cache 每次请求都 miss；此时保留请求体中已有的确定性 cache key
 	//（由 proxy.ExecuteRequest 注入或客户端自带）。
-	existingCacheKey := strings.TrimSpace(gjson.GetBytes(wsBody, "prompt_cache_key").String())
+	existingCacheKey := strings.TrimSpace(fields.Get(wsBody, "prompt_cache_key").String())
 	if sessionID != "" && !proxy.IsStatelessWebsocketSessionID(sessionID) {
-		wsBody = jsonbody.SetString(wsBody, "prompt_cache_key", sessionID)
+		wsBody = jsonbody.SetStringWith(fields, wsBody, "prompt_cache_key", sessionID)
 	} else if existingCacheKey != "" {
-		wsBody = jsonbody.SetString(wsBody, "prompt_cache_key", existingCacheKey)
+		wsBody = jsonbody.SetStringWith(fields, wsBody, "prompt_cache_key", existingCacheKey)
 	}
 
 	// 4. 设置请求类型和 stream
-	wsBody = jsonbody.SetString(wsBody, "type", "response.create")
-	wsBody = jsonbody.SetBool(wsBody, "stream", true)
+	wsBody = jsonbody.SetStringWith(fields, wsBody, "type", "response.create")
+	wsBody = jsonbody.SetBoolWith(fields, wsBody, "stream", true)
 
 	return wsBody
 }
@@ -472,7 +485,7 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	// 头里的 turn_id（未发生改写时为空操作）。握手头只在新建连接时发送。
 	proxy.ApplyCodexTurnIDHeaderOverride(ctx, headers)
 	if headers.Get("X-Codex-Turn-State") == "" {
-		if state := strings.TrimSpace(gjson.GetBytes(wsBody, "client_metadata.x-codex-turn-state").String()); state != "" {
+		if state := strings.TrimSpace(proxy.RequestBodyFields(ctx).String(wsBody, "client_metadata.x-codex-turn-state")); state != "" {
 			headers.Set("X-Codex-Turn-State", state)
 		}
 	}
@@ -505,7 +518,7 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 
 	// routing hint 由网关按最终 WS 帧体合成，在账号自定义头之后设置。
 	// 握手头逐连接冻结：复用连接沿用建连时的 hint，语义为拨号期软亲和。
-	proxy.ApplyCodexRoutingHint(headers, account, wsBody)
+	proxy.ApplyCodexRoutingHintWith(proxy.RequestBodyFields(ctx), headers, account, wsBody)
 
 	return headers, nil
 }

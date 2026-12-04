@@ -12,6 +12,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -398,6 +399,11 @@ func formatInt64IDs(ids []int64) []string {
 
 // payloadRuleMatches 判断规则的全部匹配门是否满足。identity 为请求身份（可为 nil）。
 func payloadRuleMatches(rule *PayloadRule, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) bool {
+	return payloadRuleMatchesWith(nil, rule, body, model, headers, identity)
+}
+
+// payloadRuleMatchesWith 同 payloadRuleMatches；请求体字段经 fields 读取（nil 时逐路径查找）。
+func payloadRuleMatchesWith(fields *jsonbody.Fields, rule *PayloadRule, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) bool {
 	if !anyWildcard(rule.Models, model) {
 		return false
 	}
@@ -445,23 +451,23 @@ func payloadRuleMatches(rule *PayloadRule, body []byte, model string, headers ht
 		}
 	}
 	for path, want := range rule.Match {
-		if !payloadValueEquals(gjson.GetBytes(body, path), want) {
+		if !payloadValueEquals(fields.Get(body, path), want) {
 			return false
 		}
 	}
 	for path, want := range rule.NotMatch {
-		if payloadValueEquals(gjson.GetBytes(body, path), want) {
+		if payloadValueEquals(fields.Get(body, path), want) {
 			return false
 		}
 	}
 	for _, path := range rule.Exist {
-		result := gjson.GetBytes(body, path)
+		result := fields.Get(body, path)
 		if !result.Exists() || result.Type == gjson.Null {
 			return false
 		}
 	}
 	for _, path := range rule.NotExist {
-		result := gjson.GetBytes(body, path)
+		result := fields.Get(body, path)
 		if result.Exists() && result.Type != gjson.Null {
 			return false
 		}
@@ -485,6 +491,12 @@ func payloadValueEquals(result gjson.Result, want any) bool {
 // headers 为入站请求头，identity 为请求身份（可为 nil）。
 // 改写失败的单条动作跳过，不影响其余规则。
 func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) []byte {
+	return applyPayloadRulesToBodyWith(nil, body, model, headers, identity)
+}
+
+// applyPayloadRulesToBodyWith 同 ApplyPayloadRulesToBody；请求体字段经 fields 读取
+// （nil 时逐路径查找）。只改读取方式，改写内容与顺序不变。
+func applyPayloadRulesToBodyWith(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) []byte {
 	rs := CurrentPayloadRules()
 	if rs.IsEmpty() || len(body) == 0 || !jsondepth.ValidBytes(body) {
 		return body
@@ -494,7 +506,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 	applyMapRules := func(rules []PayloadRule, onlyIfMissing bool) {
 		for i := range rules {
 			rule := &rules[i]
-			if !payloadRuleMatches(rule, out, model, headers, identity) {
+			if !payloadRuleMatchesWith(fields, rule, out, model, headers, identity) {
 				continue
 			}
 			var params map[string]any
@@ -505,7 +517,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 				if isProtectedPayloadPath(path) {
 					continue
 				}
-				if onlyIfMissing && gjson.GetBytes(out, path).Exists() {
+				if onlyIfMissing && fields.Get(out, path).Exists() {
 					continue
 				}
 				if updated, err := sjson.SetBytes(out, path, value); err == nil {
@@ -517,7 +529,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 	applyRawRules := func(rules []PayloadRule, onlyIfMissing bool) {
 		for i := range rules {
 			rule := &rules[i]
-			if !payloadRuleMatches(rule, out, model, headers, identity) {
+			if !payloadRuleMatchesWith(fields, rule, out, model, headers, identity) {
 				continue
 			}
 			var params map[string]string
@@ -528,7 +540,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 				if isProtectedPayloadPath(path) || !json.Valid([]byte(value)) {
 					continue
 				}
-				if onlyIfMissing && gjson.GetBytes(out, path).Exists() {
+				if onlyIfMissing && fields.Get(out, path).Exists() {
 					continue
 				}
 				if updated, err := sjson.SetRawBytes(out, path, []byte(value)); err == nil {
@@ -545,7 +557,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 
 	for i := range rs.Append {
 		rule := &rs.Append[i]
-		if !payloadRuleMatches(rule, out, model, headers, identity) {
+		if !payloadRuleMatchesWith(fields, rule, out, model, headers, identity) {
 			continue
 		}
 		var params map[string]string
@@ -556,7 +568,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 			if isProtectedPayloadPath(path) || text == "" {
 				continue
 			}
-			existing := gjson.GetBytes(out, path)
+			existing := fields.Get(out, path)
 			// 只对缺失或字符串字段追加；非字符串字段跳过，避免破坏结构。
 			if existing.Exists() && existing.Type != gjson.String {
 				continue
@@ -579,7 +591,7 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 
 	for i := range rs.Filter {
 		rule := &rs.Filter[i]
-		if !payloadRuleMatches(rule, out, model, headers, identity) {
+		if !payloadRuleMatchesWith(fields, rule, out, model, headers, identity) {
 			continue
 		}
 		var paths []string
@@ -612,8 +624,14 @@ func payloadAppendAlreadyApplied(prev, text string) bool {
 // 供用量日志按覆写后的值归因 requested/billing tier。输入须与 ExecuteRequest 喂给引擎的一致
 // （生图请求旁路规则，与 executor.go 保持一致）。无规则命中时返回原值。
 func EffectiveRequestedServiceTier(body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) string {
-	if responsesBodyRequestsImageGeneration(body) {
-		return extractServiceTier(body)
+	return EffectiveRequestedServiceTierWith(nil, body, model, headers, identity)
+}
+
+// EffectiveRequestedServiceTierWith 同 EffectiveRequestedServiceTier；请求体字段经 fields
+// 读取（nil 时逐路径查找）。
+func EffectiveRequestedServiceTierWith(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) string {
+	if responsesBodyRequestsImageGenerationWith(fields, body) {
+		return extractServiceTierWith(fields, body)
 	}
-	return extractServiceTier(ApplyPayloadRulesToBody(body, model, headers, identity))
+	return extractServiceTierWith(fields, applyPayloadRulesToBodyWith(fields, body, model, headers, identity))
 }

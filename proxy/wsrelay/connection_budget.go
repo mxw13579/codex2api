@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/codex2api/proxy"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -34,17 +35,18 @@ func requestConnectionCapacityKind(ctx context.Context) connectionCapacityKind {
 
 // 只有没有聊天内容的明确预热使用空白预算；携带上下文仍属于聊天连接。
 func withConnectionCapacityKind(ctx context.Context, headers http.Header, body []byte) context.Context {
+	fields := proxy.RequestBodyFields(ctx)
 	kind := capacityChat
-	prewarm := gjson.GetBytes(body, "generate").Type == gjson.False || proxy.IsCodexWebsocketPrewarmRequest(headers, body)
-	if prewarm && !prewarmHasChatContext(body) {
+	prewarm := fields.Get(body, "generate").Type == gjson.False || proxy.IsCodexWebsocketPrewarmRequestWith(fields, headers, body)
+	if prewarm && !prewarmHasChatContext(fields, body) {
 		kind = capacityBlank
 	}
 	return context.WithValue(ctx, connectionCapacityContextKey{}, kind)
 }
 
-func prewarmHasChatContext(body []byte) bool {
+func prewarmHasChatContext(fields *jsonbody.Fields, body []byte) bool {
 	for _, key := range []string{"input", "instructions", "tools", "prompt", "previous_response_id"} {
-		value := gjson.GetBytes(body, key)
+		value := fields.Get(body, key)
 		if !value.Exists() || value.Type == gjson.Null {
 			continue
 		}

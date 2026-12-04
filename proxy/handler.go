@@ -1963,7 +1963,7 @@ func rejectExcessiveJSONArray(c *gin.Context, rawBody []byte, path string, max i
 	if c == nil || len(rawBody) == 0 || max <= 0 {
 		return false
 	}
-	if count := gjson.GetBytes(rawBody, path+".#").Int(); count > int64(max) {
+	if count := requestBodyFieldsFromGin(c).Get(rawBody, path+".#").Int(); count > int64(max) {
 		api.SendError(c, api.NewAPIError(
 			api.ErrCodeInvalidRequest,
 			fmt.Sprintf("%s contains too many items (max %d)", path, max),
@@ -2235,12 +2235,18 @@ func gjsonResultIsCompactionHistory(result gjson.Result) bool {
 // extractReasoningEffort 从请求体提取推理强度
 // 支持 reasoning.effort（Responses API）和 reasoning_effort（Chat Completions API）
 func extractReasoningEffort(body []byte) string {
+	return extractReasoningEffortWith(nil, body)
+}
+
+// extractReasoningEffortWith 同 extractReasoningEffort；字段经 fields 读取（nil 时逐路径
+// 查找）。返回值是拷贝，不引用 body。
+func extractReasoningEffortWith(fields *jsonbody.Fields, body []byte) string {
 	// Responses API: reasoning.effort
-	if effort := gjson.GetBytes(body, "reasoning.effort").String(); effort != "" {
+	if effort := fields.String(body, "reasoning.effort"); effort != "" {
 		return effort
 	}
 	// Chat Completions API: reasoning_effort
-	if effort := gjson.GetBytes(body, "reasoning_effort").String(); effort != "" {
+	if effort := fields.String(body, "reasoning_effort"); effort != "" {
 		return effort
 	}
 	return ""
@@ -2275,10 +2281,16 @@ func emitResponsesPhaseTimings(c *gin.Context, logModel string, bodySize int, ha
 
 // extractServiceTier 从请求体提取服务等级
 func extractServiceTier(body []byte) string {
-	if tier := gjson.GetBytes(body, "service_tier").String(); tier != "" {
+	return extractServiceTierWith(nil, body)
+}
+
+// extractServiceTierWith 同 extractServiceTier；顶层字段经 fields 读取（nil 时逐路径
+// 查找）。返回值是拷贝，不引用 body。
+func extractServiceTierWith(fields *jsonbody.Fields, body []byte) string {
+	if tier := fields.String(body, "service_tier"); tier != "" {
 		return tier
 	}
-	return gjson.GetBytes(body, "serviceTier").String()
+	return fields.String(body, "serviceTier")
 }
 
 const upstreamErrorKindMessageTooBig = "message_too_big"
@@ -4168,6 +4180,8 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
 		return
 	}
+	// 本请求各处对请求体顶层字段的查找共用一份快照：同一份 body 只扫描一次顶层。
+	requestFields := installRequestBodyFields(c)
 	if rejectDuplicateJSONField(c, rawBody, "input") {
 		return
 	}
@@ -4195,9 +4209,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	})
 	h.capturePromptRequestIngress(c, rawBody)
 	var tierErr *Error
-	// 顶层 service_tier / serviceTier 的查找结果在 rawBody 未被改写的区间内复用。
-	var tierFields serviceTierFieldLookup
-	rawBody, tierErr = prepareUltrafastRequestWithLookup(c, rawBody, &tierFields)
+	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {
 		sendServiceTierError(c, tierErr)
 		return
@@ -4205,7 +4217,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	bodyReadDone := time.Now()
 	compactionMeta := requestCompactionMetaForHTTP(c, rawBody)
 	cacheRequestCompactionMeta(c, compactionMeta)
-	cacheRequestUltraMode(c, resolveRequestUltraMode(c.Request.Header, rawBody))
+	cacheRequestUltraMode(c, resolveRequestUltraModeWith(requestFields, c.Request.Header, rawBody))
 
 	// Native remote compaction v2：较新的 Codex 客户端把会话压缩触发器作为
 	// input item（type=compaction_trigger）嵌进普通 /responses，并带 stream=true。
@@ -4216,7 +4228,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// 非流式 body-signal 仍提升到 compact 专用链路，兼容只实现
 	// /responses/compact 的中转（issue #361：流式不能走一次性 JSON）。
 	bodySignalCompact := compactionMeta.ProtocolTriggered
-	nativeRemoteCompactionV2 := bodySignalCompact && gjson.GetBytes(rawBody, "stream").Bool()
+	nativeRemoteCompactionV2 := bodySignalCompact && requestFields.Get(rawBody, "stream").Bool()
 	if bodySignalCompact && !nativeRemoteCompactionV2 {
 		h.responsesCompactWithBadRequestRetry(c, badRequestRetry)
 		return
@@ -4228,7 +4240,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	var mappingApplied bool
 	nativeAntigravityModel := false
 	if upstreamChannel == database.UpstreamChannelAuto {
-		if logical, known := antigravityLogicalCompatibilityModel(gjson.GetBytes(rawBody, "model").String()); known {
+		if logical, known := antigravityLogicalCompatibilityModel(requestFields.String(rawBody, "model")); known {
 			for _, account := range h.store.Accounts() {
 				if !account.IsAntigravityAPI() || !account.AntigravityDispatchEnabled() {
 					continue
@@ -4246,7 +4258,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// aliases or synthesized reasoning aliases rewrite an Antigravity-only
 		// request before validation; the adapter performs the sole public->wire
 		// translation after an account proves it owns the required backing model.
-		requestModel = strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+		requestModel = strings.TrimSpace(requestFields.String(rawBody, "model"))
 		var foldErr *api.APIError
 		rawBody, mappedModel, foldErr = antigravityFoldLogicalModel(rawBody, requestModel)
 		if foldErr != nil {
@@ -4289,7 +4301,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		return
 	}
 
-	model := strings.TrimSpace(gjson.GetBytes(rawBody, "model").String())
+	model := strings.TrimSpace(requestFields.String(rawBody, "model"))
 	logModel := requestModel
 	if logModel == "" {
 		logModel = model
@@ -4311,12 +4323,12 @@ func (h *Handler) Responses(c *gin.Context) {
 		return
 	}
 
-	rawBody = normalizeServiceTierFieldWithLookup(rawBody, &tierFields)
+	rawBody = normalizeServiceTierFieldWith(rawBody, requestFields)
 	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
 	}
-	isStream := gjson.GetBytes(rawBody, "stream").Bool()
+	isStream := requestFields.Get(rawBody, "stream").Bool()
 	pin := pinnedAccountDispatchForRequest(c)
 	continuousRetryPolicy := pin.continuousRetryPolicy(continuousRetryPolicyForCall(nil))
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
@@ -4335,8 +4347,8 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 	quotaFailover := false
 	ruleIdentity := h.payloadRuleIdentity(c)
-	reasoningEffort := extractReasoningEffort(rawBody)
-	serviceTier := extractServiceTierWithLookup(rawBody, &tierFields)
+	reasoningEffort := extractReasoningEffortWith(requestFields, rawBody)
+	serviceTier := extractServiceTierWith(requestFields, rawBody)
 	if serviceTier != "" {
 		c.Set("x-service-tier", resolveServiceTier("", serviceTier))
 	}
@@ -4360,7 +4372,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		sendResponseContextUnavailable(c, status, responsesWSContextReason(searchContextErr), 0, responsesBodyPreparation{})
 		return
 	}
-	if codexResponsesBodyHasHostedWebSearch(rawBody) {
+	if codexResponsesBodyHasHostedWebSearchWith(requestFields, rawBody) {
 		markResponsesWSContinuationCapable(respCacheOwner, rawBody)
 	}
 	// 走 WS 上游时每个 attempt 都要判断自然语言生图意图（需整包 Unmarshal）。预处理
@@ -4519,7 +4531,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		if pin != nil || !badRequestRetryHTTPResponse(resp, useWebsocket) || account.OpenAIResponsesUsesUpstreamWebsocket() {
 			return badRequestRetryDecision{}
 		}
-		hasPrevious := gjson.GetBytes(rawBody, "previous_response_id").String() != ""
+		hasPrevious := requestFields.Get(rawBody, "previous_response_id").String() != ""
 		completeHistory := !hasPrevious || (!bodyPreparation.InputReplayConflict && bodyPreparation.CacheLookup.Kind == responseCacheLookupHit && expandedInputRaw != "") || (searchReplay != nil && expandedInputRaw != "")
 		canRetry := !c.Writer.Written() && !continuationUnavailable && completeHistory && safePreflight.canStart(c.Request.Context()) && !safePreflight.retryUnsafe() &&
 			(!badRequestRetry.policy.SwitchAccount || (!turnContinuationPinned && safePreflight.pinnedAccount() == 0))
@@ -4798,11 +4810,11 @@ func (h *Handler) Responses(c *gin.Context) {
 		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !badRequestRetry.ForceHTTP() && !account.IsRelayStyle()
 		// 生图请求强制走 HTTP：WebSocket 传输大体积图片数据会卡死（issue #220）；
 		// 自然语言生图意图也需保留 image_generation 工具（issue #288）。
-		if useWebsocket && (responsesBodyRequestsImageGeneration(rawBody) || naturalImageIntentMemo.get(rawBody)) {
+		if useWebsocket && (responsesBodyRequestsImageGenerationWith(requestFields, rawBody) || naturalImageIntentMemo.get(rawBody)) {
 			useWebsocket = false
 		}
 		// 加速档走 HTTP，保证每个请求的 routing hint 与自身档位一致。
-		if useWebsocket && fastTierRequiresHTTP(extractServiceTier(codexBody)) {
+		if useWebsocket && fastTierRequiresHTTP(extractServiceTierWith(requestFields, codexBody)) {
 			useWebsocket = false
 		}
 		// 体积达到已学习的 1009 阈值时直接首发 HTTP,跳过 WS 必败等待(issue #404)。
@@ -5726,11 +5738,11 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 数据卡死 WS 流（issue #220）。显式生图请求已在上面强制走 HTTP。
 		upstreamBody := codexBody
 		if useWebsocket {
-			upstreamBody = stripResponsesImageGenerationTool(codexBody)
+			upstreamBody = stripResponsesImageGenerationToolWith(requestFields, codexBody)
 		}
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
 		// 按尝试重算：不同尝试的生效模型/账号可能不同，规则按模型或账号门匹配则结果随之变化。
-		serviceTier = EffectiveRequestedServiceTier(upstreamBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity)
+		serviceTier = EffectiveRequestedServiceTierWith(requestFields, upstreamBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity)
 		// 换号后剥离旧账号铸造的 turn-state 回带,防止跨账号矛盾信号打到上游。
 		upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 		guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
@@ -8024,6 +8036,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		MaxChannelBytes:       guardSnapshot.MaxChannelBytes,
 		MaxRequestBytes:       guardSnapshot.MaxRequestBytes,
 	})
+	// 本请求各处对请求体顶层字段的查找共用一份快照：同一份 body 只扫描一次顶层。
+	requestFields := installRequestBodyFields(c)
 	if rejectDuplicateJSONField(c, rawBody, "messages") {
 		return
 	}
@@ -8032,9 +8046,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	h.capturePromptRequestIngress(c, rawBody)
 	var tierErr *Error
-	// 顶层 service_tier / serviceTier 的查找结果在 rawBody 未被改写的区间内复用。
-	var tierFields serviceTierFieldLookup
-	rawBody, tierErr = prepareUltrafastRequestWithLookup(c, rawBody, &tierFields)
+	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {
 		sendServiceTierError(c, tierErr)
 		return
@@ -8101,7 +8113,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
 	reasoningEffort := extractReasoningEffort(rawBody)
 	ruleIdentity := h.payloadRuleIdentity(c)
-	serviceTier := extractServiceTierWithLookup(rawBody, &tierFields)
+	serviceTier := extractServiceTierWith(requestFields, rawBody)
 	if serviceTier != "" {
 		c.Set("x-service-tier", resolveServiceTier("", serviceTier))
 	}
@@ -8322,7 +8334,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			useWebsocket = false
 		}
 		// 加速档走 HTTP，保证每个请求的 routing hint 与自身档位一致。
-		if useWebsocket && fastTierRequiresHTTP(extractServiceTier(codexBody)) {
+		if useWebsocket && fastTierRequiresHTTP(extractServiceTierWith(requestFields, codexBody)) {
 			useWebsocket = false
 		}
 		// 体积达到已学习的 1009 阈值时直接首发 HTTP,跳过 WS 必败等待(issue #404)。
@@ -8364,7 +8376,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		// 仅 Codex 路径（ExecuteRequest）套用规则；relay 账号不套用，保持原值。
 		// 按尝试重算：不同尝试的生效模型/账号可能不同，规则按模型或账号门匹配则结果随之变化。
 		if !isRelayAccount {
-			serviceTier = EffectiveRequestedServiceTier(codexBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity)
+			serviceTier = EffectiveRequestedServiceTierWith(requestFields, codexBody, attemptEffectiveModel, downstreamHeaders, attemptIdentity)
 		}
 
 		upstreamSessionID := resolveUpstreamSessionID(apiKeyID, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, useWebsocket)
@@ -8416,7 +8428,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图卡死 WS 流（issue #220）。
 			upstreamBody := codexBody
 			if useWebsocket {
-				upstreamBody = stripResponsesImageGenerationTool(codexBody)
+				upstreamBody = stripResponsesImageGenerationToolWith(requestFields, codexBody)
 			}
 			upstreamCtx = WithCodexTurnStateAffinityKey(upstreamCtx, affinityKey)
 			guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)

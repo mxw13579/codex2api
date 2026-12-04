@@ -13,6 +13,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -529,10 +530,16 @@ func restoreModelCapabilities(store *auth.Store, db *database.DB) {
 }
 
 func gateResponsesLiteForAccount(requested bool, body []byte, account *auth.Account) bool {
+	return gateResponsesLiteForAccountWith(nil, requested, body, account)
+}
+
+// gateResponsesLiteForAccountWith 同 gateResponsesLiteForAccount；model 经 fields 读取
+// （nil 时逐路径查找）。
+func gateResponsesLiteForAccountWith(fields *jsonbody.Fields, requested bool, body []byte, account *auth.Account) bool {
 	if !requested {
 		return false
 	}
-	if supported, known := account.ModelSupportsResponsesLite(gjson.GetBytes(body, "model").String()); known {
+	if supported, known := account.ModelSupportsResponsesLite(fields.String(body, "model")); known {
 		return supported
 	}
 	return gateResponsesLiteForModel(requested, body)

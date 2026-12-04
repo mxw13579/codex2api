@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -48,10 +49,16 @@ func preserveCodexOfficialInputFields(body map[string]any) bool {
 // after normal preparation and account identity rewrites. Existing instructions
 // are always retained; this only decides whether missing instructions stay absent.
 func PreserveCodexOfficialRequestFields(body []byte) bool {
+	return PreserveCodexOfficialRequestFieldsWith(nil, body)
+}
+
+// PreserveCodexOfficialRequestFieldsWith 同 PreserveCodexOfficialRequestFields；
+// client_metadata 经 fields 读取（nil 时逐路径查找）。
+func PreserveCodexOfficialRequestFieldsWith(fields *jsonbody.Fields, body []byte) bool {
 	if !codexOfficialRequestFieldsEnabled() {
 		return false
 	}
-	metadata := gjson.GetBytes(body, "client_metadata")
+	metadata := fields.Get(body, "client_metadata")
 	return hasCodexOfficialRequestMetadata(metadata.Get("x-codex-installation-id").String(),
 		metadata.Get("x-codex-turn-metadata").String())
 }

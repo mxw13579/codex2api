@@ -3213,44 +3213,47 @@ func convertToolsToCodexFormat(rawTools []json.RawMessage) []any {
 // ==================== 向后兼容: 辅助函数 ====================
 
 func normalizeServiceTierField(body []byte) []byte {
-	return normalizeServiceTierFieldWithLookup(body, nil)
+	return normalizeServiceTierFieldWith(body, nil)
 }
 
-// normalizeServiceTierFieldWithLookup 同 normalizeServiceTierField；tiers 非 nil 时
-// 复用同一份 body 已查过的字段值（见 serviceTierFieldLookup）。
-func normalizeServiceTierFieldWithLookup(body []byte, tiers *serviceTierFieldLookup) []byte {
-	if tiers == nil {
-		tiers = &serviceTierFieldLookup{}
-	}
-	tier := strings.TrimSpace(tiers.snakeFor(body))
+// normalizeServiceTierFieldWith 同 normalizeServiceTierField；顶层字段经 fields 读取
+// （nil 时逐路径查找）。
+func normalizeServiceTierFieldWith(body []byte, fields *jsonbody.Fields) []byte {
+	tier := strings.TrimSpace(fields.Get(body, "service_tier").String())
 	if tier == "" {
-		tier = strings.TrimSpace(tiers.camelFor(body))
+		tier = strings.TrimSpace(fields.Get(body, "serviceTier").String())
 	}
 	if tier == "" {
 		return body
 	}
-	body = jsonbody.SetString(body, "service_tier", tier)
-	body = jsonbody.DeletePath(body, "serviceTier")
+	body = jsonbody.SetStringWith(fields, body, "service_tier", tier)
+	body = jsonbody.DeletePathWith(fields, body, "serviceTier")
 	return body
 }
 
 func sanitizeServiceTierForUpstream(body []byte) []byte {
-	tier := strings.TrimSpace(gjson.GetBytes(body, "service_tier").String())
+	return sanitizeServiceTierForUpstreamWith(nil, body)
+}
+
+// sanitizeServiceTierForUpstreamWith 同 sanitizeServiceTierForUpstream；顶层字段经
+// fields 读取（nil 时逐路径查找）。
+func sanitizeServiceTierForUpstreamWith(fields *jsonbody.Fields, body []byte) []byte {
+	tier := strings.TrimSpace(fields.Get(body, "service_tier").String())
 	if tier == "" {
-		return jsonbody.DeletePath(body, "serviceTier")
+		return jsonbody.DeletePathWith(fields, body, "serviceTier")
 	}
 	switch tier {
 	case "auto", "default", "flex", "priority", "scale", "fast", "ultrafast":
-		body = jsonbody.DeletePath(body, "serviceTier")
+		body = jsonbody.DeletePathWith(fields, body, "serviceTier")
 		if upstreamTier, ok := upstreamServiceTier(tier); ok {
-			body = jsonbody.SetString(body, "service_tier", upstreamTier)
+			body = jsonbody.SetStringWith(fields, body, "service_tier", upstreamTier)
 		} else {
-			body = jsonbody.DeletePath(body, "service_tier")
+			body = jsonbody.DeletePathWith(fields, body, "service_tier")
 		}
 		return body
 	default:
-		body = jsonbody.DeletePath(body, "service_tier")
-		body = jsonbody.DeletePath(body, "serviceTier")
+		body = jsonbody.DeletePathWith(fields, body, "service_tier")
+		body = jsonbody.DeletePathWith(fields, body, "serviceTier")
 		return body
 	}
 }

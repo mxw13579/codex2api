@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -28,7 +29,13 @@ const (
 
 // IsCodexWebsocketPrewarmRequest 识别客户端明确声明的预热请求。
 func IsCodexWebsocketPrewarmRequest(headers http.Header, body []byte) bool {
-	return extractCodexRequestKind(headers, body) == codexRequestKindPrewarm
+	return IsCodexWebsocketPrewarmRequestWith(nil, headers, body)
+}
+
+// IsCodexWebsocketPrewarmRequestWith 同 IsCodexWebsocketPrewarmRequest；请求体字段经
+// fields 读取（nil 时逐路径查找）。
+func IsCodexWebsocketPrewarmRequestWith(fields *jsonbody.Fields, headers http.Header, body []byte) bool {
+	return extractCodexRequestKindWith(fields, headers, body) == codexRequestKindPrewarm
 }
 
 // ResolveCodexWebsocketTransportSessionKey returns the local-only connection
@@ -49,13 +56,20 @@ func ResolveCodexWebsocketTransportSessionKey(upstreamSessionID string, downstre
 // （memory 整理、guardian 评分）不再与用户轮次同键互相抢占或排队。头里没有 turn
 // 元数据时（Desktop 走 HTTP）回退读请求体 client_metadata 内嵌的同名 JSON。
 func ResolveCodexWebsocketTransportSessionKeyWithBody(upstreamSessionID string, downstreamHeaders http.Header, body []byte) string {
+	return ResolveCodexWebsocketTransportSessionKeyWithFields(nil, upstreamSessionID, downstreamHeaders, body)
+}
+
+// ResolveCodexWebsocketTransportSessionKeyWithFields 同
+// ResolveCodexWebsocketTransportSessionKeyWithBody；请求体字段经 fields 读取（nil 时逐路径
+// 查找）。返回值由哈希新生成，不引用 body。
+func ResolveCodexWebsocketTransportSessionKeyWithFields(fields *jsonbody.Fields, upstreamSessionID string, downstreamHeaders http.Header, body []byte) string {
 	upstreamSessionID = strings.TrimSpace(upstreamSessionID)
 	if upstreamSessionID == "" || IsStatelessWebsocketSessionID(upstreamSessionID) {
 		return upstreamSessionID
 	}
 	clientSessionID, clientThreadID := extractClientCodexIdentity(downstreamHeaders)
-	lane := resolveCodexExecutionLane(downstreamHeaders, body, clientThreadID)
-	if streamID := gjson.GetBytes(body, "stream_id").String(); streamID != "" {
+	lane := resolveCodexExecutionLaneWith(fields, downstreamHeaders, body, clientThreadID)
+	if streamID := fields.Get(body, "stream_id").String(); streamID != "" {
 		// Upstream leases are single-response today. Independent downstream
 		// streams therefore need independent transport slots, even when they
 		// share the same Codex thread and account affinity.
@@ -76,7 +90,11 @@ func ResolveCodexWebsocketTransportSessionKeyWithBody(upstreamSessionID string, 
 // resolveCodexExecutionLane 派生执行道后缀：主道（turn / prewarm / compaction / 未声明）
 // 返回空串；其余 request_kind 各自成道；没有线程标识但声明了子代理的按子代理值成道。
 func resolveCodexExecutionLane(headers http.Header, body []byte, clientThreadID string) string {
-	if kind := extractCodexRequestKind(headers, body); kind != "" {
+	return resolveCodexExecutionLaneWith(nil, headers, body, clientThreadID)
+}
+
+func resolveCodexExecutionLaneWith(fields *jsonbody.Fields, headers http.Header, body []byte, clientThreadID string) string {
+	if kind := extractCodexRequestKindWith(fields, headers, body); kind != "" {
 		switch kind {
 		case codexRequestKindTurn, codexRequestKindPrewarm, codexRequestKindCompaction:
 		default:
@@ -84,7 +102,7 @@ func resolveCodexExecutionLane(headers http.Header, body []byte, clientThreadID 
 		}
 	}
 	if clientThreadID == "" {
-		if subagent := extractCodexSubagent(headers, body); subagent != "" {
+		if subagent := extractCodexSubagentWith(fields, headers, body); subagent != "" {
 			return "subagent=" + subagent
 		}
 	}
@@ -94,6 +112,12 @@ func resolveCodexExecutionLane(headers http.Header, body []byte, clientThreadID 
 // extractCodexRequestKind 取 x-codex-turn-metadata 里的 request_kind：头优先，
 // 头缺失或不是合法 JSON 时回退请求体 client_metadata 内嵌的同名字符串。
 func extractCodexRequestKind(headers http.Header, body []byte) string {
+	return extractCodexRequestKindWith(nil, headers, body)
+}
+
+// extractCodexRequestKindWith 同 extractCodexRequestKind；请求体字段经 fields 读取
+// （nil 时逐路径查找）。返回值可能引用 body，只在调用期内使用。
+func extractCodexRequestKindWith(fields *jsonbody.Fields, headers http.Header, body []byte) string {
 	if headers != nil {
 		if raw := strings.TrimSpace(headers.Get(codexTurnMetadataHeader)); raw != "" && jsondepth.Valid(raw) {
 			return normalizeCodexRequestKind(gjson.Get(raw, "request_kind"))
@@ -102,7 +126,7 @@ func extractCodexRequestKind(headers http.Header, body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	embedded := gjson.GetBytes(body, "client_metadata."+strings.ToLower(codexTurnMetadataHeader))
+	embedded := fields.Get(body, "client_metadata."+strings.ToLower(codexTurnMetadataHeader))
 	if embedded.Type != gjson.String || !jsondepth.Valid(embedded.String()) {
 		return ""
 	}
@@ -117,6 +141,12 @@ func normalizeCodexRequestKind(value gjson.Result) string {
 }
 
 func extractCodexSubagent(headers http.Header, body []byte) string {
+	return extractCodexSubagentWith(nil, headers, body)
+}
+
+// extractCodexSubagentWith 同 extractCodexSubagent；请求体字段经 fields 读取（nil 时逐路径
+// 查找）。返回值可能引用 body，只在调用期内使用。
+func extractCodexSubagentWith(fields *jsonbody.Fields, headers http.Header, body []byte) string {
 	if headers != nil {
 		if value := strings.TrimSpace(headers.Get(codexSubagentHeader)); value != "" {
 			return strings.ToLower(value)
@@ -125,5 +155,5 @@ func extractCodexSubagent(headers http.Header, body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	return strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "client_metadata."+strings.ToLower(codexSubagentHeader)).String()))
+	return strings.ToLower(strings.TrimSpace(fields.Get(body, "client_metadata."+strings.ToLower(codexSubagentHeader)).String()))
 }

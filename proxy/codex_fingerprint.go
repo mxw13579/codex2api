@@ -14,6 +14,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 )
 
 // Codex 设备指纹收敛：把出站请求里携带的客户端标识改写成账号级恒定值，
@@ -490,27 +491,33 @@ func extractClientCodexIdentity(headers http.Header) (sessionID, threadID string
 //
 // apiKey 是下游 Key（Authorization Bearer 值），参与安装标识的派生。
 func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamHeaders http.Header, apiKey string) []byte {
+	return applyCodexFingerprintToBodyWith(nil, body, account, downstreamHeaders, apiKey)
+}
+
+// applyCodexFingerprintToBodyWith 同 ApplyCodexFingerprintToBody；字段经 fields 读取
+// （nil 时逐路径查找）。改写内容与顺序不变；交给派生函数的原值都是拷贝。
+func applyCodexFingerprintToBodyWith(fields *jsonbody.Fields, body []byte, account *auth.Account, downstreamHeaders http.Header, apiKey string) []byte {
 	ids := resolveCodexFingerprintIDs(account, downstreamHeaders)
 	if ids == nil {
 		return body
 	}
 	ids.installationKey = codexInstallationKeyIdentity(apiKey)
-	if !gjson.GetBytes(body, "client_metadata").IsObject() {
+	if !fields.Get(body, "client_metadata").IsObject() {
 		return body
 	}
 
 	// 每个位置用该位置自己的原值派生安装标识。
-	body = setExistingJSONString(body, "client_metadata.x-codex-installation-id",
-		ids.installationIDFor(gjson.GetBytes(body, "client_metadata.x-codex-installation-id").String()))
+	body = setExistingJSONStringWith(fields, body, "client_metadata.x-codex-installation-id",
+		ids.installationIDFor(fields.String(body, "client_metadata.x-codex-installation-id")))
 	if ids.mode == auth.CodexFingerprintModeSingleMachineMultiWindow {
-		body = setExistingJSONString(body, "client_metadata.installation_id",
-			ids.installationIDFor(gjson.GetBytes(body, "client_metadata.installation_id").String()))
-		body = rewriteSingleMachineBodyLineage(body, ids)
+		body = setExistingJSONStringWith(fields, body, "client_metadata.installation_id",
+			ids.installationIDFor(fields.String(body, "client_metadata.installation_id")))
+		body = rewriteSingleMachineBodyLineageWith(fields, body, ids)
 	}
 	if ids.mode != auth.CodexFingerprintModeDevice {
-		body = setExistingJSONString(body, "client_metadata.session_id", ids.sessionID)
-		body = setExistingJSONString(body, "client_metadata.thread_id", ids.threadID)
-		body = setExistingJSONString(body, "client_metadata.x-codex-window-id", ids.windowID)
+		body = setExistingJSONStringWith(fields, body, "client_metadata.session_id", ids.sessionID)
+		body = setExistingJSONStringWith(fields, body, "client_metadata.thread_id", ids.threadID)
+		body = setExistingJSONStringWith(fields, body, "client_metadata.x-codex-window-id", ids.windowID)
 		// turn 标识按账号派生（默认 off，为空操作）。与下方内嵌 metadata、请求头
 		// X-Codex-Turn-Metadata 各自从原值派生，取值一致。
 		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
@@ -520,8 +527,8 @@ func ApplyCodexFingerprintToBody(body []byte, account *auth.Account, downstreamH
 
 	// client_metadata 里可能内嵌一份 turn metadata JSON 字符串，同样要收敛。
 	const embeddedPath = "client_metadata.x-codex-turn-metadata"
-	if embedded := gjson.GetBytes(body, embeddedPath); embedded.Type == gjson.String {
-		if rewritten, changed := rewriteCodexTurnMetadataJSON(embedded.String(), ids); changed {
+	if embedded := fields.Get(body, embeddedPath); embedded.Type == gjson.String {
+		if rewritten, changed := rewriteCodexTurnMetadataJSON(strings.Clone(embedded.String()), ids); changed {
 			if updated, err := sjson.SetBytes(body, embeddedPath, rewritten); err == nil {
 				body = updated
 			}
@@ -757,10 +764,15 @@ func isPlaceholderWorkspacePath(path string) bool {
 // setExistingJSONString 只在目标路径已存在时替换其值，避免给客户端未携带该字段的
 // 请求新增字段。
 func setExistingJSONString(body []byte, path, value string) []byte {
+	return setExistingJSONStringWith(nil, body, path, value)
+}
+
+// setExistingJSONStringWith 同 setExistingJSONString；现值经 fields 读取（nil 时逐路径查找）。
+func setExistingJSONStringWith(fields *jsonbody.Fields, body []byte, path, value string) []byte {
 	if value == "" {
 		return body
 	}
-	existing := gjson.GetBytes(body, path)
+	existing := fields.Get(body, path)
 	if !existing.Exists() || existing.String() == value {
 		return body
 	}

@@ -7,6 +7,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -55,14 +56,20 @@ func convergeFingerprintLineageMetadata(raw string, ids *codexFingerprintIDs) (s
 }
 
 func rewriteSingleMachineBodyLineage(body []byte, ids *codexFingerprintIDs) []byte {
+	return rewriteSingleMachineBodyLineageWith(nil, body, ids)
+}
+
+// rewriteSingleMachineBodyLineageWith 同 rewriteSingleMachineBodyLineage；字段经 fields
+// 读取（nil 时逐路径查找）。交给派生函数的原值是拷贝。
+func rewriteSingleMachineBodyLineageWith(fields *jsonbody.Fields, body []byte, ids *codexFingerprintIDs) []byte {
 	for _, key := range codexLineageMetadataPaths {
 		path := "client_metadata." + key
-		v := gjson.GetBytes(body, path)
+		v := fields.Get(body, path)
 		if v.Type == gjson.String && strings.TrimSpace(v.String()) != "" {
-			body = setExistingJSONString(body, path, convergeFingerprintLineageValue(ids, key, strings.TrimSpace(v.String())))
+			body = setExistingJSONStringWith(fields, body, path, convergeFingerprintLineageValue(ids, key, strings.Clone(strings.TrimSpace(v.String()))))
 		}
 	}
-	body = setExistingJSONString(body, "client_metadata.window_id", ids.windowID)
+	body = setExistingJSONStringWith(fields, body, "client_metadata.window_id", ids.windowID)
 	return body
 }
 
@@ -71,12 +78,23 @@ func rewriteSingleMachineBodyLineage(body []byte, ids *codexFingerprintIDs) []by
 // only enabled for the new mode; old modes retain their exact historical input.
 // Do not recover identity from prompt_cache_key or user content.
 func PrepareCodexFingerprintHeaders(account *auth.Account, headers http.Header, body []byte) http.Header {
+	return prepareCodexFingerprintHeadersWith(nil, account, headers, body)
+}
+
+// prepareCodexFingerprintHeadersWith 同 PrepareCodexFingerprintHeaders；client_metadata
+// 经 fields 读取（nil 时逐路径查找）。写进请求头的值取自它的拷贝，不引用 body。
+func prepareCodexFingerprintHeadersWith(fields *jsonbody.Fields, account *auth.Account, headers http.Header, body []byte) http.Header {
 	if account == nil || account.EffectiveCodexFingerprintMode() != auth.CodexFingerprintModeSingleMachineMultiWindow {
 		return headers
 	}
-	metadata := gjson.GetBytes(body, "client_metadata")
+	metadata := fields.Get(body, "client_metadata")
 	if !metadata.IsObject() {
 		return headers
+	}
+	if fields != nil {
+		// Only Raw is read below (via Get); a copy keeps header values from
+		// pinning the whole request body.
+		metadata.Raw = strings.Clone(metadata.Raw)
 	}
 	out := headers.Clone()
 	if out == nil {

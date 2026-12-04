@@ -12,6 +12,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/internal/jsonbody"
 )
 
 // Codex 客户端的 "Ultra" 档不是线路上的 reasoning.effort 取值:客户端把它翻成
@@ -84,10 +85,16 @@ func detectUltraModeFromBody(body []byte) ultraModeState {
 // ultraModeTurnKey 取 Codex 回合 ID:WS 帧在 client_metadata.turn_id /
 // client_metadata.x-codex-turn-metadata,HTTP 在 X-Codex-Turn-Metadata 头。
 func ultraModeTurnKey(headers http.Header, body []byte) string {
-	if id := strings.TrimSpace(gjson.GetBytes(body, "client_metadata.turn_id").String()); id != "" {
+	return ultraModeTurnKeyWith(nil, headers, body)
+}
+
+// ultraModeTurnKeyWith 同 ultraModeTurnKey；请求体字段经 fields 读取（nil 时逐路径查找）。
+// 返回值是拷贝，不引用 body（它会被记进回合表）。
+func ultraModeTurnKeyWith(fields *jsonbody.Fields, headers http.Header, body []byte) string {
+	if id := strings.TrimSpace(fields.String(body, "client_metadata.turn_id")); id != "" {
 		return id
 	}
-	raw := strings.TrimSpace(gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata").String())
+	raw := strings.TrimSpace(fields.String(body, "client_metadata.x-codex-turn-metadata"))
 	if raw == "" && headers != nil {
 		raw = strings.TrimSpace(headers.Get("X-Codex-Turn-Metadata"))
 	}
@@ -149,8 +156,13 @@ func (c *ultraModeTurnCache) pruneLocked(now time.Time) {
 
 // resolveRequestUltraMode 判定本请求是否处于 Codex Ultra 档。
 func resolveRequestUltraMode(headers http.Header, body []byte) bool {
+	return resolveRequestUltraModeWith(nil, headers, body)
+}
+
+// resolveRequestUltraModeWith 同 resolveRequestUltraMode；回合 ID 经 fields 读取。
+func resolveRequestUltraModeWith(fields *jsonbody.Fields, headers http.Header, body []byte) bool {
 	now := time.Now()
-	key := ultraModeTurnKey(headers, body)
+	key := ultraModeTurnKeyWith(fields, headers, body)
 	switch detectUltraModeFromBody(body) {
 	case ultraModeOn:
 		if key != "" {

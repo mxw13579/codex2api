@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tidwall/gjson"
+	"github.com/codex2api/proxy/internal/jsonbody"
 )
 
 // ==================== 透传 instructions 观测 ====================
@@ -40,11 +40,17 @@ var (
 // RecordObservedInstructions 记录请求体中的原始 instructions（改写前调用）。
 // 按 (模型, originator, 内容哈希) 去重，只保留最近若干条。
 func RecordObservedInstructions(body []byte, headers http.Header) {
-	instructions := gjson.GetBytes(body, "instructions").String()
+	recordObservedInstructionsWith(nil, body, headers)
+}
+
+// recordObservedInstructionsWith 同 RecordObservedInstructions；字段经 fields 读取
+// （nil 时逐路径查找）。记下的值都是拷贝，不引用 body。
+func recordObservedInstructionsWith(fields *jsonbody.Fields, body []byte, headers http.Header) {
+	instructions := fields.String(body, "instructions")
 	if instructions == "" {
 		return
 	}
-	model := gjson.GetBytes(body, "model").String()
+	model := fields.String(body, "model")
 	originator := ""
 	if headers != nil {
 		originator = headers.Get("Originator")

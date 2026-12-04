@@ -141,23 +141,26 @@ func assertServiceTierChainEquivalent(t *testing.T, raw string) {
 		legacy = legacyNormalizeServiceTierField(legacy)
 		legacyTier := extractServiceTier(legacy)
 
-		var tiers serviceTierFieldLookup
+		var tiers jsonbody.Fields
 		current := bytes.Clone(body)
-		current, cu, ce := normalizeUltrafastBodyWithLookup(current, &tiers)
+		current, cu, ce := normalizeUltrafastBodyWith(current, &tiers)
 		if rewrite {
 			current, _ = sjson.SetBytes(current, "model", "gpt-5.5")
 		}
-		current = normalizeServiceTierFieldWithLookup(current, &tiers)
-		currentTier := extractServiceTierWithLookup(current, &tiers)
+		current = normalizeServiceTierFieldWith(current, &tiers)
+		currentTier := extractServiceTierWith(&tiers, current)
+		if want, got := sanitizeServiceTierForUpstream(bytes.Clone(legacy)), sanitizeServiceTierForUpstreamWith(&tiers, current); !bytes.Equal(want, got) {
+			t.Fatalf("sanitizeServiceTierForUpstreamWith mismatch for %q: %q vs %q", raw, want, got)
+		}
 
 		if !bytes.Equal(legacy, current) || lu != cu || !reflect.DeepEqual(le, ce) || legacyTier != currentTier {
 			t.Fatalf("service tier chain (rewrite=%v) mismatch for %q:\nlegacy=%q tier=%q\nnew   =%q tier=%q", rewrite, raw, legacy, legacyTier, current, currentTier)
 		}
 		// Chat 入口：ultrafast 归一化后直接取 tier。
-		var chatTiers serviceTierFieldLookup
-		chatBody, _, _ := normalizeUltrafastBodyWithLookup(bytes.Clone(body), &chatTiers)
+		var chatTiers jsonbody.Fields
+		chatBody, _, _ := normalizeUltrafastBodyWith(bytes.Clone(body), &chatTiers)
 		legacyChat, _, _ := legacyNormalizeUltrafastBody(bytes.Clone(body))
-		if extractServiceTierWithLookup(chatBody, &chatTiers) != extractServiceTier(legacyChat) {
+		if extractServiceTierWith(&chatTiers, chatBody) != extractServiceTier(legacyChat) {
 			t.Fatalf("chat service tier mismatch for %q", raw)
 		}
 	}
@@ -214,14 +217,18 @@ func FuzzServiceTierLookupEquivalentToLegacy(f *testing.F) {
 	})
 }
 
-func TestServiceTierFieldLookupReusesOnlySameSlice(t *testing.T) {
-	body := []byte(`{"service_tier":"fast"}`)
-	tiers := serviceTierFieldLookup{body: body, snake: "priority", snakeKnown: true}
-	if got := extractServiceTierWithLookup(body, &tiers); got != "priority" {
-		t.Fatalf("same slice must reuse the recorded value, got %q", got)
+func TestServiceTierFieldsRereadRewrittenBody(t *testing.T) {
+	var tiers jsonbody.Fields
+	body := []byte(`{"input":[],"service_tier":"fast"}`)
+	if got := extractServiceTierWith(&tiers, body); got != "fast" {
+		t.Fatalf("got %q", got)
 	}
-	if got := extractServiceTierWithLookup(bytes.Clone(body), &tiers); got != "fast" {
-		t.Fatalf("different slice must be looked up again, got %q", got)
+	rewritten, _ := sjson.SetBytes(body, "service_tier", "priority")
+	if got := extractServiceTierWith(&tiers, rewritten); got != "priority" {
+		t.Fatalf("rewritten body must be looked up again, got %q", got)
+	}
+	if got := extractServiceTierWith(&tiers, body); got != "fast" {
+		t.Fatalf("original body, got %q", got)
 	}
 }
 
