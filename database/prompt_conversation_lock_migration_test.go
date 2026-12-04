@@ -61,7 +61,9 @@ func TestPromptConversationLockIdentityKindMigrationFromLegacyTable(t *testing.T
 		t.Fatalf("insert legacy row: %v", err)
 	}
 
-	// 触发建表/迁移逻辑并读回旧行。
+	// 触发建表/迁移逻辑并读回旧行。New() 已经让本实例的一次性守卫就绪，
+	// 这里模拟"进程以旧表启动"：先复位守卫，再走真实的 ensure 路径。
+	db.promptConversationLocks.schemaReady.Store(false)
 	if err := db.ensurePromptConversationLocksTable(ctx); err != nil {
 		t.Fatalf("migrate legacy table: %v", err)
 	}
@@ -95,8 +97,8 @@ func TestPromptConversationLockIdentityKindMigrationFromLegacyTable(t *testing.T
 		t.Fatalf("new lock identity_kind = %q, want codex_session", item.IdentityKind)
 	}
 
-	// 迁移是幂等的:再次触发不应报错或破坏数据。
-	if err := db.ensurePromptConversationLocksTable(ctx); err != nil {
+	// 迁移是幂等的:再次执行 DDL 不应报错或破坏数据。
+	if err := db.applyPromptConversationLocksSchema(ctx); err != nil {
 		t.Fatalf("second ensure (idempotency): %v", err)
 	}
 	if again, err := db.GetActivePromptConversationLock(ctx, legacyKey); err != nil || again.IdentityKind != PromptConversationLockIdentityNewAPI {

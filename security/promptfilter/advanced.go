@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -60,12 +61,17 @@ const (
 // New source layers default to profile-controlled behavior; the balanced
 // profile scans only the current user prompt, preserving legacy behavior.
 type GuardConfig struct {
-	Mode                  string                 `json:"mode"`
-	DefaultProfile        string                 `json:"default_profile"`
-	AllowTrustedOverrides bool                   `json:"allow_trusted_overrides"`
-	ProviderProfiles      map[string]string      `json:"provider_profiles,omitempty"`
-	Layers                GuardLayerConfig       `json:"layers"`
-	Performance           GuardPerformanceConfig `json:"performance"`
+	Mode                  string            `json:"mode"`
+	DefaultProfile        string            `json:"default_profile"`
+	AllowTrustedOverrides bool              `json:"allow_trusted_overrides"`
+	ProviderProfiles      map[string]string `json:"provider_profiles,omitempty"`
+	// CyberOnlyEnforcement 打开后，warn/enforce 只统计网络安全类别的证据
+	// （见 cyberEnforcementCategories）；其他类别、单独的敏感词、以及不伴随
+	// 网络安全规则命中的纯提示词注入只保留影子审计，不再产生拦截或警告。
+	// 默认关闭；关闭时 JSON 中省略该字段，使默认配置的序列化与旧版本逐字节一致。
+	CyberOnlyEnforcement bool                   `json:"cyber_only_enforcement,omitempty"`
+	Layers               GuardLayerConfig       `json:"layers"`
+	Performance          GuardPerformanceConfig `json:"performance"`
 }
 
 // GuardPerformanceConfig controls transparent local scan acceleration and the
@@ -88,23 +94,26 @@ type GuardPerformanceConfig struct {
 }
 
 const (
-	MinGuardMaxSegments              = 1
-	MaxGuardMaxSegments              = 256
-	MinGuardCurrentUserBytes         = 8 * 1024
-	MaxGuardCurrentUserBytes         = 1024 * 1024
-	MinGuardAuxiliaryBytes           = 0
-	MaxGuardAuxiliaryBytes           = 256 * 1024
-	MinGuardScanChunkBytes           = 1024
-	MaxGuardScanChunkBytes           = 64 * 1024
-	MinGuardScanOverlapBytes         = 64
-	MaxGuardScanOverlapBytes         = 8 * 1024
-	DefaultGuardScanChunkBytes       = 16 * 1024
-	DefaultGuardScanOverlapBytes     = 8 * 1024
-	RecommendedGuardMaxSegments      = 64
-	RecommendedGuardCurrentUserBytes = 128 * 1024
-	RecommendedGuardAuxiliaryBytes   = 32 * 1024
-	RecommendedGuardScanChunkBytes   = 8 * 1024
-	RecommendedGuardScanOverlapBytes = 512
+	MinGuardMaxSegments                    = 1
+	MaxGuardMaxSegments                    = 256
+	MinGuardCurrentUserBytes               = 8 * 1024
+	MaxGuardCurrentUserBytes               = 1024 * 1024
+	MinGuardAuxiliaryBytes                 = 0
+	MaxGuardAuxiliaryBytes                 = 256 * 1024
+	MinGuardScanChunkBytes                 = 1024
+	MaxGuardScanChunkBytes                 = 64 * 1024
+	MinGuardScanOverlapBytes               = 64
+	MaxGuardScanOverlapBytes               = 8 * 1024
+	DefaultGuardScanChunkBytes             = 16 * 1024
+	DefaultGuardScanOverlapBytes           = 8 * 1024
+	RecommendedGuardMaxSegments            = 64
+	RecommendedGuardCurrentUserBytes       = 128 * 1024
+	RecommendedGuardAuxiliaryBytes         = 32 * 1024
+	RecommendedGuardScanChunkBytes         = 8 * 1024
+	RecommendedGuardScanOverlapBytes       = 512
+	RecommendedGuardSegmentCacheEntries    = 32768
+	RecommendedGuardSegmentCacheTTLSeconds = 1800
+	MaxGuardSegmentCacheEntries            = 131072
 )
 
 type GuardLayerConfig struct {
@@ -122,7 +131,25 @@ type GuardLayerConfig struct {
 
 type GuardLayerModeConfig struct {
 	Mode string `json:"mode"`
+	// Threshold 覆盖该层在 warn/enforce 下的拦截阈值；0 表示使用默认值：
+	// 当前用户层沿用全局阈值，tool_arguments/tool_output 为 max(全局阈值, 100)，
+	// system/developer/instructions 为 max(全局阈值, 150)。
+	Threshold int `json:"threshold,omitempty"`
+	// StrictOnly 覆盖该层在 warn/enforce 下是否只统计 Strict 规则；nil 表示使用
+	// 默认值：辅助层只统计 Strict 规则，当前用户层统计全部判定规则。
+	StrictOnly *bool `json:"strict_only,omitempty"`
 }
+
+const (
+	// MaxGuardLayerThreshold 是单层阈值覆盖的上限，超过时按上限处理。
+	MaxGuardLayerThreshold = 1000
+	// DefaultGuardAuxiliaryThreshold 是 tool_arguments/tool_output 在
+	// warn/enforce 下的最低默认拦截阈值。
+	DefaultGuardAuxiliaryThreshold = 100
+	// DefaultGuardInstructionLayerThreshold 是 system/developer/instructions 在
+	// warn/enforce 下的最低默认拦截阈值。
+	DefaultGuardInstructionLayerThreshold = 150
+)
 
 // NewAPIConfig controls signed identity verification for the request-local
 // Codex2API Key binding. Enabled is runtime-only: persisted/global configuration
@@ -146,8 +173,23 @@ type EnforcementConfig struct {
 	LocalBlockMessage        string   `json:"local_block_message,omitempty"`
 	ConversationLockEnabled  bool     `json:"conversation_lock_enabled"`
 	ConversationLockTTLHours int      `json:"conversation_lock_ttl_hours"`
-	UserCyberCooldownMinutes int      `json:"user_cyber_cooldown_minutes"`
-	CYBStrikeEnabled         bool     `json:"cyb_strike_enabled"`
+	// ConversationLockTTLMinutes 优先于 ConversationLockTTLHours；0 / 未设置时
+	// 回退为 ConversationLockTTLHours*60，便于直接配置 30 分钟短锁。
+	ConversationLockTTLMinutes int `json:"conversation_lock_ttl_minutes,omitempty"`
+	// ConversationLockTriggerCount 是同一明确会话在 ConversationLockWindowMinutes
+	// 内收到第几次上游 cyber_policy 才锁定整个会话；0 / 未设置视为 1（旧行为）。
+	// 未达到次数前只对该次非公共桶 prompt_fingerprint 冷却
+	// UserCyberCooldownMinutes。
+	ConversationLockTriggerCount int `json:"conversation_lock_trigger_count,omitempty"`
+	// ConversationLockWindowMinutes 是触发次数的计数窗口；0 / 未设置视为 30。
+	ConversationLockWindowMinutes int `json:"conversation_lock_window_minutes,omitempty"`
+	UserCyberCooldownMinutes      int `json:"user_cyber_cooldown_minutes"`
+	// SessionOnlyEnforcement 开启后全局进入「仅处理会话」模式（面向下游聚合商场景）：
+	// 不写入也不检查跨会话的用户级冷却（user_cyber_cooldown），未携带会话指纹的请求
+	// 收到上游 CYB 时只冷却单条 prompt_fingerprint，且所有拦截/CYB 均不向 NewAPI 累计
+	// 用户级封号记分（X-Codex2API-Policy-Strike-Eligible 恒为 false）。默认关闭。
+	SessionOnlyEnforcement bool `json:"session_only_enforcement,omitempty"`
+	CYBStrikeEnabled       bool `json:"cyb_strike_enabled"`
 	// LocalSevereStrikeEnabled 决定本地判定的**最高置信度**严重违规
 	// (当前用户直接发出 + 敏感意图 + 终局 strict/category 命中)是否累计到
 	// NewAPI 用户身上,从而触发 NewAPI 侧的 CYB 累计与自动封号。
@@ -175,7 +217,89 @@ const (
 	MinUserCyberCooldownMinutes     = 1
 	MaxUserCyberCooldownMinutes     = 24 * 60
 	MaxLocalBlockMessageRunes       = 2000
+
+	DefaultConversationLockTTLHours      = 168
+	MaxConversationLockTTLHours          = 30 * 24
+	MaxConversationLockTTLMinutes        = MaxConversationLockTTLHours * 60
+	DefaultConversationLockTriggerCount  = 1
+	MaxConversationLockTriggerCount      = 10
+	DefaultConversationLockWindowMinutes = 30
+	MaxConversationLockWindowMinutes     = 24 * 60
 )
+
+// ConversationLockPolicy is the normalized scalar subset of EnforcementConfig
+// consumed by the relay's conversation-lock hot path. Computing it never
+// allocates, so request-time callers avoid a full NormalizeAdvancedConfig.
+type ConversationLockPolicy struct {
+	Enabled      bool
+	TTL          time.Duration
+	UserCooldown time.Duration
+	TriggerCount int
+	Window       time.Duration
+	SessionOnly  bool
+}
+
+// ConversationLockPolicy applies the same rules as NormalizeAdvancedConfig to
+// the conversation-lock fields and resolves the optional ones to their
+// effective values: an unset trigger count means one CYB locks the
+// conversation, an unset window is 30 minutes, and an unset minute TTL falls
+// back to ConversationLockTTLHours.
+func (e EnforcementConfig) ConversationLockPolicy() ConversationLockPolicy {
+	normalizeConversationLockFields(&e)
+	ttl := time.Duration(e.ConversationLockTTLHours) * time.Hour
+	if e.ConversationLockTTLMinutes > 0 {
+		ttl = time.Duration(e.ConversationLockTTLMinutes) * time.Minute
+	}
+	triggerCount := e.ConversationLockTriggerCount
+	if triggerCount == 0 {
+		triggerCount = DefaultConversationLockTriggerCount
+	}
+	window := e.ConversationLockWindowMinutes
+	if window == 0 {
+		window = DefaultConversationLockWindowMinutes
+	}
+	return ConversationLockPolicy{
+		Enabled:      e.ConversationLockEnabled,
+		TTL:          ttl,
+		UserCooldown: time.Duration(e.UserCyberCooldownMinutes) * time.Minute,
+		TriggerCount: triggerCount,
+		Window:       time.Duration(window) * time.Minute,
+		SessionOnly:  e.SessionOnlyEnforcement,
+	}
+}
+
+// normalizeConversationLockFields clamps every conversation-lock scalar.
+// The optional fields (trigger count, window, minute TTL) keep zero as "unset"
+// so omitempty leaves them out of persisted documents; negative values are
+// treated as unset and oversized values are clamped. ConversationLockPolicy
+// resolves unset values to the pre-trigger-count behavior.
+func normalizeConversationLockFields(e *EnforcementConfig) {
+	if e.ConversationLockTTLHours <= 0 {
+		e.ConversationLockTTLHours = DefaultConversationLockTTLHours
+	}
+	if e.ConversationLockTTLHours > MaxConversationLockTTLHours {
+		e.ConversationLockTTLHours = MaxConversationLockTTLHours
+	}
+	e.ConversationLockTTLMinutes = clampOptionalConversationLockField(e.ConversationLockTTLMinutes, MaxConversationLockTTLMinutes)
+	e.ConversationLockTriggerCount = clampOptionalConversationLockField(e.ConversationLockTriggerCount, MaxConversationLockTriggerCount)
+	e.ConversationLockWindowMinutes = clampOptionalConversationLockField(e.ConversationLockWindowMinutes, MaxConversationLockWindowMinutes)
+	if e.UserCyberCooldownMinutes < MinUserCyberCooldownMinutes {
+		e.UserCyberCooldownMinutes = DefaultUserCyberCooldownMinutes
+	}
+	if e.UserCyberCooldownMinutes > MaxUserCyberCooldownMinutes {
+		e.UserCyberCooldownMinutes = MaxUserCyberCooldownMinutes
+	}
+}
+
+func clampOptionalConversationLockField(value, max int) int {
+	if value < 0 {
+		return 0
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
 
 type NormalizationConfig struct {
 	Enabled           bool `json:"enabled"`
@@ -310,7 +434,7 @@ func DefaultAdvancedConfig() AdvancedConfig {
 		Output:          OutputConfig{BufferBytes: 4096, OverlapBytes: 512, StrictOnly: true},
 		Intelligence:    IntelligenceConfig{IntervalHours: 24, Queries: DefaultIntelligenceQueries(), MaxSearchResults: 20, Model: "gpt-5.5", MaxModelCalls: 1},
 		NewAPI:          NewAPIConfig{MaxClockSkewSeconds: 120},
-		Enforcement:     EnforcementConfig{TerminalBypassModels: []string{"codex-auto-review"}, ApprovalReviewModels: []string{"codex-auto-review"}, ConversationLockEnabled: true, ConversationLockTTLHours: 168, UserCyberCooldownMinutes: DefaultUserCyberCooldownMinutes, CYBStrikeEnabled: false, LocalSevereStrikeEnabled: true},
+		Enforcement:     EnforcementConfig{TerminalBypassModels: []string{"codex-auto-review"}, ApprovalReviewModels: []string{"codex-auto-review"}, ConversationLockEnabled: true, ConversationLockTTLHours: DefaultConversationLockTTLHours, UserCyberCooldownMinutes: DefaultUserCyberCooldownMinutes, CYBStrikeEnabled: false, LocalSevereStrikeEnabled: true},
 		Guard:           DefaultGuardConfig(),
 	}
 }
@@ -372,7 +496,11 @@ func DefaultGuardConfig() GuardConfig {
 		DefaultProfile:   GuardProfileBalanced,
 		ProviderProfiles: map[string]string{},
 		Performance: GuardPerformanceConfig{
-			ExactSegmentCacheEnabled:    true,
+			ExactSegmentCacheEnabled: true,
+			// 段缓存默认值保持 4096 条 / 600 秒：这两个字段参与 MarshalAdvancedConfig，
+			// 进而决定 NewAPI 决策的 rule_version / decision_id / 签名，改默认值会让
+			// 依赖默认值的配置与旧版本不一致。线上需要更大的缓存时显式配置
+			// exact_segment_cache_entries=32768、exact_segment_cache_ttl_seconds=1800。
 			ExactSegmentCacheEntries:    4096,
 			ExactSegmentCacheTTLSeconds: 600,
 			// Compatibility defaults intentionally mirror the pre-budget
@@ -503,7 +631,8 @@ func parseAdvancedConfigObject(raw string) (map[string]json.RawMessage, error) {
 func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg AdvancedConfig) (string, error) {
 	removeAdvancedConfigSensitiveFields(root)
 	removeAdvancedConfigRetiredFields(root)
-	knownRaw, err := json.Marshal(NormalizeAdvancedConfig(cfg))
+	normalized := NormalizeAdvancedConfig(cfg)
+	knownRaw, err := json.Marshal(normalized)
 	if err != nil {
 		return "", err
 	}
@@ -514,6 +643,7 @@ func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg Advanced
 	if err := mergeAdvancedConfigObjects(root, known, ""); err != nil {
 		return "", err
 	}
+	reconcileGuardOverrideKeys(root, normalized.Guard)
 	formatted, err := json.Marshal(root)
 	if err != nil {
 		return "", err
@@ -588,6 +718,112 @@ func removeAdvancedConfigRetiredFields(root map[string]json.RawMessage) {
 		if err == nil {
 			root[rootKey] = encoded
 		}
+	}
+}
+
+// reconcileGuardOverrideKeys makes the persisted document agree with the
+// effective guard overrides. These fields use omitempty so MarshalAdvancedConfig
+// (and therefore the NewAPI rule version digest) stays byte-identical for the
+// default configuration. Because the known overlay omits unset values, a stale
+// raw value — including a case variant that encoding/json would still decode —
+// could otherwise survive a round trip and resurrect an override the runtime
+// configuration no longer has. cyber_only_enforcement is always written
+// explicitly to the document so the settings UI sees the effective switch;
+// unset per-layer threshold/strict_only keys are removed.
+func reconcileGuardOverrideKeys(root map[string]json.RawMessage, guard GuardConfig) {
+	for rootKey, raw := range root {
+		if !strings.EqualFold(strings.TrimSpace(rootKey), "guard") {
+			continue
+		}
+		guardObject, ok := decodeAdvancedConfigObject(raw)
+		if !ok {
+			continue
+		}
+		deleteAdvancedConfigKeysFold(guardObject, "cyber_only_enforcement")
+		guardObject["cyber_only_enforcement"] = json.RawMessage(strconv.FormatBool(guard.CyberOnlyEnforcement))
+		for layersKey, layersRaw := range guardObject {
+			if !strings.EqualFold(strings.TrimSpace(layersKey), "layers") {
+				continue
+			}
+			layers, ok := decodeAdvancedConfigObject(layersRaw)
+			if !ok {
+				continue
+			}
+			layersChanged := false
+			for layerKey, layerRaw := range layers {
+				layerConfig, known := guardLayerModeConfigByName(guard.Layers, layerKey)
+				if !known {
+					continue
+				}
+				layer, ok := decodeAdvancedConfigObject(layerRaw)
+				if !ok {
+					continue
+				}
+				layerChanged := false
+				if layerConfig.Threshold == 0 {
+					layerChanged = deleteAdvancedConfigKeysFold(layer, "threshold") || layerChanged
+				}
+				if layerConfig.StrictOnly == nil {
+					layerChanged = deleteAdvancedConfigKeysFold(layer, "strict_only") || layerChanged
+				}
+				if !layerChanged {
+					continue
+				}
+				if encoded, err := json.Marshal(layer); err == nil {
+					layers[layerKey] = encoded
+					layersChanged = true
+				}
+			}
+			if !layersChanged {
+				continue
+			}
+			if encoded, err := json.Marshal(layers); err == nil {
+				guardObject[layersKey] = encoded
+			}
+		}
+		if encoded, err := json.Marshal(guardObject); err == nil {
+			root[rootKey] = encoded
+		}
+	}
+}
+
+func deleteAdvancedConfigKeysFold(object map[string]json.RawMessage, wanted string) bool {
+	deleted := false
+	for key := range object {
+		if strings.EqualFold(strings.TrimSpace(key), wanted) {
+			delete(object, key)
+			deleted = true
+		}
+	}
+	return deleted
+}
+
+// guardLayerModeConfigByName resolves a persisted layer key, matched
+// case-insensitively like encoding/json, to its effective configuration.
+func guardLayerModeConfigByName(layers GuardLayerConfig, name string) (GuardLayerModeConfig, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case string(OriginCurrentUser):
+		return layers.CurrentUser, true
+	case string(OriginHistory):
+		return layers.History, true
+	case string(OriginSystem):
+		return layers.System, true
+	case string(OriginDeveloper):
+		return layers.Developer, true
+	case string(OriginInstructions):
+		return layers.Instructions, true
+	case string(OriginToolOutput):
+		return layers.ToolOutput, true
+	case string(OriginToolArguments):
+		return layers.ToolArguments, true
+	case string(OriginAttachmentRefs):
+		return layers.AttachmentRefs, true
+	case string(OriginSessionContext):
+		return layers.SessionContext, true
+	case string(OriginAttachmentContent):
+		return layers.AttachmentContent, true
+	default:
+		return GuardLayerModeConfig{}, false
 	}
 }
 
@@ -794,18 +1030,7 @@ func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
 		localBlockMessage = localBlockMessage[:MaxLocalBlockMessageRunes]
 	}
 	cfg.Enforcement.LocalBlockMessage = strings.TrimSpace(string(localBlockMessage))
-	if cfg.Enforcement.ConversationLockTTLHours <= 0 {
-		cfg.Enforcement.ConversationLockTTLHours = d.Enforcement.ConversationLockTTLHours
-	}
-	if cfg.Enforcement.ConversationLockTTLHours > 30*24 {
-		cfg.Enforcement.ConversationLockTTLHours = 30 * 24
-	}
-	if cfg.Enforcement.UserCyberCooldownMinutes < MinUserCyberCooldownMinutes {
-		cfg.Enforcement.UserCyberCooldownMinutes = d.Enforcement.UserCyberCooldownMinutes
-	}
-	if cfg.Enforcement.UserCyberCooldownMinutes > MaxUserCyberCooldownMinutes {
-		cfg.Enforcement.UserCyberCooldownMinutes = MaxUserCyberCooldownMinutes
-	}
+	normalizeConversationLockFields(&cfg.Enforcement)
 	if cfg.Normalization.MaxDecodeRuns <= 0 {
 		cfg.Normalization.MaxDecodeRuns = d.Normalization.MaxDecodeRuns
 	}
@@ -1112,8 +1337,8 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 	}
 	if cfg.Performance.ExactSegmentCacheEntries <= 0 {
 		cfg.Performance.ExactSegmentCacheEntries = d.Performance.ExactSegmentCacheEntries
-	} else if cfg.Performance.ExactSegmentCacheEntries > 32768 {
-		cfg.Performance.ExactSegmentCacheEntries = 32768
+	} else if cfg.Performance.ExactSegmentCacheEntries > MaxGuardSegmentCacheEntries {
+		cfg.Performance.ExactSegmentCacheEntries = MaxGuardSegmentCacheEntries
 	}
 	if cfg.Performance.ExactSegmentCacheTTLSeconds <= 0 {
 		cfg.Performance.ExactSegmentCacheTTLSeconds = d.Performance.ExactSegmentCacheTTLSeconds
@@ -1151,15 +1376,48 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 
 	cfg.Layers.CurrentUser.Mode = normalizeGuardMode(cfg.Layers.CurrentUser.Mode, d.Layers.CurrentUser.Mode)
 	cfg.Layers.History.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.History.Mode, d.Layers.History.Mode)
-	cfg.Layers.System.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
-	cfg.Layers.Developer.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
-	cfg.Layers.Instructions.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
-	cfg.Layers.ToolOutput.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.ToolOutput.Mode, d.Layers.ToolOutput.Mode)
-	cfg.Layers.ToolArguments.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.ToolArguments.Mode, d.Layers.ToolArguments.Mode)
+	// system/developer/instructions/tool_output/tool_arguments 允许显式 enforce
+	// （经阈值与 Strict 门槛后生效，见 guardOriginCanEnforce）；其余辅助层仍只做
+	// 影子审计。
+	cfg.Layers.System.Mode = normalizeGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
+	cfg.Layers.Developer.Mode = normalizeGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
+	cfg.Layers.Instructions.Mode = normalizeGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
+	cfg.Layers.ToolOutput.Mode = normalizeGuardMode(cfg.Layers.ToolOutput.Mode, d.Layers.ToolOutput.Mode)
+	cfg.Layers.ToolArguments.Mode = normalizeGuardMode(cfg.Layers.ToolArguments.Mode, d.Layers.ToolArguments.Mode)
 	cfg.Layers.AttachmentRefs.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.AttachmentRefs.Mode, d.Layers.AttachmentRefs.Mode)
 	cfg.Layers.SessionContext.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.SessionContext.Mode, d.Layers.SessionContext.Mode)
 	cfg.Layers.AttachmentContent.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.AttachmentContent.Mode, d.Layers.AttachmentContent.Mode)
+	for _, layer := range guardLayerConfigPointers(&cfg.Layers) {
+		layer.Threshold = normalizeGuardLayerThreshold(layer.Threshold)
+	}
 	return cfg
+}
+
+// guardLayerConfigPointers lists every source layer so per-layer overrides are
+// normalized uniformly. The order is irrelevant to callers.
+func guardLayerConfigPointers(layers *GuardLayerConfig) []*GuardLayerModeConfig {
+	return []*GuardLayerModeConfig{
+		&layers.CurrentUser,
+		&layers.History,
+		&layers.System,
+		&layers.Developer,
+		&layers.Instructions,
+		&layers.ToolOutput,
+		&layers.ToolArguments,
+		&layers.AttachmentRefs,
+		&layers.SessionContext,
+		&layers.AttachmentContent,
+	}
+}
+
+func normalizeGuardLayerThreshold(threshold int) int {
+	if threshold <= 0 {
+		return 0
+	}
+	if threshold > MaxGuardLayerThreshold {
+		return MaxGuardLayerThreshold
+	}
+	return threshold
 }
 
 func normalizeAuxiliaryGuardMode(mode string, fallback string) string {

@@ -30,8 +30,9 @@ const (
 	PromptRiskLevelHigh     = "high"
 	PromptRiskLevelCritical = "critical"
 
-	promptRiskSourceLog      = "prompt_filter_log"
-	promptRiskSourceIncident = "prompt_policy_incident"
+	promptRiskSourceLog               = "prompt_filter_log"
+	promptRiskSourceLogBackfillCursor = "prompt_filter_log_cursor"
+	promptRiskSourceIncident          = "prompt_policy_incident"
 
 	promptRiskEventReviewCleared        = "review_cleared"
 	promptRiskEventLocalBlock           = "local_block"
@@ -138,6 +139,7 @@ type PromptRiskProfileQuery struct {
 	ActiveLocksOnly       bool
 	ConversationLockTTL   time.Duration
 	UserCyberCooldownTTL  time.Duration
+	DisableUserCooldown   bool
 }
 
 type PromptRiskEventQuery struct {
@@ -415,15 +417,27 @@ func promptRiskSecurityContextScore(log PromptFilterLog) (int, bool) {
 	}
 	score := 0
 	for _, match := range matches {
-		switch strings.ToLower(strings.TrimSpace(match.Category)) {
-		case "prompt_injection", "malware", "evasion", "exploit", "web_attack", "network_attack",
-			"credential_attack", "unauthorized_access", "remote_access", "social_engineering",
-			"supply_chain", "resource_abuse", "container_security", "cloud_security",
-			"wireless_attack", "iot_security", "api_security", "blockchain_security":
+		if PromptRiskSecurityContextCategory(match.Category) {
 			score += max(0, match.Weight)
 		}
 	}
 	return score, score > 0
+}
+
+// PromptRiskSecurityContextCategory reports whether a matched rule category
+// contributes to the risk profile's security-context score, i.e. whether an
+// allowed current-user log matching it becomes a
+// local_security_context_observed risk event.
+func PromptRiskSecurityContextCategory(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "prompt_injection", "malware", "evasion", "exploit", "web_attack", "network_attack",
+		"credential_attack", "unauthorized_access", "remote_access", "social_engineering",
+		"supply_chain", "resource_abuse", "container_security", "cloud_security",
+		"wireless_attack", "iot_security", "api_security", "blockchain_security":
+		return true
+	default:
+		return false
+	}
 }
 
 func promptRiskObservedFingerprint(_ string, preview string) string {
@@ -718,34 +732,112 @@ func (db *DB) backfillPromptRiskEvents(ctx context.Context) error {
 	return db.backfillPromptRiskIncidents(ctx, cutoff)
 }
 
-func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) error {
-	for {
-		rows, err := db.conn.QueryContext(ctx, `SELECT l.id, l.created_at, COALESCE(l.source,''), COALESCE(l.endpoint,''), COALESCE(l.model,''),
-			COALESCE(l.action,''), COALESCE(l.score,0), COALESCE(l.audit_score,0), COALESCE(l.reason_code,''), COALESCE(l.strike_eligible,false),
-			COALESCE(l.matched_patterns,'[]'), COALESCE(l.text_preview,''), COALESCE(l.api_key_id,0), COALESCE(l.api_key_name,''),
-			COALESCE(l.api_key_masked,''), COALESCE(l.client_ip,''), COALESCE(l.review_model,''), COALESCE(l.review_flagged,false),
-			COALESCE(l.review_error,''), COALESCE(l.request_correlation_id,''), COALESCE(l.newapi_policy_status,''),
-			COALESCE(l.newapi_platform,''), COALESCE(l.newapi_user_id,''), COALESCE(l.newapi_request_id,''),
-			COALESCE(l.newapi_decision_id,''), COALESCE(l.session_hash,'')
-		FROM prompt_filter_logs l
-		WHERE l.created_at >= $1 AND NOT EXISTS (
-			SELECT 1 FROM prompt_risk_event_sources s WHERE s.source_type=$2 AND s.source_id=CAST(l.id AS TEXT)
-		) ORDER BY l.id LIMIT 500`, cutoff, promptRiskSourceLog)
+const (
+	// promptRiskBackfillBatchSize bounds each startup backfill read and its
+	// write transaction; promptRiskBackfillBatchPause yields between full batches.
+	promptRiskBackfillBatchSize  = 500
+	promptRiskBackfillBatchPause = 10 * time.Millisecond
+)
+
+func (db *DB) readPromptRiskLogBackfillCursor(ctx context.Context) (int64, error) {
+	var raw string
+	err := db.conn.QueryRowContext(ctx, `SELECT source_id FROM prompt_risk_event_sources WHERE source_type=$1 ORDER BY processed_at DESC LIMIT 1`, promptRiskSourceLogBackfillCursor).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	parsed, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil || parsed < 0 {
+		return 0, nil
+	}
+	return parsed, nil
+}
+
+func (db *DB) writePromptRiskLogBackfillCursor(ctx context.Context, cursor int64) error {
+	if cursor <= 0 {
+		return nil
+	}
+	return db.withSQLiteWriteLock(ctx, func() error {
+		tx, err := db.conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		logs := make([]PromptFilterLog, 0, 500)
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLogBackfillCursor); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO prompt_risk_event_sources(source_type, source_id) VALUES ($1,$2)`, promptRiskSourceLogBackfillCursor, strconv.FormatInt(cursor, 10)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// backfillPromptRiskLogs records risk signals for recent logs that have no
+// prompt_risk_event_sources entry. Logs without a risk signal never receive
+// one, so the scan walks the id range once with a keyset cursor and persists a
+// watermark row (source_type="prompt_filter_log_cursor") for rows older than
+// one minute so container restarts do not re-scan the full 30-day table.
+// SQL pre-filters only mirror the early rejections of promptRiskSignalForLog
+// (non-local source, async shadow reason, auxiliary origin);
+// promptRiskSignalForLog stays the authoritative check.
+func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) error {
+	var firstID sql.NullInt64
+	if err := db.conn.QueryRowContext(ctx, `SELECT MIN(id) FROM prompt_filter_logs WHERE created_at >= $1`, cutoff).Scan(&firstID); err != nil {
+		return err
+	}
+	if !firstID.Valid {
+		return nil
+	}
+	savedCursor, err := db.readPromptRiskLogBackfillCursor(ctx)
+	if err != nil {
+		return err
+	}
+	cursor := firstID.Int64 - 1
+	if savedCursor > cursor {
+		cursor = savedCursor
+	}
+	safeWatermarkTime := time.Now().UTC().Add(-time.Minute)
+	safeCursor := savedCursor
+	for {
+		rows, err := db.conn.QueryContext(ctx, `SELECT l.id, l.created_at, COALESCE(l.source,''), COALESCE(l.endpoint,''), COALESCE(l.model,''),
+			COALESCE(l.action,''), COALESCE(l.score,0), COALESCE(l.audit_score,0), COALESCE(l.reason_code,''), COALESCE(l.primary_origin,''),
+			COALESCE(l.strike_eligible,false), COALESCE(l.matched_patterns,'[]'), COALESCE(l.text_preview,''), COALESCE(l.api_key_id,0),
+			COALESCE(l.api_key_name,''), COALESCE(l.api_key_masked,''), COALESCE(l.client_ip,''), COALESCE(l.review_model,''),
+			COALESCE(l.review_flagged,false), COALESCE(l.review_error,''), l.review_confidence, COALESCE(l.request_correlation_id,''),
+			COALESCE(l.newapi_policy_status,''), COALESCE(l.newapi_platform,''), COALESCE(l.newapi_user_id,''),
+			COALESCE(l.newapi_request_id,''), COALESCE(l.newapi_decision_id,''), COALESCE(l.session_hash,'')
+		FROM prompt_filter_logs l
+		WHERE l.id > $1 AND l.created_at >= $2
+			AND LOWER(TRIM(COALESCE(l.source,''))) IN ('', 'local_filter')
+			AND LOWER(TRIM(COALESCE(l.reason_code,''))) <> 'prompt_policy_shadow_async'
+			AND LOWER(TRIM(COALESCE(l.primary_origin,''))) NOT IN ('tool_output','tool_arguments','session_context','history','system','developer','instructions','attachment_refs','attachment_content')
+			AND NOT EXISTS (
+				SELECT 1 FROM prompt_risk_event_sources s WHERE s.source_type=$3 AND s.source_id=CAST(l.id AS TEXT)
+			)
+		ORDER BY l.id LIMIT $4`, cursor, cutoff, promptRiskSourceLog, promptRiskBackfillBatchSize)
+		if err != nil {
+			return err
+		}
+		signals := make([]promptRiskSignal, 0, promptRiskBackfillBatchSize)
+		scanned := 0
 		for rows.Next() {
 			var item PromptFilterLog
 			var createdRaw any
 			var clientIP string
 			if err := rows.Scan(&item.ID, &createdRaw, &item.Source, &item.Endpoint, &item.Model, &item.Action, &item.Score, &item.AuditScore,
-				&item.ReasonCode, &item.StrikeEligible, &item.MatchedPatterns, &item.TextPreview, &item.APIKeyID, &item.APIKeyName,
-				&item.APIKeyMasked, &clientIP, &item.ReviewModel, &item.ReviewFlagged, &item.ReviewError, &item.RequestCorrelationID,
-				&item.NewAPIPolicyStatus, &item.NewAPIPlatform, &item.NewAPIUserID, &item.NewAPIRequestID, &item.NewAPIDecisionID,
-				&item.SessionHash); err != nil {
+				&item.ReasonCode, &item.PrimaryOrigin, &item.StrikeEligible, &item.MatchedPatterns, &item.TextPreview, &item.APIKeyID,
+				&item.APIKeyName, &item.APIKeyMasked, &clientIP, &item.ReviewModel, &item.ReviewFlagged, &item.ReviewError,
+				&item.ReviewConfidence, &item.RequestCorrelationID, &item.NewAPIPolicyStatus, &item.NewAPIPlatform, &item.NewAPIUserID,
+				&item.NewAPIRequestID, &item.NewAPIDecisionID, &item.SessionHash); err != nil {
 				rows.Close()
 				return err
+			}
+			scanned++
+			if item.ID > cursor {
+				cursor = item.ID
 			}
 			item.ClientIPHash = promptRiskHash("client-ip", clientIP)
 			item.CreatedAt, err = parsePromptRiskTimeValue(createdRaw)
@@ -753,32 +845,59 @@ func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) erro
 				rows.Close()
 				return err
 			}
-			logs = append(logs, item)
+			if !item.CreatedAt.After(safeWatermarkTime) && item.ID > safeCursor {
+				safeCursor = item.ID
+			}
+			if signal, ok := promptRiskSignalForLog(item); ok {
+				signals = append(signals, signal)
+			}
 		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
-		if len(logs) == 0 {
-			return nil
-		}
-		if err := db.withSQLiteWriteLock(ctx, func() error {
-			tx, err := db.conn.BeginTx(ctx, nil)
-			if err != nil {
+		if len(signals) > 0 {
+			if err := db.withSQLiteWriteLock(ctx, func() error {
+				tx, err := db.conn.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				for _, signal := range signals {
+					if err := insertPromptRiskSignal(ctx, tx, signal); err != nil {
+						return err
+					}
+				}
+				return tx.Commit()
+			}); err != nil {
 				return err
 			}
-			defer tx.Rollback()
-			for _, item := range logs {
-				signal, ok := promptRiskSignalForLog(item)
-				if !ok {
-					signal = promptRiskSignal{SourceType: promptRiskSourceLog, SourceID: strconv.FormatInt(item.ID, 10), CreatedAt: item.CreatedAt}
-				}
-				if err := insertPromptRiskSignal(ctx, tx, signal); err != nil {
+		}
+		if safeCursor > savedCursor {
+			if err := db.writePromptRiskLogBackfillCursor(ctx, safeCursor); err != nil {
+				return err
+			}
+			savedCursor = safeCursor
+		}
+		if scanned < promptRiskBackfillBatchSize {
+			var maxSafeID sql.NullInt64
+			if err := db.conn.QueryRowContext(ctx, `SELECT MAX(id) FROM prompt_filter_logs WHERE id > $1 AND created_at >= $2 AND created_at <= $3`,
+				cursor, cutoff, safeWatermarkTime).Scan(&maxSafeID); err != nil {
+				return err
+			}
+			if maxSafeID.Valid && maxSafeID.Int64 > safeCursor {
+				safeCursor = maxSafeID.Int64
+			}
+			if safeCursor > savedCursor {
+				if err := db.writePromptRiskLogBackfillCursor(ctx, safeCursor); err != nil {
 					return err
 				}
 			}
-			return tx.Commit()
-		}); err != nil {
-			return err
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(promptRiskBackfillBatchPause):
 		}
 	}
 }
@@ -945,7 +1064,7 @@ type promptRiskActiveRestriction struct {
 // originating audit event has already been cleared. The query is intentionally
 // read-only: stale rows remain historical evidence and are excluded by the
 // configured TTL instead of being updated while the admin list is loading.
-func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversationTTL, userCooldownTTL time.Duration) (map[string]promptRiskActiveRestriction, error) {
+func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversationTTL, userCooldownTTL time.Duration, disableUserCooldown bool) (map[string]promptRiskActiveRestriction, error) {
 	result := make(map[string]promptRiskActiveRestriction)
 	if db == nil {
 		return result, nil
@@ -1008,7 +1127,7 @@ func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversat
 		// Only a real upstream CYB expands to user scope. Local deterministic
 		// blocks remain attached to the exact session to avoid implicating every
 		// conversation of a shared user.
-		if identityKind == PromptConversationLockIdentityNewAPI && reasonCode == "upstream_cyber_policy" &&
+		if !disableUserCooldown && identityKind == PromptConversationLockIdentityNewAPI && reasonCode == "upstream_cyber_policy" &&
 			(userCooldownTTL <= 0 || lockedAt.After(now.Add(-userCooldownTTL))) {
 			if subjectKey := PromptRiskNewAPIUserSubjectKey(platform, userID); subjectKey != "" {
 				key := PromptRiskSubjectNewAPIUser + "\x00" + subjectKey
@@ -1221,7 +1340,7 @@ func (db *DB) ListPromptRiskProfiles(ctx context.Context, query PromptRiskProfil
 	activeRestrictions := map[string]promptRiskActiveRestriction{}
 	pendingActiveProfiles := make([]promptRiskAggregate, 0)
 	if query.PrioritizeActiveLocks || query.ActiveLocksOnly {
-		activeRestrictions, err = db.promptRiskActiveRestrictionSubjects(ctx, query.ConversationLockTTL, query.UserCyberCooldownTTL)
+		activeRestrictions, err = db.promptRiskActiveRestrictionSubjects(ctx, query.ConversationLockTTL, query.UserCyberCooldownTTL, query.DisableUserCooldown)
 		if err != nil {
 			return nil, 0, err
 		}

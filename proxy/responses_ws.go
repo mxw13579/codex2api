@@ -2008,32 +2008,23 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 	}
 	cfg := h.promptFilterConfigForRequest(c)
 	if item, locked := h.activePromptConversationLock(c, cfg, nil, endpoint, model); locked {
-		restriction := promptCyberRestrictionDecision(item, cfg)
-		profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
-		switch profile {
-		case promptfilter.GuardProfileBalanced, promptfilter.GuardProfileStrict, promptfilter.GuardProfileResearch:
-		default:
-			profile = promptfilter.GuardProfileBalanced
-		}
-		decision := promptfilter.Decision{Action: promptfilter.ActionBlock, Profile: profile, ReasonCode: restriction.ReasonCode, Terminal: true}
-		verdict := promptfilter.Verdict{Action: promptfilter.ActionBlock, Reason: restriction.Message, FullText: restriction.ReasonCode}
-		if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, nil); verified {
-			metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, decision, verdict, cfg, rawBody, endpoint, model, policyEventID, policyContext.VerificationSecret)
-			writeNewAPIPolicyDecisionHeaders(c, metadata)
-			writePromptCyberRestrictionHeaders(c, restriction)
-			_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, newAPIPolicyDecisionDetails(metadata)))
-			return true, true
-		}
-		_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, nil))
-		return true, false
+		return h.writePromptCyberRestrictionWebSocket(c, conn, cfg, item, rawBody, endpoint, model, policyEventID)
 	}
 	// Keep disabled filters off the WebSocket request-body hot path too.
 	if !promptfilter.RequiresRequestText(cfg) {
+		if item, cooled := h.activePromptFingerprintCooldown(c, cfg, nil, endpoint, model); cooled {
+			return h.writePromptCyberRestrictionWebSocket(c, conn, cfg, item, rawBody, endpoint, model, policyEventID)
+		}
 		return false, false
 	}
 	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, nil, endpoint, model, promptfilter.TransportWebSocket)
 	verdict := evaluation.Verdict
 	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
+	// The connection's gin context outlives frames; checking after this frame's
+	// evaluation compares this frame's captured evidence, never the previous one.
+	if item, cooled := h.activePromptFingerprintCooldown(c, cfg, nil, endpoint, model); cooled {
+		return h.writePromptCyberRestrictionWebSocket(c, conn, cfg, item, rawBody, endpoint, model, policyEventID)
+	}
 	if verdict.Action != promptfilter.ActionBlock {
 		return false, false
 	}
@@ -2041,7 +2032,7 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 	// 也无法通过这条 WS 会话到达上游。这条 WS 路径持有独立的 block 逻辑,漏掉
 	// 这一步会让整个前置扼杀在 Codex 的 WebSocket 通道上失效。
 	h.lockPromptConversationOnLocalBlock(c, cfg, nil, endpoint, model, evaluation.Decision, verdict)
-	errorCode := api.ErrorCode("prompt_blocked")
+	errorCode := promptLocalBlockErrorCode(evaluation.Decision)
 	errorMessage := localPromptBlockMessage(cfg)
 	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, nil); verified {
 		metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, evaluation.Decision, verdict, cfg, rawBody, endpoint, model, policyEventID, policyContext.VerificationSecret)
@@ -2050,6 +2041,29 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 		return true, true
 	}
 	_ = writeResponsesWSErrorForContext(c, conn, api.NewAPIError(errorCode, errorMessage, api.ErrorTypeInvalidRequest))
+	return true, false
+}
+
+// writePromptCyberRestrictionWebSocket answers a conversation lock, user
+// cooldown or fingerprint cooldown on a WebSocket frame.
+func (h *Handler) writePromptCyberRestrictionWebSocket(c *gin.Context, conn *websocket.Conn, cfg promptfilter.Config, item *database.PromptConversationLock, rawBody []byte, endpoint, model, policyEventID string) (bool, bool) {
+	restriction := promptCyberRestrictionDecision(item, cfg)
+	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
+	switch profile {
+	case promptfilter.GuardProfileBalanced, promptfilter.GuardProfileStrict, promptfilter.GuardProfileResearch:
+	default:
+		profile = promptfilter.GuardProfileBalanced
+	}
+	decision := promptfilter.Decision{Action: promptfilter.ActionBlock, Profile: profile, ReasonCode: restriction.ReasonCode, Terminal: true}
+	verdict := promptfilter.Verdict{Action: promptfilter.ActionBlock, Reason: restriction.Message, FullText: restriction.ReasonCode}
+	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, nil); verified {
+		metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, decision, verdict, cfg, rawBody, endpoint, model, policyEventID, policyContext.VerificationSecret)
+		writeNewAPIPolicyDecisionHeaders(c, metadata)
+		writePromptCyberRestrictionHeaders(c, restriction)
+		_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, newAPIPolicyDecisionDetails(metadata)))
+		return true, true
+	}
+	_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, nil))
 	return true, false
 }
 

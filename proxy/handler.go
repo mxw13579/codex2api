@@ -70,10 +70,8 @@ type Handler struct {
 	liveStore       *liveCallStore
 	// Responses WebSocket 同作用域会话的本机抢占注册表；跨实例所有权由 runtime cache 协调。
 	responsesWSSessionPreemptions responsesWSSessionPreemptRegistry
-	// 指纹重放冷却的存在性闸门缓存(见 hasActiveFingerprintReplayLocks)。
-	fpReplayGateMu     sync.Mutex
-	fpReplayGateAt     time.Time
-	fpReplayGateActive bool
+	// 会话锁 / 指纹冷却的内存索引与共享缓存协调（见 prompt_conversation_lock.go），首次使用时创建。
+	promptLockRuntime atomic.Pointer[promptConversationLockRuntime]
 	// continuousRetryReplayFactory injects bounded replay failures in tests
 	// without changing process-wide limits or TMPDIR.
 	// continuousRetryReplayFactory 在测试中注入有界回放失败，不修改进程级限制或 TMPDIR。

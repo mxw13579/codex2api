@@ -34,6 +34,9 @@ type Signal struct {
 	legacyVerdict            *Verdict
 	reviewText               string
 	highConfidenceToolOutput bool
+	// auxiliaryContextEnforcement marks a signal from an explicitly enforced
+	// auxiliary layer that passed the high-confidence gate.
+	auxiliaryContextEnforcement bool
 }
 
 const currentUserPrecheckRevision = "legacy-regex-current-user-v2"
@@ -83,8 +86,14 @@ type Decision struct {
 	Signals               []Signal      `json:"signals,omitempty"`
 	Errors                []string      `json:"errors,omitempty"`
 	ReviewText            string        `json:"-"`
-	legacyVerdict         Verdict
-	deferredAudit         *DeferredAudit
+	// SyncInspectedOrigins records the source layers whose non-empty text the
+	// synchronous detectors were given under a layer mode other than off. Layers
+	// resolved to off, segments moved to the deferred shadow audit and segments
+	// dropped by the performance budget are absent. It is in-memory evidence for
+	// this request only and is never serialized or persisted.
+	SyncInspectedOrigins GuardOriginSet `json:"-"`
+	legacyVerdict        Verdict
+	deferredAudit        *DeferredAudit
 }
 
 // DeferredAudit is an immutable snapshot of auxiliary shadow-only content
@@ -156,6 +165,9 @@ type DetectionContext struct {
 	Guard      GuardConfig
 	Profile    GuardProfile
 	GlobalMode string
+	// detection 是 Evaluate 为本请求一次性解析的检测引擎与配置摘要；为 nil 时
+	// （例如直接构造的上下文）按 Config 现算。
+	detection *guardDetectionArtifacts
 }
 
 func (d DetectionContext) LayerMode(origin SegmentOrigin) string {
@@ -200,15 +212,24 @@ func NewGuardPipeline(detectors ...Detector) *Pipeline {
 }
 
 func (p *Pipeline) Evaluate(ctx context.Context, request GuardRequest) Decision {
-	request.Config = NormalizeConfig(request.Config)
-	guard := NormalizeGuardConfig(request.Config.Advanced.Guard)
+	// 配置快照的未修改副本直接复用发布时的预计算产物；其他配置照旧规范化。
+	var prepared *preparedConfig
+	request.Config, prepared = normalizeConfigWithPrepared(request.Config)
+	guard := request.Config.Advanced.Guard // NormalizeConfig 的不动点已包含规范化的 Guard。
+	detection := resolveGuardDetectionArtifactsWith(request.Config, prepared)
+	priorityScanner := builtinDecodedSafetyPriorityScanner()
+	if detection.err == nil && detection.engine != nil {
+		// 优先级扫描器只由规则集构成，与 Enabled/Mode 无关，检测引擎与按配置
+		// 模式编译的引擎在这里完全等价。
+		priorityScanner = decodedSafetyPriorityScannerForEngine(detection.engine)
+	}
 	request.Envelope = applyGuardPerformanceBudgetWithScanner(
 		request.Envelope,
 		guard.Performance,
 		request.Config.MaxTextLength,
-		decodedSafetyPriorityScannerForConfig(request.Config),
+		priorityScanner,
 	)
-	globalMode := resolveGuardGlobalMode(request.Config)
+	globalMode := resolveGuardGlobalModeNormalized(request.Config, guard)
 	trustedOverride := request.TrustedProfile && guard.AllowTrustedOverrides
 	if trustedOverride && request.Config.Enabled {
 		if override, ok := validGuardModeOverride(request.ModeOverride); ok && override != GuardModeInherit {
@@ -228,7 +249,7 @@ func (p *Pipeline) Evaluate(ctx context.Context, request GuardRequest) Decision 
 			profile = BuiltinGuardProfile(override)
 		}
 	}
-	detectionContext := DetectionContext{Config: request.Config, Guard: guard, Profile: profile, GlobalMode: globalMode}
+	detectionContext := DetectionContext{Config: request.Config, Guard: guard, Profile: profile, GlobalMode: globalMode, detection: detection}
 	if globalMode == GuardModeOff {
 		decision := Decision{
 			Enabled:              false,
@@ -250,6 +271,7 @@ func (p *Pipeline) Evaluate(ctx context.Context, request GuardRequest) Decision 
 	}
 	request.Envelope = syncEnvelope
 	decision := p.evaluateResolved(ctx, request, detectionContext)
+	decision.SyncInspectedOrigins = synchronouslyInspectedOrigins(request.Envelope, detectionContext)
 	decision.ApplicationPromptKind = applicationPromptKind
 	decision.ApprovalReviewModelUntrusted = untrustedApprovalModel
 	decision.Truncated = request.Envelope.Truncated
@@ -323,6 +345,7 @@ func (p *Pipeline) EvaluateDeferred(ctx context.Context, audit DeferredAudit) De
 	}
 	audit.request.Envelope = audit.envelope
 	decision := p.evaluateResolved(ctx, audit.request, audit.detectionContext)
+	decision.SyncInspectedOrigins = synchronouslyInspectedOrigins(audit.envelope, audit.detectionContext)
 	decision.Truncated = audit.envelope.Truncated
 	decision.CurrentUserTruncated = audit.envelope.CurrentUserTruncated
 	decision.AuxiliaryTruncated = audit.envelope.AuxiliaryTruncated
@@ -1193,11 +1216,6 @@ func legacyRegexDetectionConfig(cfg Config) Config {
 	return NormalizeConfig(cfg)
 }
 
-func currentUserPrecheckConfigDigest(cfg Config) [sha256.Size]byte {
-	cfg = legacyRegexDetectionConfig(cfg)
-	return sha256.Sum256([]byte(engineCacheKey(cfg)))
-}
-
 func prepareCurrentUserPrecheck(envelope RequestEnvelope, detectionContext DetectionContext) RequestEnvelope {
 	exactText := strings.TrimSpace(envelope.currentUserExactText)
 	envelope.currentUserExactText = ""
@@ -1208,8 +1226,8 @@ func prepareCurrentUserPrecheck(envelope RequestEnvelope, detectionContext Detec
 	if !ok {
 		return envelope
 	}
-	cfg := legacyRegexDetectionConfig(detectionContext.Config)
-	engine, err := engineForConfig(cfg)
+	detection := detectionContext.detectionArtifacts()
+	engine, err := detection.engine, detection.err
 	if err != nil || engine == nil {
 		return envelope
 	}
@@ -1235,7 +1253,7 @@ func prepareCurrentUserPrecheck(envelope RequestEnvelope, detectionContext Detec
 	verdict.Matched = append([]Match(nil), verdict.Matched...)
 	envelope.currentUserPrecheck = &currentUserPrecheck{
 		Revision:       currentUserPrecheckRevision,
-		ConfigDigest:   currentUserPrecheckConfigDigest(cfg),
+		ConfigDigest:   detection.digest,
 		ContentDigest:  contentDigest,
 		Origin:         origin,
 		Verdict:        verdict,
@@ -1277,7 +1295,7 @@ func validCurrentUserPrecheck(envelope RequestEnvelope, detectionContext Detecti
 	if precheck == nil || precheck.Revision != currentUserPrecheckRevision {
 		return nil, false
 	}
-	if precheck.ConfigDigest != currentUserPrecheckConfigDigest(detectionContext.Config) {
+	if precheck.ConfigDigest != detectionContext.detectionArtifacts().digest {
 		return nil, false
 	}
 	return precheck, true
@@ -1320,8 +1338,7 @@ func legacySignalFromVerdict(verdict Verdict, origin SegmentOrigin, layerMode st
 }
 
 func (d LegacyRegexDetector) Detect(_ context.Context, envelope RequestEnvelope, detectionContext DetectionContext) ([]Signal, error) {
-	cfg := legacyRegexDetectionConfig(detectionContext.Config)
-	engine, err := engineForConfig(cfg)
+	engine, err := detectionContext.detectionArtifacts().engineOrError()
 	if err != nil {
 		// Preserve the legacy detector behavior: InspectText represented an engine
 		// construction error as a clean verdict with Reason populated, which did
@@ -1342,15 +1359,27 @@ func (d LegacyRegexDetector) Detect(_ context.Context, envelope RequestEnvelope,
 		if layerMode == GuardModeOff {
 			continue
 		}
+		// An explicitly enforced auxiliary layer scores only text that is not
+		// a recognized official client template; shadow layers keep scanning the
+		// complete segment exactly as before.
+		scanText, auxiliaryEnforcing, skip := auxiliaryEnforcementScanText(aggregate, layerMode)
+		if skip {
+			continue
+		}
 		maxScanBytes := detectionContext.Guard.Performance.MaxAuxiliaryBytes
 		if aggregate.Origin == OriginCurrentUser || aggregate.Origin == OriginApplicationCandidate {
 			maxScanBytes = detectionContext.Guard.Performance.MaxCurrentUserBytes
 		}
-		verdict := cache.inspectWithBudget(engine, aggregate.Text, detectionContext.Guard.Performance, maxScanBytes, aggregate.Truncated)
+		verdict := cache.inspectWithBudget(engine, scanText, detectionContext.Guard.Performance, maxScanBytes, aggregate.Truncated)
 		if len(verdict.Matched) == 0 {
 			continue
 		}
-		signal := legacySignalFromVerdict(verdict, aggregate.Origin, layerMode, legacySignalCorrelation(aggregate.Text, verdict.Matched), "")
+		signal := legacySignalFromVerdict(verdict, aggregate.Origin, layerMode, legacySignalCorrelation(scanText, verdict.Matched), "")
+		if auxiliaryEnforcing {
+			// The exact scored evidence is what review and audit must see for a
+			// context block, not unrelated current-user text.
+			signal.reviewText = safeUTF8Prefix(scanText, 16*1024)
+		}
 		if aggregate.Origin == OriginToolOutput && highConfidenceOperationalToolOutput(aggregate.Text, verdict) {
 			signal.highConfidenceToolOutput = true
 			signal.LayerMode = capGuardMode(GuardModeEnforce, detectionContext.GlobalMode)
@@ -1378,7 +1407,9 @@ func (d LegacyRegexDetector) Detect(_ context.Context, envelope RequestEnvelope,
 }
 
 type exactGuardSegmentCacheKey struct {
-	engine           *Engine
+	// configDigest 是引擎配置摘要（Engine.digest）。规则或检测语义变化即换摘要，
+	// 旧条目自动失效；键也不再持有引擎指针，淘汰的引擎不会被缓存条目拖住。
+	configDigest     [sha256.Size]byte
 	revision         string
 	kind             exactGuardInspectionKind
 	textHash         [sha256.Size]byte
@@ -1401,6 +1432,25 @@ type exactGuardSegmentCacheEntry struct {
 	key      exactGuardSegmentCacheKey
 	verdict  Verdict
 	cachedAt time.Time
+	bytes    int
+}
+
+// exactGuardSegmentCacheMaxBytes 是段级精确缓存所有条目估算内存的总上限；条目数
+// 上限与 TTL 来自 GuardPerformanceConfig（默认 4096 条、600 秒，最多可配置 32768 条）。
+const exactGuardSegmentCacheMaxBytes = 128 * 1024 * 1024
+
+// exactGuardSegmentCacheEntryOverhead 近似一条缓存的固定开销：键、条目结构、链表
+// 元素与映射槽位。
+const exactGuardSegmentCacheEntryOverhead = 384
+
+func exactGuardSegmentCacheEntryBytes(verdict Verdict) int {
+	size := exactGuardSegmentCacheEntryOverhead + len(verdict.Mode) + len(verdict.Action) + len(verdict.Reason) +
+		len(verdict.ReviewError) + len(verdict.ReviewModel) + len(verdict.ReviewReason) + len(verdict.ReviewEndpoint) +
+		len(verdict.ReviewRequestMode)
+	for _, match := range verdict.Matched {
+		size += 64 + len(match.Name) + len(match.Category)
+	}
+	return size
 }
 
 type exactGuardSegmentFlight struct {
@@ -1412,13 +1462,17 @@ type exactGuardSegmentFlight struct {
 // exactGuardSegmentCache is a process-wide bounded LRU. Keys contain no prompt
 // text, and values omit FullText, TextPreview, and MatchContext; request
 // evidence is rebuilt from the caller's exact current text on every cache hit.
-// The Engine identity acts as the complete normalized rule/config fingerprint,
-// so any rule or normalization update automatically misses old entries.
+// The engine configuration digest acts as the complete normalized rule/config
+// fingerprint, so any rule or normalization update automatically misses old
+// entries. Hits are a map lookup plus an LRU move (O(1)); the cache is bounded
+// by entry count, TTL, and total estimated bytes.
 type exactGuardSegmentCache struct {
-	mu       sync.Mutex
-	entries  map[exactGuardSegmentCacheKey]*list.Element
-	lru      *list.List
-	inflight map[exactGuardSegmentCacheKey]*exactGuardSegmentFlight
+	mu         sync.Mutex
+	entries    map[exactGuardSegmentCacheKey]*list.Element
+	lru        *list.List
+	inflight   map[exactGuardSegmentCacheKey]*exactGuardSegmentFlight
+	totalBytes int
+	maxBytes   int
 }
 
 func newExactGuardSegmentCache() *exactGuardSegmentCache {
@@ -1426,6 +1480,15 @@ func newExactGuardSegmentCache() *exactGuardSegmentCache {
 		entries:  make(map[exactGuardSegmentCacheKey]*list.Element),
 		lru:      list.New(),
 		inflight: make(map[exactGuardSegmentCacheKey]*exactGuardSegmentFlight),
+		maxBytes: exactGuardSegmentCacheMaxBytes,
+	}
+}
+
+// evictOverflowLocked trims least-recently-used entries until both the entry
+// and byte limits hold. The caller must hold c.mu.
+func (c *exactGuardSegmentCache) evictOverflowLocked(maxEntries int) {
+	for c.lru.Len() > 0 && (c.lru.Len() > maxEntries || (c.maxBytes > 0 && c.totalBytes > c.maxBytes)) {
+		c.removeElement(c.lru.Back())
 	}
 }
 
@@ -1516,7 +1579,7 @@ func (c *exactGuardSegmentCache) inspectComputed(
 		return compute()
 	}
 	key := exactGuardSegmentCacheKey{
-		engine:           engine,
+		configDigest:     engine.digest,
 		revision:         revision,
 		kind:             kind,
 		textHash:         textHash,
@@ -1528,15 +1591,14 @@ func (c *exactGuardSegmentCache) inspectComputed(
 	}
 	now := time.Now()
 	c.mu.Lock()
-	for c.lru.Len() > performance.ExactSegmentCacheEntries {
-		c.removeElement(c.lru.Back())
-	}
+	c.evictOverflowLocked(performance.ExactSegmentCacheEntries)
 	if element, ok := c.entries[key]; ok {
 		entry := element.Value.(*exactGuardSegmentCacheEntry)
 		if now.Sub(entry.cachedAt) < time.Duration(performance.ExactSegmentCacheTTLSeconds)*time.Second {
 			c.lru.MoveToFront(element)
 			cachedVerdict := entry.verdict
 			c.mu.Unlock()
+			recordExactGuardSegmentCacheLookup(true)
 			// Evidence reconstruction can perform bounded normalization and regex
 			// work. Never hold the process-wide LRU lock while doing that work, or
 			// concurrent cache hits would serialize and recreate a latency queue.
@@ -1547,6 +1609,9 @@ func (c *exactGuardSegmentCache) inspectComputed(
 	if flight, ok := c.inflight[key]; ok {
 		done := flight.done
 		c.mu.Unlock()
+		// Joining an in-flight scan of the same segment avoids a second scan,
+		// so it counts as a hit.
+		recordExactGuardSegmentCacheLookup(true)
 		<-done
 		if flight.panicValue != nil {
 			panic(flight.panicValue)
@@ -1556,6 +1621,7 @@ func (c *exactGuardSegmentCache) inspectComputed(
 	flight := &exactGuardSegmentFlight{done: make(chan struct{})}
 	c.inflight[key] = flight
 	c.mu.Unlock()
+	recordExactGuardSegmentCacheLookup(false)
 
 	var verdict Verdict
 	func() {
@@ -1580,12 +1646,16 @@ func (c *exactGuardSegmentCache) inspectComputed(
 		key:      key,
 		verdict:  cachedVerdict,
 		cachedAt: time.Now(),
+		bytes:    exactGuardSegmentCacheEntryBytes(cachedVerdict),
+	}
+	if existing, ok := c.entries[key]; ok {
+		// A concurrent expired-entry refresh may have re-inserted the same key.
+		c.removeElement(existing)
 	}
 	element := c.lru.PushFront(entry)
 	c.entries[key] = element
-	for c.lru.Len() > performance.ExactSegmentCacheEntries {
-		c.removeElement(c.lru.Back())
-	}
+	c.totalBytes += entry.bytes
+	c.evictOverflowLocked(performance.ExactSegmentCacheEntries)
 	close(flight.done)
 	c.mu.Unlock()
 	return verdict
@@ -1610,7 +1680,13 @@ func (c *exactGuardSegmentCache) removeElement(element *list.Element) {
 	}
 	entry, _ := element.Value.(*exactGuardSegmentCacheEntry)
 	if entry != nil {
-		delete(c.entries, entry.key)
+		if current, ok := c.entries[entry.key]; ok && current == element {
+			delete(c.entries, entry.key)
+		}
+		c.totalBytes -= entry.bytes
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
 	}
 	c.lru.Remove(element)
 }
@@ -1892,14 +1968,19 @@ func (DefaultGuardPolicy) Decide(request GuardRequest, detectionContext Detectio
 	for index := range decision.Signals {
 		signal := &decision.Signals[index]
 		compatibilityBlock := signal.Origin == OriginToolOutput && signal.highConfidenceToolOutput
-		if !guardOriginCanEnforce(signal.Origin) && !compatibilityBlock && (signal.LayerMode == GuardModeEnforce || signal.LayerMode == GuardModeWarn) {
+		if !guardOriginCanEnforce(detectionContext.Guard, signal.Origin) && !compatibilityBlock && (signal.LayerMode == GuardModeEnforce || signal.LayerMode == GuardModeWarn) {
 			// Defense in depth for custom detectors/policies that construct signals
 			// directly instead of using DetectionContext.LayerMode. Auxiliary
-			// provenance normally remains audit-only. The narrowly qualified composite
-			// tool-output signal is an upstream-compatibility boundary: it may stop the
+			// provenance remains audit-only unless the administrator explicitly
+			// enforces that layer. The narrowly qualified composite tool-output
+			// signal is an upstream-compatibility boundary: it may stop the
 			// request, but it is never terminal evidence and never creates a strike.
 			signal.LayerMode = GuardModeShadow
 		}
+		// Explicitly enforced auxiliary layers must clear a strict-rule
+		// threshold, and Cyber-Only (when enabled) restricts every enforcing
+		// signal to cyber evidence. Both cap a failing signal to shadow.
+		applyGuardEnforcementGates(signal, compatibilityBlock, request.Config, detectionContext.Guard)
 		if actionRank(signal.SuggestedAction) > actionRank(decision.WouldAction) {
 			decision.WouldAction = signal.SuggestedAction
 		}
@@ -1964,6 +2045,8 @@ func (DefaultGuardPolicy) Decide(request GuardRequest, detectionContext Detectio
 	switch {
 	case decision.Terminal:
 		decision.ReasonCode = "terminal_policy_match"
+	case decision.Action == ActionBlock && selectedEnforcement != nil && selectedEnforcement.auxiliaryContextEnforcement:
+		decision.ReasonCode = ReasonCodePromptContextBlocked
 	case decision.Action == ActionBlock:
 		decision.ReasonCode = "prompt_policy_match"
 	case decision.Action == ActionWarn:

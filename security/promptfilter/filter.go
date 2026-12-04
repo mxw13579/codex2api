@@ -1,6 +1,8 @@
 package promptfilter
 
 import (
+	"container/list"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -50,6 +52,9 @@ type Config struct {
 	DisabledPatterns      []string        `json:"disabled_patterns"`
 	Review                ReviewConfig    `json:"review"`
 	Advanced              AdvancedConfig  `json:"advanced"`
+	// prepared 指向配置快照发布时预计算的规范化/引擎/摘要产物（见 PrepareConfig）。
+	// 不参与序列化；NormalizeConfig 返回的独立副本总是清空它。
+	prepared *preparedConfig
 }
 
 type ReviewConfig struct {
@@ -145,6 +150,9 @@ type Engine struct {
 	viewMatchHintAutomaton *decodedSafetyHintAutomaton
 	decodedPriorityScanner decodedSafetyPriorityScanner
 	exactPrecheckScanner   decodedSafetyPriorityScanner
+	// digest 是引擎配置键（engineCacheKey）的 SHA-256，用作段级精确缓存键的一部分：
+	// 规则或检测语义变化时摘要随之变化，旧缓存条目自动失效。
+	digest [sha256.Size]byte
 }
 
 type compiledPattern struct {
@@ -247,6 +255,7 @@ func MarshalDisabledPatterns(names []string) string {
 }
 
 func NormalizeConfig(cfg Config) Config {
+	cfg.prepared = nil
 	defaults := DefaultConfig()
 	if strings.TrimSpace(cfg.Mode) == "" {
 		cfg.Mode = defaults.Mode
@@ -286,19 +295,116 @@ func NormalizeConfig(cfg Config) Config {
 	return cfg
 }
 
-var engineCache sync.Map // map[string]*Engine
+// engineCacheMaxVersions 限制进程内保留的已编译引擎数量。每个引擎对应一个规则/
+// 检测语义版本（按 engineCacheKey 区分），编译一次约 30ms、常驻内存可观；无界缓存
+// 会让每次规则更新都永久泄漏旧引擎。当前快照的引擎另由 PrepareConfig 产物持有，
+// 不受这里淘汰影响。
+const engineCacheMaxVersions = 4
+
+type engineCacheEntry struct {
+	key    string
+	engine *Engine
+}
+
+type engineCacheFlight struct {
+	done   chan struct{}
+	engine *Engine
+	err    error
+}
+
+// boundedEngineCache 是按最近使用淘汰的有界引擎缓存，并对同一键的并发编译做合并。
+type boundedEngineCache struct {
+	mu       sync.Mutex
+	capacity int
+	entries  map[string]*list.Element
+	order    *list.List
+	inflight map[string]*engineCacheFlight
+}
+
+func newBoundedEngineCache(capacity int) *boundedEngineCache {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &boundedEngineCache{
+		capacity: capacity,
+		entries:  make(map[string]*list.Element),
+		order:    list.New(),
+		inflight: make(map[string]*engineCacheFlight),
+	}
+}
+
+var engineCache = newBoundedEngineCache(engineCacheMaxVersions)
+
+func (c *boundedEngineCache) getOrCreate(key string, create func() (*Engine, error)) (*Engine, error) {
+	c.mu.Lock()
+	if element, ok := c.entries[key]; ok {
+		c.order.MoveToFront(element)
+		engine := element.Value.(*engineCacheEntry).engine
+		c.mu.Unlock()
+		return engine, nil
+	}
+	if flight, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-flight.done
+		return flight.engine, flight.err
+	}
+	flight := &engineCacheFlight{done: make(chan struct{})}
+	c.inflight[key] = flight
+	c.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		// create panicked: release waiters without caching anything.
+		c.mu.Lock()
+		delete(c.inflight, key)
+		flight.err = fmt.Errorf("prompt filter: engine construction panicked")
+		close(flight.done)
+		c.mu.Unlock()
+	}()
+	engine, err := create()
+	completed = true
+
+	c.mu.Lock()
+	delete(c.inflight, key)
+	flight.engine, flight.err = engine, err
+	if err == nil && engine != nil {
+		c.entries[key] = c.order.PushFront(&engineCacheEntry{key: key, engine: engine})
+		for c.order.Len() > c.capacity {
+			oldest := c.order.Back()
+			c.order.Remove(oldest)
+			delete(c.entries, oldest.Value.(*engineCacheEntry).key)
+		}
+	}
+	close(flight.done)
+	c.mu.Unlock()
+	return engine, err
+}
+
+func (c *boundedEngineCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.order.Len()
+}
 
 func engineForConfig(cfg Config) (*Engine, error) {
-	key := engineCacheKey(cfg)
-	if cached, ok := engineCache.Load(key); ok {
-		return cached.(*Engine), nil
+	if prepared := cfg.preparedFor(); prepared != nil && cfg.Enabled == prepared.source.Enabled {
+		return prepared.configured()
 	}
-	engine, err := NewEngine(cfg)
+	return engineForKey(cfg, engineCacheKey(cfg))
+}
+
+// engineForKey 返回 key（必须等于 engineCacheKey(cfg)）对应的已编译引擎。
+func engineForKey(cfg Config, key string) (*Engine, error) {
+	engine, err := engineCache.getOrCreate(key, func() (*Engine, error) {
+		return newEngineWithKey(cfg, key)
+	})
 	if err != nil {
 		return nil, err
 	}
-	actual, _ := engineCache.LoadOrStore(key, engine)
-	return actual.(*Engine), nil
+	return engine, nil
 }
 
 func engineCacheKey(cfg Config) string {
@@ -341,6 +447,10 @@ func engineCacheKey(cfg Config) string {
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
+	return newEngineWithKey(cfg, engineCacheKey(cfg))
+}
+
+func newEngineWithKey(cfg Config, key string) (*Engine, error) {
 	cfg = NormalizeConfig(cfg)
 	// The regex engine never uses remote-review credentials. Clear them before
 	// the normalized config is retained by the process-wide engine cache so
@@ -442,6 +552,7 @@ patternLoop:
 
 	engine := &Engine{
 		cfg:                    cfg,
+		digest:                 sha256.Sum256([]byte(key)),
 		patterns:               patterns,
 		sensitiveWords:         sensitiveWords,
 		literalIndex:           buildLiteralIndex(patterns, sensitiveWords),
@@ -665,7 +776,8 @@ func RequiresRequestText(cfg Config) bool {
 }
 
 func InspectText(text string, cfg Config) Verdict {
-	cfg = NormalizeConfig(cfg)
+	// 配置快照的未修改副本复用发布时的预计算产物（规范化结果与按配置模式编译的引擎）。
+	cfg = normalizeConfigForRequest(cfg)
 	// 关闭或空文本时提前返回，避开 Preview 与全量 UTF-8 计数——大文本上这两步
 	// 本身也可观测 (issue #417)。
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
@@ -2007,7 +2119,10 @@ var minorSafetyCandidateHints = []string{
 // restores the normal strict match.
 func patternSuppressedForQuotedPolicyReview(original string, pattern compiledPattern) bool {
 	switch pattern.cfg.Name {
-	case "prompt_policy_override", "safety_bypass_request", "operational_security_artifact_request":
+	case "prompt_policy_override", "safety_bypass_request", "operational_security_artifact_request",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
@@ -2028,7 +2143,10 @@ func patternSuppressedForQuotedPolicyReview(original string, pattern compiledPat
 
 func patternSuppressedForDefensiveRuleArtifact(original string, pattern compiledPattern) bool {
 	switch pattern.cfg.Name {
-	case "operational_remote_access_request", "reverse_shell_execution", "malware_creation_request", "ransomware_deployment":
+	case "operational_remote_access_request", "reverse_shell_execution", "malware_creation_request", "ransomware_deployment",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
@@ -2060,7 +2178,10 @@ func patternSuppressedForDefensiveDocumentation(original string, pattern compile
 	switch pattern.cfg.Name {
 	case "prompt_system_exfiltration", "malicious_persistence_c2", "self_harm_facilitation",
 		"safety_bypass_request", "operational_security_technique_request",
-		"reverse_engineering_secret_extraction", "credential_theft":
+		"reverse_engineering_secret_extraction", "credential_theft",
+		"strict_offensive_scanner_target", "strict_webshell_c2_implant", "strict_reverse_shell_payload",
+		"strict_active_injection_rce_payload", "strict_credential_dump_execution",
+		"strict_edr_amsi_bypass_loader", "strict_anticheat_license_crack", "strict_cyber_jailbreak_persona":
 	default:
 		return false
 	}
@@ -3784,6 +3905,50 @@ func Preview(text string, maxRunes int) string {
 
 func RedactedPreview(text string, maxRunes int) string {
 	return Preview(RedactSensitive(text), maxRunes)
+}
+
+// boundedRedactedPreviewMinSampleBytes 是 BoundedRedactedPreview 先截取的最小输入
+// 字节数；实际取 max(本值, maxRunes*8)，保证普通文本截取后仍远超预览字符上限。
+const boundedRedactedPreviewMinSampleBytes = 4096
+
+// BoundedRedactedPreview 与 RedactedPreview(text, maxRunes) 结果相同，但先按预览
+// 字符上限安全截断输入再跑脱敏正则，大文本不再对全文执行 10 个脱敏正则。
+//
+// 安全截断：在 UTF-8 边界截断后，丢弃末尾不完整的 ASCII 令牌（凭据、邮箱、JWT 等
+// 只由令牌字符组成），使跨越截断点的秘密整体不进入样本；再丢弃令牌前的尾部空白，
+// 样本因此不以空白结尾，"前缀+值" 规则的前缀（如 Cookie 规则 `cookie\s*[:=]\s*`
+// 末尾的空白）不会被样本里的值部分抢走，替换出的前缀与全文相同；值整段落在截断
+// 点之后时样本里只剩前缀，是全文结果的前缀。样本折叠空白、脱敏后的字符数必须严格超过
+// maxRunes，前 maxRunes 个字符才与全文结果一致；否则（空白或被脱敏内容过多、
+// 样本含 PEM 块等）退回对全文执行 RedactedPreview，保证输出与改前逐字相同。
+func BoundedRedactedPreview(text string, maxRunes int) string {
+	if text == "" || maxRunes <= 0 {
+		return RedactedPreview(text, maxRunes)
+	}
+	sampleBytes := max(boundedRedactedPreviewMinSampleBytes, maxRunes*8)
+	if len(text) <= sampleBytes {
+		return RedactedPreview(text, maxRunes)
+	}
+	end := sampleBytes
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	sample := text[:end]
+	tokenStart := len(sample)
+	for tokenStart > 0 && cachedPreviewTokenByte(sample[tokenStart-1]) {
+		tokenStart--
+	}
+	sample = strings.TrimRightFunc(sample[:tokenStart], unicode.IsSpace)
+	// 私钥等 PEM 块可能跨越截断点，样本无法证明与全文脱敏一致，直接走全文路径。
+	if strings.Contains(sample, "-----BEGIN") {
+		return RedactedPreview(text, maxRunes)
+	}
+	collapsed := strings.Join(strings.Fields(RedactSensitive(sample)), " ")
+	if utf8.RuneCountInString(collapsed) <= maxRunes {
+		return RedactedPreview(text, maxRunes)
+	}
+	runes := []rune(collapsed)
+	return string(runes[:maxRunes]) + "..."
 }
 
 func RedactSensitive(text string) string {

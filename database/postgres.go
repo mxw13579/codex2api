@@ -207,6 +207,8 @@ type DB struct {
 	runtimeCacheScope string
 
 	promptFilterAudit *promptFilterAuditQueue
+	// 会话锁表的一次性建表守卫与解锁监听（见 prompt_conversation_lock.go）。
+	promptConversationLocks promptConversationLockState
 
 	backgroundTaskMu      sync.Mutex
 	backgroundTaskWg      sync.WaitGroup

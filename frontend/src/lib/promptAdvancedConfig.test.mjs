@@ -243,6 +243,8 @@ test('Prompt Filter consolidates advanced controls and tests all configured revi
 	  assert.ok(reviewPanel >= 0, 'missing model review panel')
 	  assert.ok(reviewTemplates >= 0, 'missing review request templates')
 	  assert.ok(expertPanel >= 0, 'missing expert settings panel')
+	  assert.ok(source.indexOf('exact_segment_cache_entries', expertPanel) > expertPanel, 'missing segment cache entries input in expert settings')
+	  assert.ok(source.indexOf('exact_segment_cache_ttl_seconds', expertPanel) > expertPanel, 'missing segment cache TTL input in expert settings')
 	  assert.ok(reviewTemplates > reviewPanel && reviewTemplates < expertPanel, 'review request templates must stay inside the model review section')
 })
 
@@ -357,4 +359,39 @@ test('adaptive model review is a single switch with an explicit low-latency safe
   assert.match(source, /\['adaptive_review', 'min_observation_hours'\], value: 1/)
   assert.match(zh.promptFilter.adaptiveReview.description, /新用户先完整复核/)
   assert.match(zh.promptFilter.adaptiveReview.defaults, /\{\{minClean\}\} 次.*\{\{hours\}\} 小时.*\{\{sample\}\}%.*\{\{forceHours\}\} 小时/)
+})
+
+test('segment cache inputs show backend defaults and session-only keys exist in every locale', () => {
+  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
+  const placeholderAfter = (fragment) => {
+    const start = source.indexOf(`updateExpertSegmentCache('${fragment}'`)
+    assert.ok(start >= 0, `missing segment cache input: ${fragment}`)
+    const input = source.lastIndexOf('<OptionalNumberInput', start)
+    return /placeholder="(\d+)"/.exec(source.slice(input, start))?.[1]
+  }
+  // Placeholders describe the backend defaults (GuardPerformanceConfig 4096 / 600);
+  // the recommended-protection preset keeps writing 32768 / 1800.
+  assert.equal(placeholderAfter('exact_segment_cache_entries'), '4096')
+  assert.equal(placeholderAfter('exact_segment_cache_ttl_seconds'), '600')
+  assert.match(source, /\['guard', 'performance', 'exact_segment_cache_entries'\], value: 32768/)
+  assert.match(source, /\['guard', 'performance', 'exact_segment_cache_ttl_seconds'\], value: 1800/)
+
+  for (const name of ['zh', 'en', 'zh-TW']) {
+    const locale = JSON.parse(readFileSync(new URL(`../locales/${name}.json`, import.meta.url), 'utf8'))
+    const { guard, help } = locale.promptFilter
+    for (const key of [
+      'segmentCacheTitle',
+      'segmentCacheDescription',
+      'segmentCacheEnabled',
+      'segmentCacheEnabledHint',
+      'segmentCacheEntries',
+      'segmentCacheEntriesHint',
+      'segmentCacheTtlSeconds',
+      'segmentCacheTtlSecondsHint',
+    ]) {
+      assert.equal(typeof guard[key], 'string', `${name}: missing promptFilter.guard.${key}`)
+    }
+    assert.equal(typeof locale.promptFilter.sessionOnlyEnforcement, 'string', `${name}: missing promptFilter.sessionOnlyEnforcement`)
+    assert.equal(typeof help.sessionOnlyEnforcement, 'string', `${name}: missing promptFilter.help.sessionOnlyEnforcement`)
+  }
 })

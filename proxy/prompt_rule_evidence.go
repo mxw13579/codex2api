@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -38,6 +39,15 @@ type promptRuleLearningEvidence struct {
 	ReviewError     string
 	Matches         []promptfilter.Match
 	Envelope        promptfilter.RequestEnvelope
+	// SyncInspectedOrigins is the set of source layers the synchronous local
+	// evaluation actually scanned (Decision.SyncInspectedOrigins). It lives only
+	// in this in-memory snapshot and is never persisted.
+	SyncInspectedOrigins promptfilter.GuardOriginSet
+	// DeferredAudit holds the shadow-only auxiliary audit snapshot when
+	// AsyncShadowAuxiliaryEnabled moved auxiliary segments off the synchronous
+	// path. Only evaluated on the rare upstream-CYB error path so shadow tool
+	// rounds report truthful local_detected / confirmed_miss comparisons.
+	DeferredAudit *promptfilter.DeferredAudit
 }
 
 const (
@@ -129,6 +139,11 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 	if evaluation.Envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		provider = string(evaluation.Envelope.ModelFamily)
 	}
+	var deferredAudit *promptfilter.DeferredAudit
+	if audit, ok := evaluation.Decision.DeferredAudit(); ok {
+		auditCopy := audit
+		deferredAudit = &auditCopy
+	}
 	c.Set(promptRuleLearningEvidenceContextKey, promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationCompleted,
 		Text:            text,
@@ -153,6 +168,9 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 		ReviewError:     evaluation.Verdict.ReviewError,
 		Matches:         append([]promptfilter.Match(nil), evaluation.Verdict.Matched...),
 		Envelope:        evaluation.Envelope,
+
+		SyncInspectedOrigins: evaluation.Decision.SyncInspectedOrigins,
+		DeferredAudit:        deferredAudit,
 	})
 }
 
@@ -163,6 +181,7 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	requestCorrelationID := ensurePromptPolicyRequestCorrelationID(c)
 	incidentID := uuid.NewString()
 	captured, available := h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
+	captured = resolvePromptPolicyDeferredEvidence(promptGuardRequestContext(c), captured, available)
 	if endpoint == "" {
 		endpoint = captured.Endpoint
 	}
@@ -190,24 +209,23 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	}
 	preview := promptfilter.RedactedPreview(captured.Text, 2000)
 	checkText := promptfilter.RedactedPreview(captured.Text, promptFilterFullTextMaxRunes)
-	learningSourceText := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
-	if learningSourceText == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" && len(captured.Envelope.Segments) == 0 {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
+	learningSourceText := promptPolicyLearningSourceText(captured)
 	learningPrompt := promptPolicyRedactedLearningText(learningSourceText, promptPolicyLearningPromptRunes, promptPolicyLearningPromptBytes)
-	learningContext, learningContextText := promptPolicyLearningContext(captured.Envelope)
-	evidenceQuality := promptPolicyEvidenceQualityInsufficient
-	fingerprintText := learningSourceText
-	if fingerprintText != "" {
-		evidenceQuality = promptPolicyEvidenceQualityComplete
-	} else if strings.TrimSpace(learningContextText) != "" {
-		evidenceQuality = promptPolicyEvidenceQualityContextOnly
-		fingerprintText = learningContextText
+	// Off-mode tool/history layers were skipped during extraction. A turn with
+	// current-user text is fingerprinted from that text alone, so the hot path
+	// keeps the evaluated envelope; only this rare upstream-CYB path re-extracts
+	// (at most once per request) to keep the skipped tool/history context in the
+	// learning evidence. The fingerprint below still comes from captured.
+	learningEnvelope := captured.Envelope
+	if available && promptPolicyEvidenceLayersSkipped(captured.Envelope) {
+		if envelope, rebuilt := h.promptPolicyFullEvidenceEnvelope(c, endpoint, model, captured.Envelope.Transport); rebuilt {
+			learningEnvelope = envelope
+		}
 	}
-	fingerprint := promptfilter.PromptEvidenceFingerprint(fingerprintText)
+	learningContext, _ := promptPolicyLearningContext(learningEnvelope)
+	// The incident fingerprint, the first-hit fingerprint cooldown and the
+	// pre-forwarding cooldown check all derive from this one selection rule.
+	fingerprint, evidenceQuality := promptPolicyEvidenceFingerprintAndQuality(captured)
 	if fingerprint == "" {
 		// Evidence without any extractable request text belongs to one operational
 		// quarantine bucket. Using the request correlation ID here created one
@@ -335,6 +353,51 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	return incidentID, accepted
 }
 
+// resolvePromptPolicyDeferredEvidence evaluates deferred shadow auxiliary
+// segments on the rare upstream-CYB error path when the request carried no
+// current-user prompt. This keeps async shadow mode off the latency-sensitive
+// hot path while producing truthful local_detected / confirmed_miss comparisons
+// for pure tool turns instead of mislabeling them evidence_unavailable.
+func resolvePromptPolicyDeferredEvidence(ctx context.Context, captured promptRuleLearningEvidence, promptAvailable bool) promptRuleLearningEvidence {
+	if captured.EvaluationState != database.PromptPolicyEvaluationCompleted || promptAvailable || captured.DeferredAudit == nil {
+		return captured
+	}
+	deferred := defaultPromptGuardPipeline.EvaluateDeferred(ctx, *captured.DeferredAudit)
+	captured.DeferredAudit = nil
+	captured.SyncInspectedOrigins |= deferred.SyncInspectedOrigins
+	if deferred.AuditScore > captured.AuditScore {
+		captured.AuditScore = deferred.AuditScore
+	}
+	if deferred.AuditRawScore > captured.AuditRawScore {
+		captured.AuditRawScore = deferred.AuditRawScore
+	}
+	deferredMatches := deferred.LegacyVerdict().Matched
+	if len(deferredMatches) > 0 {
+		seen := make(map[string]struct{}, len(captured.Matches)+len(deferredMatches))
+		for _, match := range captured.Matches {
+			seen[match.Name+"\x00"+match.Category] = struct{}{}
+		}
+		for _, match := range deferredMatches {
+			key := match.Name + "\x00" + match.Category
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			captured.Matches = append(captured.Matches, match)
+		}
+	}
+	if captured.PrimaryOrigin == "" && deferred.PrimaryOrigin != "" {
+		captured.PrimaryOrigin = string(deferred.PrimaryOrigin)
+	}
+	if captured.ReasonCode == "" && deferred.ReasonCode != "" {
+		captured.ReasonCode = deferred.ReasonCode
+		if captured.Reason == "" {
+			captured.Reason = deferred.Reason
+		}
+	}
+	return captured
+}
+
 func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvailable bool) string {
 	if captured.EvaluationState == database.PromptPolicyEvaluationLegacyUnknown {
 		return database.PromptPolicyComparisonLegacyUnknown
@@ -345,16 +408,189 @@ func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvai
 	if promptPolicyLocalOutcome(captured) != database.PromptPolicyOutcomeNoHit {
 		return database.PromptPolicyComparisonLocalDetected
 	}
-	if !promptAvailable {
+	// A completed evaluation of a turn without current-user text (such as a
+	// pure function_call_output round) is a real miss only when it synchronously
+	// scanned the tool/history text the turn carried. Text in a layer that was
+	// off or deferred to the async shadow audit was never checked before
+	// forwarding, so such a turn keeps the evidence_unavailable classification.
+	if !promptAvailable && !promptPolicyInspectedAuxiliaryText(captured) {
 		return database.PromptPolicyComparisonEvidenceUnavailable
 	}
 	return database.PromptPolicyComparisonConfirmedMiss
 }
 
+// promptPolicyInspectedAuxiliaryText reports whether the captured envelope
+// carries non-empty tool-argument, tool-output, or history text in a layer the
+// synchronous local evaluation scanned.
+func promptPolicyInspectedAuxiliaryText(captured promptRuleLearningEvidence) bool {
+	inspected := captured.SyncInspectedOrigins
+	for _, segment := range captured.Envelope.Segments {
+		switch segment.Origin {
+		case promptfilter.OriginToolArguments, promptfilter.OriginToolOutput, promptfilter.OriginHistory:
+			if inspected.Has(segment.Origin) && strings.TrimSpace(segment.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// promptPolicyEnvelopeHasAuxiliaryText reports whether the envelope carries
+// non-empty tool-argument, tool-output, or history text.
+func promptPolicyEnvelopeHasAuxiliaryText(envelope promptfilter.RequestEnvelope) bool {
+	for _, segment := range envelope.Segments {
+		switch segment.Origin {
+		case promptfilter.OriginToolArguments, promptfilter.OriginToolOutput, promptfilter.OriginHistory:
+			if strings.TrimSpace(segment.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// promptPolicyLearningSourceText selects the direct prompt text of an
+// upstream-CYB sample: current-user text, then an application candidate, then
+// the captured text of an envelope without segments.
+func promptPolicyLearningSourceText(captured promptRuleLearningEvidence) string {
+	text := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
+	if text == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
+		text = strings.TrimSpace(captured.Text)
+	}
+	if text == "" && len(captured.Envelope.Segments) == 0 {
+		text = strings.TrimSpace(captured.Text)
+	}
+	return text
+}
+
+// promptPolicyEvidenceFingerprintAndQuality is the single fingerprint rule for
+// upstream-CYB evidence. It fingerprints the direct prompt when there is one;
+// otherwise the client-supplied tool-call arguments and tool output (a pure
+// function_call_output round identifies itself by its own tool text); otherwise
+// the eligible learning context. It returns an empty fingerprint when nothing
+// is extractable, i.e. when the incident belongs to the shared
+// cyber-insufficient bucket, which must never be cooled.
+func promptPolicyEvidenceFingerprintAndQuality(captured promptRuleLearningEvidence) (string, string) {
+	if text := promptPolicyLearningSourceText(captured); text != "" {
+		return promptfilter.PromptEvidenceFingerprint(text), promptPolicyEvidenceQualityComplete
+	}
+	if toolText := promptPolicyAuxiliaryFingerprintText(captured.Envelope); toolText != "" {
+		return promptfilter.PromptEvidenceFingerprint(toolText), promptPolicyEvidenceQualityContextOnly
+	}
+	if _, contextText := promptPolicyLearningContext(captured.Envelope); strings.TrimSpace(contextText) != "" {
+		return promptfilter.PromptEvidenceFingerprint(contextText), promptPolicyEvidenceQualityContextOnly
+	}
+	return "", promptPolicyEvidenceQualityInsufficient
+}
+
+// promptPolicyEvidenceFingerprintFor returns the fingerprint chosen by
+// promptPolicyEvidenceFingerprintAndQuality. The incident's prompt_fingerprint,
+// writing a first-hit fingerprint cooldown and checking one before forwarding
+// all go through that rule, so the three can never disagree.
+func promptPolicyEvidenceFingerprintFor(captured promptRuleLearningEvidence) string {
+	fingerprint, _ := promptPolicyEvidenceFingerprintAndQuality(captured)
+	return fingerprint
+}
+
+// promptPolicyAuxiliaryFingerprintText returns the redacted, bounded tool-call
+// argument and tool-output text used to fingerprint a turn without a direct
+// prompt. Server-injected template segments are excluded, matching the
+// learning-context eligibility rule.
+func promptPolicyAuxiliaryFingerprintText(envelope promptfilter.RequestEnvelope) string {
+	parts := make([]string, 0, 4)
+	remainingBytes := promptPolicyLearningPromptBytes
+	for _, segment := range envelope.Segments {
+		if remainingBytes <= 0 {
+			break
+		}
+		if segment.Origin != promptfilter.OriginToolArguments && segment.Origin != promptfilter.OriginToolOutput {
+			continue
+		}
+		if segment.Trust == promptfilter.SegmentTrustServerInjected || strings.TrimSpace(segment.Text) == "" {
+			continue
+		}
+		text := promptPolicyRedactedLearningText(segment.Text, promptPolicyLearningPromptRunes, remainingBytes)
+		if text == "" {
+			continue
+		}
+		remainingBytes -= len(text)
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// promptPolicyEvidenceAuxiliaryOrigins are the auxiliary layers upstream-CYB
+// evidence reads besides the current-user prompt: tool_arguments and
+// tool_output fingerprint a turn without a direct prompt, and together with
+// linked history they form the learning context. Skipping any other off layer
+// (attachment_refs, ...) during extraction never triggers a re-extraction.
+var promptPolicyEvidenceAuxiliaryOrigins = promptfilter.GuardOriginSet(0).
+	With(promptfilter.OriginToolArguments).
+	With(promptfilter.OriginToolOutput).
+	With(promptfilter.OriginHistory)
+
+// promptPolicyEvidenceLayersSkipped reports whether extraction skipped
+// non-empty content of an evidence layer because that layer was off.
+func promptPolicyEvidenceLayersSkipped(envelope promptfilter.RequestEnvelope) bool {
+	return envelope.SkippedOffOrigins&promptPolicyEvidenceAuxiliaryOrigins != 0
+}
+
+// promptPolicyFullEvidenceEnvelope re-extracts every layer of the request body
+// for upstream-CYB evidence. The result is cached in the request-local
+// security state, keyed by the body buffer, so a request (or WebSocket frame,
+// whose state is reset per frame) re-extracts at most once, and the
+// post-evaluation fingerprint cooldown check, the first-hit cooldown record and
+// the incident all read the same envelope and therefore the same fingerprint.
+func (h *Handler) promptPolicyFullEvidenceEnvelope(c *gin.Context, endpoint, model string, transport promptfilter.Transport) (promptfilter.RequestEnvelope, bool) {
+	if h == nil || h.store == nil || c == nil {
+		return promptfilter.RequestEnvelope{}, false
+	}
+	body := ingressRequestBody(c, nil)
+	if len(body) == 0 {
+		if rawBody, hasRaw := c.Get("raw_body"); hasRaw {
+			body, _ = rawBody.([]byte)
+		}
+	}
+	if len(body) == 0 {
+		return promptfilter.RequestEnvelope{}, false
+	}
+	state := promptRequestSecurityState(c)
+	if state != nil && state.evidenceEnvelopeReady && sameRequestBodyBuffer(state.evidenceEnvelopeBody, body) {
+		return state.evidenceEnvelope, true
+	}
+	cfg := h.promptFilterConfigForRequest(c)
+	if transport == "" {
+		transport = promptfilter.TransportHTTP
+	}
+	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
+		body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
+	)
+	if state != nil {
+		state.evidenceEnvelopeBody = body
+		state.evidenceEnvelope = envelope
+		state.evidenceEnvelopeReady = true
+		state.evidenceEnvelopeRebuilds++
+	}
+	return envelope, true
+}
+
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	if raw, exists := c.Get(promptRuleLearningEvidenceContextKey); exists {
 		if captured, ok := raw.(promptRuleLearningEvidence); ok {
-			return captured, strings.TrimSpace(captured.Text) != ""
+			available := strings.TrimSpace(captured.Text) != ""
+			// Off-mode auxiliary layers are skipped during envelope extraction. A
+			// turn without current-user text is fingerprinted from its tool text, so
+			// when an upstream CYB (or the fingerprint cooldown check) lands on such
+			// a turn and extraction actually skipped tool or history content,
+			// re-extract it once per request so the fingerprint and learning
+			// context stay intact. With these layers on (production layers) the
+			// evaluated envelope is used as is.
+			if !available && promptPolicyEvidenceLayersSkipped(captured.Envelope) {
+				if envelope, rebuilt := h.promptPolicyFullEvidenceEnvelope(c, endpoint, model, captured.Envelope.Transport); rebuilt {
+					captured.Envelope = envelope
+				}
+			}
+			return captured, available
 		}
 	}
 	return h.capturePromptRuleLearningEvidenceOnUpstreamFailure(c, endpoint, model)
@@ -362,7 +598,9 @@ func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, e
 
 // capturePromptRuleLearningEvidenceOnUpstreamFailure is a rare-path fallback
 // used only after CY when local evaluation did not run. It extracts and redacts
-// the prompt without assigning a synthetic allow score.
+// the prompt without assigning a synthetic allow score. A turn without
+// current-user text keeps its tool/history envelope as learning context, but
+// still reports the prompt as unavailable.
 func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	fallback := promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationUnavailable,
@@ -372,9 +610,13 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	if h == nil || h.store == nil || c == nil {
 		return fallback, false
 	}
-	raw, exists := c.Get("raw_body")
-	body, ok := raw.([]byte)
-	if !exists || !ok || len(body) == 0 {
+	body := ingressRequestBody(c, nil)
+	if len(body) == 0 {
+		if raw, exists := c.Get("raw_body"); exists {
+			body, _ = raw.([]byte)
+		}
+	}
+	if len(body) == 0 {
 		return fallback, false
 	}
 	cfg := h.promptFilterConfigForRequest(c)
@@ -382,7 +624,7 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 		body, endpoint, model, model, promptfilter.TransportHTTP, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
 	)
 	text := strings.TrimSpace(envelopeCurrentUserText(envelope))
-	if text == "" {
+	if text == "" && !promptPolicyEnvelopeHasAuxiliaryText(envelope) {
 		return fallback, false
 	}
 	fallback.EvaluationState = database.PromptPolicyEvaluationNotRun
@@ -396,7 +638,7 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	if envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		fallback.Provider = string(envelope.ModelFamily)
 	}
-	return fallback, true
+	return fallback, text != ""
 }
 
 func promptPolicyLearningContext(envelope promptfilter.RequestEnvelope) ([]promptPolicyLearningContextSegment, string) {

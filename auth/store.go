@@ -9610,6 +9610,8 @@ func (s *Store) SetPromptFilterConfig(cfg promptfilter.Config) {
 			advancedRaw = merged
 		}
 	}
+	// 快照发布时一次性预计算规范化结果、检测引擎与配置摘要，请求热路径直接复用。
+	normalized = promptfilter.PrepareConfig(normalized)
 	s.promptFilterConfig.Store(promptFilterConfigState{Config: normalized, AdvancedRaw: advancedRaw})
 }
 
@@ -9625,6 +9627,7 @@ func (s *Store) SetPromptFilterConfigWithAdvancedRaw(cfg promptfilter.Config, ra
 	if err != nil {
 		return err
 	}
+	normalized = promptfilter.PrepareConfig(normalized)
 	s.promptFilterConfig.Store(promptFilterConfigState{Config: normalized, AdvancedRaw: advancedRaw})
 	return nil
 }

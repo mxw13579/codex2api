@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -79,6 +78,7 @@ func TestExplicitUpstreamCYBLocksOnlyTheSignedConversation(t *testing.T) {
 	if !verified || !ok {
 		t.Fatal("signed session identity was not available for conversation lock")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	lock, err := db.GetActivePromptConversationLock(t.Context(), lockIdentity.LockKey)
 	if err != nil || lock.TriggerCount != 1 || lock.DecisionID != metadata.DecisionID {
 		t.Fatalf("active lock = %#v err=%v", lock, err)
@@ -155,6 +155,7 @@ func TestContinuousRetryCatchAllRetainsCYBLockAndUserCooldown(t *testing.T) {
 	if !verified || !ok {
 		t.Fatal("signed session identity was not available")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if lock, err := db.GetActivePromptConversationLock(t.Context(), lockIdentity.LockKey); err != nil || lock.NewAPIUserID != "42" {
 		t.Fatalf("catch-all CYB conversation lock = %#v err=%v", lock, err)
 	}
@@ -239,6 +240,7 @@ func TestUpstreamCYBCoolsVerifiedUserWithoutSessionFingerprint(t *testing.T) {
 	if !delegated || metadata.ConversationLocked {
 		t.Fatalf("CYB without session response metadata = %+v delegated=%t", metadata, delegated)
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	item, exact, err := db.GetActivePromptConversationRestriction(t.Context(), "", "gateway-a", "42", 24*time.Hour, 30*time.Minute)
 	if err != nil || exact || item.NewAPIUserID != "42" || item.SessionFingerprint != "" || item.SessionHash != "" {
 		t.Fatalf("sessionless user cooldown = %#v exact=%t err=%v", item, exact, err)
@@ -341,6 +343,7 @@ func TestConversationLockRequiresStableSignedFingerprintAndCanBeDisabled(t *test
 	withoutSession := signedBoundNewAPIPolicyContext(t, "cyb-no-session", identity, body, 101, "gateway-a", "gateway-a-secret", "")
 	setIngressRequestBodyIfAbsent(withoutSession, body)
 	handler.logUpstreamCyberPolicy(withoutSession, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), "anything"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("CYB without signed session created a lock: %v", err)
 	}
@@ -359,6 +362,7 @@ func TestConversationLockRequiresStableSignedFingerprintAndCanBeDisabled(t *test
 	disabled := signedBoundNewAPIPolicyContext(t, "cyb-lock-disabled", identity, body, 101, "gateway-a", "gateway-a-secret", fingerprint)
 	setIngressRequestBodyIfAbsent(disabled, body)
 	handler.logUpstreamCyberPolicy(disabled, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("disabled conversation-lock feature created a lock: %v", err)
 	}
@@ -383,6 +387,7 @@ func TestUnsignedUpstreamCYUsesScopedFingerprintReplayLock(t *testing.T) {
 	if _, accepted := handler.logUpstreamCyberPolicy(first, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`)); !accepted {
 		t.Fatal("unsigned upstream CY evidence was not accepted")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), fingerprint)
 	if err != nil {
 		t.Fatalf("fingerprint replay lock was not persisted: %v", err)
@@ -435,6 +440,7 @@ func TestFingerprintReplayCooldownCoversImagesEndpoint(t *testing.T) {
 		t.Fatal("unsigned upstream CY evidence on images endpoint was not accepted")
 	}
 	fingerprint := promptfilter.PromptEvidenceFingerprint("repeat this exact image request")
+	waitPromptConversationLockPersisted(t, handler)
 	if lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), fingerprint); err != nil || lock.IdentityKind != "fingerprint_replay" {
 		t.Fatalf("fingerprint replay lock was not persisted for images endpoint: %+v err=%v", lock, err)
 	}
@@ -445,26 +451,10 @@ func TestFingerprintReplayCooldownCoversImagesEndpoint(t *testing.T) {
 	}
 }
 
-func TestConversationLockStorageFailureDoesNotClaimConversationWasLocked(t *testing.T) {
-	handler, _ := newPromptConversationLockTestHandler(t)
-	body := []byte(`{"model":"gpt-5.5","input":"ordinary request"}`)
-	c := signedBoundNewAPIPolicyContext(t, "cyb-lock-db-failure", newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}, body, 101, "gateway-a", "gateway-a-secret", "0123456789abcdef0123456789abcdef")
-	setIngressRequestBodyIfAbsent(c, body)
-	metadata, delegated := handler.emitNewAPIUpstreamCyberPolicyDecision(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
-	if !delegated {
-		t.Fatal("signed CYB decision was not emitted")
-	}
-	canceledContext, cancel := context.WithCancel(c.Request.Context())
-	cancel()
-	c.Request = c.Request.WithContext(canceledContext)
-	metadata.ConversationLocked = handler.lockPromptConversationAfterUpstreamCYB(c, "/v1/responses", "gpt-5.5", "incident-db-failure", metadata)
-	if metadata.ConversationLocked {
-		t.Fatal("database failure was reported as a successful conversation lock")
-	}
-	if message := newAPIPolicyDecisionAPIError(metadata).Message; message != upstreamCyberPolicyUserMessage || strings.Contains(message, "已锁定当前对话") {
-		t.Fatalf("database failure CYB message = %q", message)
-	}
-}
+// TestConversationLockStorageFailureDoesNotClaimConversationWasLocked was
+// replaced by TestConversationLockPersistenceFailureKeepsLockEnforced: the
+// table write is now asynchronous, so a failed write no longer means the lock
+// is absent from the request path.
 
 func TestExpiredConversationLockDoesNotBlockSignedConversation(t *testing.T) {
 	handler, db := newPromptConversationLockTestHandler(t)
@@ -546,6 +536,7 @@ func TestReviewOnlyBlockDoesNotLockConversation(t *testing.T) {
 	if handler.lockPromptConversationOnLocalBlock(reviewOnly, cfg, body, "/v1/responses", "gpt-5.5", reviewOnlyDecision, reviewOnlyVerdict) {
 		t.Fatal("review-only block claimed to lock the conversation")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("review-only block created a conversation lock: %v", err)
 	}
@@ -559,6 +550,7 @@ func TestReviewOnlyBlockDoesNotLockConversation(t *testing.T) {
 	if handler.lockPromptConversationOnLocalBlock(failClosed, cfg, body, "/v1/responses", "gpt-5.5", promptfilter.Decision{Enabled: true}, failClosedVerdict) {
 		t.Fatal("fail-closed review error claimed to lock the conversation")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint)); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("fail-closed review error created a conversation lock: %v", err)
 	}
@@ -576,6 +568,7 @@ func TestReviewOnlyBlockDoesNotLockConversation(t *testing.T) {
 	if !handler.lockPromptConversationOnLocalBlock(local, cfg, body, "/v1/responses", "gpt-5.5", localDecision, localVerdict) {
 		t.Fatal("local rule block failed to lock the conversation")
 	}
+	waitPromptConversationLockPersisted(t, handler)
 	item, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint))
 	if err != nil {
 		t.Fatalf("local rule block did not persist a conversation lock: %v", err)

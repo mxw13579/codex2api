@@ -804,3 +804,70 @@ func TestPromptRiskReviewReconciliationUsesTargetedIndexes(t *testing.T) {
 		[]interface{}{"fingerprint-1", PromptRiskSubjectAPIKey, "key-1", time.Now().Add(-time.Minute), time.Now(), promptRiskEventReviewCleared},
 		"idx_prompt_risk_events_fingerprint_match")
 }
+
+func TestPromptRiskActiveLocksDisableUserCooldownKeepsSessionLocks(t *testing.T) {
+	db, err := New("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("New sqlite: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	sessionHash := strings.Repeat("a", 64)
+	if _, _, err := db.LockPromptConversation(ctx, PromptConversationLockInput{
+		LockKey:            strings.Repeat("b", 64),
+		IdentityKind:       PromptConversationLockIdentityNewAPI,
+		Platform:           "gateway-a",
+		NewAPIUserID:       "reseller-88",
+		SessionFingerprint: strings.Repeat("c", 32),
+		SessionHash:        sessionHash,
+		DecisionID:         "dec-session-only-1",
+		ReasonCode:         "upstream_cyber_policy",
+		LockedAt:           now,
+	}); err != nil {
+		t.Fatalf("LockPromptConversation: %v", err)
+	}
+
+	// Default mode marks both the session and the NewAPI user as actively locked.
+	both, _, err := db.ListPromptRiskProfiles(ctx, PromptRiskProfileQuery{
+		Page: 1, PageSize: 20, ActiveLocksOnly: true,
+		ConversationLockTTL: time.Hour, UserCyberCooldownTTL: 30 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("ListPromptRiskProfiles default: %v", err)
+	}
+	hasSession, hasUser := false, false
+	for _, p := range both {
+		if p.SubjectType == PromptRiskSubjectSession && p.SubjectKey == sessionHash {
+			hasSession = true
+		}
+		if p.SubjectType == PromptRiskSubjectNewAPIUser && p.NewAPIUserID == "reseller-88" {
+			hasUser = true
+		}
+	}
+	if !hasSession || !hasUser {
+		t.Fatalf("default active locks: hasSession=%t hasUser=%t, want both true", hasSession, hasUser)
+	}
+
+	// Session-only mode (DisableUserCooldown: true) keeps only the session lock.
+	sessionOnly, _, err := db.ListPromptRiskProfiles(ctx, PromptRiskProfileQuery{
+		Page: 1, PageSize: 20, ActiveLocksOnly: true,
+		ConversationLockTTL: time.Hour, UserCyberCooldownTTL: 30 * time.Minute,
+		DisableUserCooldown: true,
+	})
+	if err != nil {
+		t.Fatalf("ListPromptRiskProfiles sessionOnly: %v", err)
+	}
+	hasSession, hasUser = false, false
+	for _, p := range sessionOnly {
+		if p.SubjectType == PromptRiskSubjectSession && p.SubjectKey == sessionHash {
+			hasSession = true
+		}
+		if p.SubjectType == PromptRiskSubjectNewAPIUser {
+			hasUser = true
+		}
+	}
+	if !hasSession || hasUser {
+		t.Fatalf("session-only active locks: hasSession=%t hasUser=%t, want session=true user=false", hasSession, hasUser)
+	}
+}

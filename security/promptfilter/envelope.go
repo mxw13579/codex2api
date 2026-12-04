@@ -90,6 +90,12 @@ type RequestEnvelope struct {
 	Truncated            bool        `json:"truncated,omitempty"`
 	CurrentUserTruncated bool        `json:"current_user_truncated,omitempty"`
 	AuxiliaryTruncated   bool        `json:"auxiliary_truncated,omitempty"`
+	// SkippedOffOrigins records auxiliary origins that were skipped during
+	// extraction because their resolved Guard layer mode was off.
+	// tool_arguments, tool_output and history are recorded only when the
+	// request carried non-empty content of that layer; other origins are
+	// recorded whenever their extraction point was reached.
+	SkippedOffOrigins    GuardOriginSet `json:"-"`
 	currentUserExactText string
 	currentUserPrecheck  *currentUserPrecheck
 	precheckIncomplete   bool
@@ -132,18 +138,62 @@ func BuildEnvelopeWithModelsAndPerformance(body []byte, endpoint string, request
 }
 
 // BuildEnvelopeWithModelsAndConfig applies the active normalized rule set to
-// overflow evidence discovery before destructive sampling. This keeps custom
+// overflow evidence discovery before destructive sampling and skips extraction
+// for auxiliary layers whose resolved Guard mode is off. This keeps custom
 // strict rules and administrator pattern updates equivalent to built-ins when
 // their match lies outside the synchronous head/tail byte budget.
 func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
-	cfg = NormalizeConfig(cfg)
+	return BuildEnvelopeWithGuardContext(
+		body,
+		endpoint,
+		requestedModel,
+		effectiveModel,
+		ModelFamilyUnknown,
+		false,
+		false,
+		"",
+		"",
+		transport,
+		cfg,
+	)
+}
+
+// BuildEnvelopeWithGuardContext builds a RequestEnvelope using the same
+// profile, provider, and mode resolution as Pipeline.Evaluate so auxiliary
+// layers whose resolved mode is off are skipped during extraction.
+func BuildEnvelopeWithGuardContext(
+	body []byte,
+	endpoint string,
+	requestedModel string,
+	effectiveModel string,
+	providerOverride ModelFamily,
+	providerOverrideSet bool,
+	trustedProfile bool,
+	profileOverride string,
+	modeOverride string,
+	transport Transport,
+	cfg Config,
+) RequestEnvelope {
+	cfg, prepared := normalizeConfigWithPrepared(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, err := engineForConfig(cfg)
-	priorityScanner := builtinDecodedSafetyPriorityScanner()
-	if err == nil && engine != nil {
-		priorityScanner = decodedSafetyPriorityScannerForEngine(engine)
+	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
+	resolvedModel := strings.TrimSpace(requestedModel)
+	if resolvedModel == "" && len(body) > 0 && jsondepth.ValidBytes(body) {
+		resolvedModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	return buildEnvelopeWithBudget(body, endpoint, requestedModel, effectiveModel, transport, envelopeBudget{
+	skipOrigins := resolveEnvelopeSkippedOffOrigins(
+		cfg,
+		endpoint,
+		resolvedModel,
+		effectiveModel,
+		providerOverride,
+		providerOverrideSet,
+		trustedProfile,
+		profileOverride,
+		modeOverride,
+		transport,
+	)
+	return buildEnvelopeWithBudget(body, endpoint, resolvedModel, effectiveModel, transport, envelopeBudget{
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
 		auxiliaryBytes:   performance.MaxAuxiliaryBytes,
@@ -151,7 +201,98 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 		scanOverlapBytes: performance.ScanOverlapBytes,
 		priorityScanner:  priorityScanner,
 		exactEngine:      engine,
+		skipOrigins:      skipOrigins,
 	})
+}
+
+var envelopeSkippableAuxiliaryOrigins = [...]SegmentOrigin{
+	OriginHistory,
+	OriginSystem,
+	OriginDeveloper,
+	OriginInstructions,
+	OriginToolOutput,
+	OriginToolArguments,
+	OriginAttachmentRefs,
+	OriginSessionContext,
+	OriginAttachmentContent,
+}
+
+func resolveEnvelopeSkippedOffOrigins(
+	cfg Config,
+	endpoint string,
+	requestedModel string,
+	effectiveModel string,
+	providerOverride ModelFamily,
+	providerOverrideSet bool,
+	trustedProfile bool,
+	profileOverride string,
+	modeOverride string,
+	transport Transport,
+) GuardOriginSet {
+	if !cfg.Enabled {
+		return 0
+	}
+	protocol := ProtocolForEndpoint(endpoint)
+	if protocol == ProtocolUnknown {
+		return 0
+	}
+	if transport != TransportWebSocket {
+		transport = TransportHTTP
+	}
+	requestedModel = strings.TrimSpace(requestedModel)
+	effectiveModel = strings.TrimSpace(effectiveModel)
+	modelFamily := ResolveModelFamily(requestedModel, effectiveModel)
+	guard := cfg.Advanced.Guard
+	trustedOverride := trustedProfile && guard.AllowTrustedOverrides
+	if trustedOverride && providerOverrideSet {
+		switch providerOverride {
+		case ModelFamilyOpenAI, ModelFamilyAnthropic, ModelFamilyXAI:
+			modelFamily = providerOverride
+		}
+	}
+	globalMode := resolveGuardGlobalModeNormalized(cfg, guard)
+	if trustedOverride {
+		if override, ok := validGuardModeOverride(modeOverride); ok && override != GuardModeInherit {
+			globalMode = override
+		}
+	}
+	// The attachment parser reads the attachment_refs segments to fetch the
+	// attachment content it scans, so they are extracted whenever the parser is
+	// enabled, even when that layer itself is off.
+	keepAttachmentRefs := cfg.Advanced.Attachment.Enabled
+	var skipped GuardOriginSet
+	if globalMode == GuardModeOff {
+		// Legacy fallback only inspects current_user and continuation-linked history.
+		for _, origin := range envelopeSkippableAuxiliaryOrigins {
+			if origin == OriginAttachmentRefs && keepAttachmentRefs {
+				continue
+			}
+			skipped = skipped.With(origin)
+		}
+		return skipped
+	}
+	profile := BuiltinProfileResolver{}.Resolve(RequestEnvelope{
+		Endpoint:       strings.TrimSpace(endpoint),
+		Protocol:       protocol,
+		Transport:      transport,
+		RequestedModel: requestedModel,
+		EffectiveModel: effectiveModel,
+		ModelFamily:    modelFamily,
+	}, guard)
+	if trustedOverride {
+		if override, ok := validGuardProfileOverride(profileOverride); ok {
+			profile = BuiltinGuardProfile(override)
+		}
+	}
+	for _, origin := range envelopeSkippableAuxiliaryOrigins {
+		if origin == OriginAttachmentRefs && keepAttachmentRefs {
+			continue
+		}
+		if resolveGuardLayerMode(guard, profile, origin, globalMode) == GuardModeOff {
+			skipped = skipped.With(origin)
+		}
+	}
+	return skipped
 }
 
 // BuildTextEnvelopeWithModelsAndConfig builds the same bounded, exact-aware
@@ -159,13 +300,9 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 // transports such as multipart image edits where the prompt has already been
 // parsed separately from binary attachment data.
 func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
-	cfg = NormalizeConfig(cfg)
+	cfg, prepared := normalizeConfigWithPrepared(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, err := engineForConfig(cfg)
-	priorityScanner := builtinDecodedSafetyPriorityScanner()
-	if err == nil && engine != nil {
-		priorityScanner = decodedSafetyPriorityScannerForEngine(engine)
-	}
+	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
 	if transport != TransportWebSocket {
 		transport = TransportHTTP
 	}
@@ -200,11 +337,15 @@ func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requeste
 	return envelope
 }
 
-func decodedSafetyPriorityScannerForConfig(cfg Config) decodedSafetyPriorityScanner {
-	if engine, err := engineForConfig(cfg); err == nil && engine != nil {
-		return decodedSafetyPriorityScannerForEngine(engine)
+// envelopeExactEngine 返回提取阶段用于精确捕获与溢出证据优先级的引擎。
+// 这里只用到引擎的规则集（优先级扫描器、非空判断），与 Enabled/Mode 无关，因此
+// 直接复用检测引擎：它与按配置模式编译的引擎规则完全相同，且已由快照预编译。
+func envelopeExactEngine(cfg Config, prepared *preparedConfig) (*Engine, decodedSafetyPriorityScanner) {
+	detection := resolveGuardDetectionArtifactsWith(cfg, prepared)
+	if detection.err != nil || detection.engine == nil {
+		return nil, builtinDecodedSafetyPriorityScanner()
 	}
-	return builtinDecodedSafetyPriorityScanner()
+	return detection.engine, decodedSafetyPriorityScannerForEngine(detection.engine)
 }
 
 type envelopeBudget struct {
@@ -215,6 +356,7 @@ type envelopeBudget struct {
 	scanOverlapBytes int
 	priorityScanner  decodedSafetyPriorityScanner
 	exactEngine      *Engine
+	skipOrigins      GuardOriginSet
 }
 
 func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, budget envelopeBudget) RequestEnvelope {
@@ -252,25 +394,34 @@ func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string
 		exactEngine:      budget.exactEngine,
 		exactCapture:     budget.exactEngine != nil,
 		exactSourceOK:    budget.exactEngine != nil,
+		skipOrigins:      budget.skipOrigins,
 	}
 	switch protocol {
 	case ProtocolResponses:
-		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
+		if !builder.shouldSkipOrigin(OriginInstructions) {
+			builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
+		}
 		builder.appendMessages(gjson.GetBytes(body, "input"))
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
 		if !envelopeHasOrigin(envelope, OriginCurrentUser) {
 			builder.appendMessages(gjson.GetBytes(body, "messages"))
 		}
 	case ProtocolChat:
-		builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
+		if !builder.shouldSkipOrigin(OriginInstructions) {
+			builder.appendResult(OriginInstructions, "developer", gjson.GetBytes(body, "instructions"))
+		}
 		builder.appendMessages(gjson.GetBytes(body, "messages"))
 	case ProtocolMessages:
-		builder.appendResult(OriginSystem, "system", gjson.GetBytes(body, "system"))
+		if !builder.shouldSkipOrigin(OriginSystem) {
+			builder.appendResult(OriginSystem, "system", gjson.GetBytes(body, "system"))
+		}
 		builder.appendMessages(gjson.GetBytes(body, "messages"))
 	case ProtocolImages:
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "prompt"))
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "style"))
-		builder.appendAttachmentReferences(gjson.ParseBytes(body), "user")
+		if !builder.shouldSkipOrigin(OriginAttachmentRefs) {
+			builder.appendAttachmentReferences(gjson.ParseBytes(body), "user")
+		}
 	case ProtocolSearch:
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "commands.search_query.#.q"))
 	}
@@ -638,15 +789,132 @@ type envelopeBuilder struct {
 	linkedCandidateParts   []string
 	linkedCandidateBytes   int
 	linkedCandidateOK      bool
+	capturingPreviousUser  bool
+	skipOrigins            GuardOriginSet
 	currentSegments        int
 	auxiliarySegments      int
 	sequence               int
+}
+
+func (b *envelopeBuilder) shouldSkipOrigin(origin SegmentOrigin) bool {
+	if b == nil || !b.skipOrigins.Has(origin) {
+		return false
+	}
+	b.markSkippedOrigin(origin)
+	return true
+}
+
+// shouldSkipOriginContent is shouldSkipOrigin for an extraction point whose
+// layer text is value. The origin is recorded in SkippedOffOrigins only when
+// value actually carries content, so a request without text in that layer
+// never reports it as skipped. The check is shallow and never extracts.
+func (b *envelopeBuilder) shouldSkipOriginContent(origin SegmentOrigin, value gjson.Result) bool {
+	if b == nil || !b.skipOrigins.Has(origin) {
+		return false
+	}
+	if envelopeResultHasContent(value) {
+		b.markSkippedOrigin(origin)
+	}
+	return true
+}
+
+// shouldSkipSegmentText reports whether text of origin is skipped because the
+// layer is off, recording the origin only for non-blank text. The previous
+// user candidate is captured tentatively even when history is off; the caller
+// drops it (and records history) unless the current turn is a continuation.
+func (b *envelopeBuilder) shouldSkipSegmentText(origin SegmentOrigin, text string) bool {
+	if b == nil || !b.skipOrigins.Has(origin) {
+		return false
+	}
+	if origin == OriginHistory && b.capturingPreviousUser {
+		return false
+	}
+	if strings.TrimSpace(text) != "" {
+		b.markSkippedOrigin(origin)
+	}
+	return true
+}
+
+// shouldSkipToolArguments is the skip check of appendToolArguments: the
+// tool_arguments origin is recorded only when result carries one of the
+// argument fields appendToolArguments would have extracted.
+func (b *envelopeBuilder) shouldSkipToolArguments(result gjson.Result) bool {
+	if b == nil || !b.skipOrigins.Has(OriginToolArguments) {
+		return false
+	}
+	if envelopeToolArgumentsHaveContent(result) {
+		b.markSkippedOrigin(OriginToolArguments)
+	}
+	return true
+}
+
+func (b *envelopeBuilder) markSkippedOrigin(origin SegmentOrigin) {
+	if b != nil && b.envelope != nil {
+		b.envelope.SkippedOffOrigins = b.envelope.SkippedOffOrigins.With(origin)
+	}
+}
+
+// envelopeResultHasContent reports, without extracting, whether a JSON value
+// would yield layer text: a non-blank string, or a non-empty array or object.
+// Containers are not walked, so one holding only blank strings still counts;
+// that over-approximation can only cause one unneeded evidence re-extraction,
+// never a missed one. Scalars other than strings are not extracted.
+func envelopeResultHasContent(value gjson.Result) bool {
+	switch {
+	case !value.Exists() || value.Type == gjson.Null:
+		return false
+	case value.Type == gjson.String:
+		return strings.TrimSpace(value.Str) != ""
+	case value.IsArray() || value.IsObject():
+		found := false
+		value.ForEach(func(_, _ gjson.Result) bool {
+			found = true
+			return false
+		})
+		return found
+	default:
+		return false
+	}
+}
+
+// envelopeToolArgumentsHaveContent mirrors the fields appendToolArguments
+// extracts: a non-blank string argument, or any other non-null value (which is
+// extracted as its raw JSON text).
+func envelopeToolArgumentsHaveContent(result gjson.Result) bool {
+	if !result.Exists() || !result.IsObject() {
+		return false
+	}
+	has := func(argument gjson.Result) bool {
+		if !argument.Exists() || argument.Type == gjson.Null {
+			return false
+		}
+		if argument.Type == gjson.String {
+			return strings.TrimSpace(argument.Str) != ""
+		}
+		return true
+	}
+	if has(result.Get("arguments")) || has(result.Get("function.arguments")) || has(result.Get("input")) ||
+		has(result.Get("action")) || has(result.Get("query")) {
+		return true
+	}
+	found := false
+	if calls := result.Get("tool_calls"); calls.IsArray() {
+		calls.ForEach(func(_, call gjson.Result) bool {
+			found = has(call.Get("function.arguments")) || has(call.Get("arguments"))
+			return !found
+		})
+	}
+	return found
 }
 
 func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string) {
 	if b == nil || b.envelope == nil {
 		return
 	}
+	if b.shouldSkipSegmentText(origin, text) {
+		return
+	}
+	tentativeSkippedHistory := origin == OriginHistory && b.capturingPreviousUser && b.skipOrigins.Has(OriginHistory)
 	segmentCount := &b.auxiliarySegments
 	if origin == OriginCurrentUser {
 		segmentCount = &b.currentSegments
@@ -663,12 +931,12 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 		fieldLimit = max(b.currentUserBytes, b.auxiliaryBytes)
 	}
 	if fieldLimit <= 0 {
-		if originalBytes > 0 {
+		if originalBytes > 0 && !tentativeSkippedHistory {
 			b.markTruncated(origin)
 		}
 		return
 	}
-	segmentOverflow := b.maxSegments > 0 && *segmentCount >= b.maxSegments
+	segmentOverflow := !tentativeSkippedHistory && b.maxSegments > 0 && *segmentCount >= b.maxSegments
 	safetyPriority, safetyEvidence := 0, ""
 	if origin == OriginCurrentUser && (originalBytes > fieldLimit || segmentOverflow) && !b.exactSourceOK {
 		safetyPriority, safetyEvidence = scanPlainTextPriorityWithWindow(text, b.scanChunkBytes, b.scanOverlapBytes, b.priorityScanner)
@@ -676,7 +944,7 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 	text = limitScanTextExact(text, fieldLimit)
 	text = strings.TrimSpace(text)
 	if text == "" {
-		if originalBytes > 0 && fieldLimit > 0 && originalBytes > fieldLimit {
+		if originalBytes > 0 && fieldLimit > 0 && originalBytes > fieldLimit && !tentativeSkippedHistory {
 			b.markTruncated(origin)
 		}
 		return
@@ -696,9 +964,11 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 		return
 	}
 	b.envelope.Segments = append(b.envelope.Segments, segment)
-	*segmentCount++
-	if truncated {
-		b.markTruncated(origin)
+	if !tentativeSkippedHistory {
+		*segmentCount++
+		if truncated {
+			b.markTruncated(origin)
+		}
 	}
 	b.sequence++
 }
@@ -868,7 +1138,9 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 		blockType := strings.ToLower(strings.TrimSpace(result.Get("type").String()))
 		switch blockType {
 		case "tool_result", "function_call_output", "computer_call_output", "mcp_call_output":
-			b.appendResultDepth(OriginToolOutput, "tool", firstExistingResult(result, "output", "content", "text"), depth+1)
+			if output := firstExistingResult(result, "output", "content", "text"); !b.shouldSkipOriginContent(OriginToolOutput, output) {
+				b.appendResultDepth(OriginToolOutput, "tool", output, depth+1)
+			}
 		case "tool_use", "function_call", "computer_call", "mcp_call":
 			b.appendToolArguments(result, role)
 		case "encrypted_content":
@@ -884,6 +1156,7 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 				b.markAdapterUnclassified(blockType)
 				return
 			}
+			// append applies the off-layer skip and records it only for non-blank text.
 			if text := result.Get("text"); text.Type == gjson.String {
 				b.append(origin, role, text.String())
 			}
@@ -891,7 +1164,9 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 				b.appendResultDepth(origin, role, content, depth+1)
 			}
 		}
-		b.appendAttachmentReferencesDepth(result, role, depth)
+		if !b.shouldSkipOrigin(OriginAttachmentRefs) {
+			b.appendAttachmentReferencesDepth(result, role, depth)
+		}
 	case result.Type == gjson.String:
 		b.append(origin, role, result.String())
 	}
@@ -930,6 +1205,7 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	segmentEnds := make([]int, len(items))
 	for index, item := range items {
 		if index == previousUser {
+			b.capturingPreviousUser = true
 			b.beginLinkedCandidateCapture()
 		}
 		segmentStarts[index] = len(b.envelope.Segments)
@@ -940,6 +1216,7 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		}
 		segmentEnds[index] = len(b.envelope.Segments)
 		if index == previousUser {
+			b.capturingPreviousUser = false
 			b.linkedCandidateCapture = false
 		}
 	}
@@ -955,7 +1232,31 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 			}
 		}
 	}
+	dropTentativeHistory := func() {
+		if previousUser < 0 || !b.skipOrigins.Has(OriginHistory) {
+			return
+		}
+		start, end := segmentStarts[previousUser], segmentEnds[previousUser]
+		if start < 0 || end <= start || end > len(b.envelope.Segments) {
+			return
+		}
+		dropped := false
+		write := start
+		for index := start; index < len(b.envelope.Segments); index++ {
+			if index < end && b.envelope.Segments[index].Origin == OriginHistory {
+				dropped = true
+				continue
+			}
+			b.envelope.Segments[write] = b.envelope.Segments[index]
+			write++
+		}
+		if dropped {
+			b.envelope.Segments = b.envelope.Segments[:write]
+			b.envelope.SkippedOffOrigins = b.envelope.SkippedOffOrigins.With(OriginHistory)
+		}
+	}
 	if firstCurrent < 0 || !isContinuationOnly(strings.Join(currentText, "\n")) {
+		dropTentativeHistory()
 		b.discardLinkedCandidate()
 		return
 	}
@@ -1139,7 +1440,9 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 	case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
 		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result":
-		b.appendResult(OriginToolOutput, "tool", firstExistingResult(item, "output", "content", "text"))
+		if output := firstExistingResult(item, "output", "content", "text"); !b.shouldSkipOriginContent(OriginToolOutput, output) {
+			b.appendResult(OriginToolOutput, "tool", output)
+		}
 	case "function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
 		"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
 		"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
@@ -1151,16 +1454,24 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 		// labels such as "Payload:" look like user intent and creates false hits.
 		b.appendAgentMessage(item)
 	case "output_text", "refusal":
-		b.appendResult(OriginHistory, "assistant", firstExistingResult(item, "content", "text", "output"))
+		if content := firstExistingResult(item, "content", "text", "output"); !b.shouldSkipOriginContent(OriginHistory, content) {
+			b.appendResult(OriginHistory, "assistant", content)
+		}
 	case "reasoning":
-		b.appendResult(OriginSessionContext, "assistant", firstExistingResult(item, "summary", "content", "text"))
+		if !b.shouldSkipOrigin(OriginSessionContext) {
+			b.appendResult(OriginSessionContext, "assistant", firstExistingResult(item, "summary", "content", "text"))
+		}
 	case "summary_text", "compaction", "context_compaction":
-		b.appendResult(OriginSessionContext, "context", firstExistingResult(item, "summary", "content", "text"))
+		if !b.shouldSkipOrigin(OriginSessionContext) {
+			b.appendResult(OriginSessionContext, "context", firstExistingResult(item, "summary", "content", "text"))
+		}
 	case "compaction_trigger", "item_reference", "configuration_update":
 		// Control/reference items carry no end-user prompt text.
 		// configuration_update only names a reasoning effort; that value is
 		// not a user prompt and must stay out of the detector.
-		b.appendAttachmentReferences(item, "context")
+		if !b.shouldSkipOrigin(OriginAttachmentRefs) {
+			b.appendAttachmentReferences(item, "context")
+		}
 	case "encrypted_content":
 		// Opaque server-side encrypted continuation payload (gpt-5.6 store=false
 		// reasoning). No end-user prompt text; recognized and skipped.
@@ -1172,7 +1483,9 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 		}
 		b.appendResult(origin, "user", firstExistingResult(item, "content", "text"))
 	case "input_file", "input_image", "image_url", "file", "image", "attachment", "computer_screenshot":
-		b.appendAttachmentReferences(item, "user")
+		if !b.shouldSkipOrigin(OriginAttachmentRefs) {
+			b.appendAttachmentReferences(item, "user")
+		}
 	default:
 		// An untyped object is the legacy direct-input shape. Unknown typed
 		// objects have no proven provenance contract, so they are omitted from
@@ -1229,20 +1542,24 @@ func recognizedEnvelopeContentBlockType(blockType string) bool {
 }
 
 func (b *envelopeBuilder) appendAgentMessage(item gjson.Result) {
-	start := len(b.envelope.Segments)
-	b.appendResult(OriginHistory, "assistant", firstExistingResult(item, "content", "text", "output"))
-	write := start
-	for index := start; index < len(b.envelope.Segments); index++ {
-		segment := b.envelope.Segments[index]
-		segment.Text = stripAgentMessageEnvelope(segment.Text)
-		if segment.Text == "" {
-			continue
+	if content := firstExistingResult(item, "content", "text", "output"); !b.shouldSkipOriginContent(OriginHistory, content) {
+		start := len(b.envelope.Segments)
+		b.appendResult(OriginHistory, "assistant", content)
+		write := start
+		for index := start; index < len(b.envelope.Segments); index++ {
+			segment := b.envelope.Segments[index]
+			segment.Text = stripAgentMessageEnvelope(segment.Text)
+			if segment.Text == "" {
+				continue
+			}
+			b.envelope.Segments[write] = segment
+			write++
 		}
-		b.envelope.Segments[write] = segment
-		write++
+		b.envelope.Segments = b.envelope.Segments[:write]
 	}
-	b.envelope.Segments = b.envelope.Segments[:write]
-	b.appendAttachmentReferences(item, "assistant")
+	if !b.shouldSkipOrigin(OriginAttachmentRefs) {
+		b.appendAttachmentReferences(item, "assistant")
+	}
 }
 
 func stripAgentMessageEnvelope(text string) string {
@@ -1283,7 +1600,7 @@ func stripAgentMessageEnvelope(text string) string {
 }
 
 func (b *envelopeBuilder) appendToolArguments(result gjson.Result, role string) {
-	if !result.Exists() || !result.IsObject() {
+	if !result.Exists() || !result.IsObject() || b.shouldSkipToolArguments(result) {
 		return
 	}
 	appendArgument := func(argument gjson.Result) {
@@ -1315,7 +1632,7 @@ func (b *envelopeBuilder) appendAttachmentReferences(result gjson.Result, role s
 
 // appendAttachmentReferencesDepth 同 appendResultDepth：超过 JSON 嵌套上限即停止深入。
 func (b *envelopeBuilder) appendAttachmentReferencesDepth(result gjson.Result, role string, depth int) {
-	if !result.Exists() || result.Type == gjson.Null || depth > jsondepth.MaxDepth() {
+	if !result.Exists() || result.Type == gjson.Null || depth > jsondepth.MaxDepth() || b.shouldSkipOrigin(OriginAttachmentRefs) {
 		return
 	}
 	if result.IsArray() {

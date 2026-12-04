@@ -27,6 +27,14 @@ type promptRequestSecurityContext struct {
 	digestHex          string
 	digestReady        bool
 	digestComputations uint8
+	// evidenceEnvelope caches the full-layer envelope re-extracted for
+	// upstream-CYB evidence (promptPolicyFullEvidenceEnvelope), keyed by the
+	// body buffer it was built from. A WebSocket frame starts with a fresh
+	// state, so one frame never reads another frame's envelope.
+	evidenceEnvelopeBody     []byte
+	evidenceEnvelope         promptfilter.RequestEnvelope
+	evidenceEnvelopeReady    bool
+	evidenceEnvelopeRebuilds uint8
 }
 
 func promptRequestSecurityState(c *gin.Context) *promptRequestSecurityContext {
@@ -184,4 +192,14 @@ func promptRequestDigestComputationCount(c *gin.Context) int {
 		return 0
 	}
 	return int(state.digestComputations)
+}
+
+// promptRequestEvidenceEnvelopeRebuildCount reports how many times the current
+// request (or WebSocket frame) re-extracted the upstream-CYB evidence envelope.
+func promptRequestEvidenceEnvelopeRebuildCount(c *gin.Context) int {
+	state := promptRequestSecurityState(c)
+	if state == nil {
+		return 0
+	}
+	return int(state.evidenceEnvelopeRebuilds)
 }

@@ -111,3 +111,29 @@ Composite custom rules retain compatibility with the original `pattern` field:
   "exclude_patterns": ["(?i)awareness training only"]
 }
 ```
+
+## Guard source layers (prompt guard v2)
+
+`guard.layers` sets a mode per request source layer. The current user prompt (`current_user`) is the only layer that produces terminal and strike evidence.
+
+Five auxiliary layers may be explicitly set to `warn` or `enforce`: `tool_arguments`, `tool_output`, `system`, `developer` and `instructions` (the top-level `instructions` of `/v1/responses`). On these layers:
+
+- warn/enforce takes effect only when the layer itself is explicitly configured as `warn` or `enforce`; `inherit` and profile-supplied modes stay audit-only (off or shadow), and the global `guard.mode` still caps the result (global shadow never blocks);
+- only rules with `strict: true` that are not `signal_only` count, unless the layer sets `strict_only: false`;
+- the default block threshold is the larger of the global threshold and 100 for `tool_arguments` / `tool_output`, and the larger of the global threshold and 150 for `system` / `developer` / `instructions`; a layer `threshold` overrides it;
+- recognized official Codex CLI / Desktop and Claude Code template text is removed before scoring on `system`, `developer` and `instructions` (interpolated values such as cwd, dates and tag attribute values stay scored);
+- a block returns HTTP 400 with error code `prompt_context_blocked`, is never terminal or strike-eligible, and never writes a conversation lock, user cooldown or fingerprint cooldown.
+
+`history`, `attachment_refs`, `session_context` and `attachment_content` remain audit-only: `enforce` is stored as `shadow`, and `threshold` / `strict_only` have no effect there.
+
+Upgrade note: up to 1.0.31 every auxiliary layer resolved explicit `warn` / `enforce` to `shadow`, and an explicit `enforce` on `instructions` was normalized to `shadow` when the configuration was loaded. After the upgrade an explicit `warn` or `enforce` on the five layers above takes effect. Review stored configurations before upgrading; layers set to `shadow`, `off` or `inherit` behave as before.
+
+## Conversation lock state (prompt guard v2)
+
+With `enforcement.conversation_lock_enabled`, the pre-forwarding lock check reads process memory and, when configured, the shared runtime cache (Redis); it never queries PostgreSQL. Lock rows are written to `prompt_conversation_locks` asynchronously and a background refresh reloads them about once a minute.
+
+- A healthy shared cache is authoritative so that an unlock or expiry on the other blue/green slot is honored. A missing key is therefore treated as unlocked. Two accepted consequences: after `conversation_lock_ttl_minutes` / `conversation_lock_ttl_hours` is raised, keys written before the change still carry their old lifetime and can expire before the new TTL; and if Redis is flushed, a lock is not enforced until the next table refresh restores it (at most about one minute). When the shared cache is unreachable, each slot enforces from its own memory.
+- `conversation_lock_trigger_count` counts distinct upstream `cyber_policy` decisions per conversation (or per verified user when no session fingerprint is present) inside `conversation_lock_window_minutes`. Within one process concurrent decisions are merged; across slots the shared cache has no compare-and-swap, so concurrent counting from both slots is best effort.
+- The first-hit fingerprint cooldown (trigger count above 1) is compared after local evaluation, before forwarding, with the same fingerprint the incident records. Conversation locks and user cooldowns are still checked before evaluation.
+- An administrator unlock deletes the lock key and the derived user-cooldown and trigger-window keys from the shared cache directly, so the release reaches the other slot even if the admin process has never served a locked request.
+- `enforcement.session_only_enforcement` (off by default) disables cross-session `user_cyber_cooldown` and sets `StrikeEligible=false` globally for deployments serving downstream multi-tenant aggregators: requests with a session fingerprint lock only that conversation, and sessionless upstream CYB hits cool only that exact `prompt_fingerprint` (using `user_cyber_cooldown_minutes`) without blocking other end-users sharing the same NewAPI user ID.

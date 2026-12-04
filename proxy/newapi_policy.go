@@ -679,7 +679,7 @@ func (h *Handler) emitNewAPIUpstreamCyberPolicyDecision(c *gin.Context, endpoint
 		Action:         promptfilter.ActionBlock,
 		Profile:        profile,
 		ReasonCode:     newAPIUpstreamCyberPolicyReasonCode,
-		StrikeEligible: cfg.Advanced.Enforcement.CYBStrikeEnabled,
+		StrikeEligible: !cfg.Advanced.Enforcement.SessionOnlyEnforcement && cfg.Advanced.Enforcement.CYBStrikeEnabled,
 		Terminal:       true,
 	}
 	verdict := promptfilter.Verdict{
@@ -837,6 +837,9 @@ type newAPIPolicyDecisionMetadata struct {
 // locked, every later attempt would otherwise re-accrue and drive a single
 // violation straight to the ban threshold.
 func strikeEligibleForDecision(decision promptfilter.Decision, cfg promptfilter.Config) bool {
+	if cfg.Advanced.Enforcement.SessionOnlyEnforcement {
+		return false
+	}
 	if decision.Action != promptfilter.ActionBlock {
 		return false
 	}

@@ -51,7 +51,8 @@ func TestGuardConfigRoundTrip(t *testing.T) {
 	if cfg.Guard.ProviderProfiles[string(ModelFamilyAnthropic)] != GuardProfileStrict {
 		t.Fatalf("anthropic profile = %q, want strict", cfg.Guard.ProviderProfiles[string(ModelFamilyAnthropic)])
 	}
-	if cfg.Guard.Layers.Instructions.Mode != GuardModeShadow || cfg.Guard.Layers.History.Mode != GuardModeShadow {
+	// instructions is an explicitly enforceable auxiliary layer, so enforce is kept.
+	if cfg.Guard.Layers.Instructions.Mode != GuardModeEnforce || cfg.Guard.Layers.History.Mode != GuardModeShadow {
 		t.Fatalf("guard layers were not parsed: %+v", cfg.Guard.Layers)
 	}
 

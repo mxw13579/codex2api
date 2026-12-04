@@ -3,18 +3,20 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/api"
+	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
@@ -27,7 +29,6 @@ const (
 	promptConversationLockedMessage    = "当前对话因上游 CYB 已被锁定。本次锁定拦截不会重复累计处罚；可等待自动到期，或由管理员在「Prompt 检查 → 风险画像 → 会话详情」手动解锁。解除后再次触发 CYB 可能会停用账号。"
 	promptUserCyberCooldownReasonCode  = "user_cyber_cooldown"
 	promptUserCyberCooldownMessage     = "该用户因上游 CYB 现处于安全冷却期。冷却期间的新请求不会继续转发，也不会重复累计处罚；可等待自动到期，或由管理员在「Prompt 检查 → 风险画像 → 用户详情」手动解除冷却。"
-	promptConversationLockCacheTTL     = 30 * time.Second
 )
 
 type promptCyberRestriction struct {
@@ -62,16 +63,27 @@ func verifiedPromptUserCooldownIdentity(c *gin.Context, policyContext verifiedNe
 	if platform == "" || userID == "" {
 		return promptConversationLockIdentity{}, false
 	}
-	digest := sha256.Sum256([]byte("prompt-user-cooldown-v1\x00" + platform + "\x00" + userID))
 	return promptConversationLockIdentity{
 		Kind:    database.PromptConversationLockIdentityNewAPI,
-		LockKey: hex.EncodeToString(digest[:]), Platform: platform, NewAPIUserID: userID,
+		LockKey: promptUserCooldownLockKey(platform, userID), Platform: platform, NewAPIUserID: userID,
 	}, true
+}
+
+// promptUserCooldownLockKey derives the verified user-cooldown key. The memory
+// and shared-cache user index recompute it from stored rows, whose platform is
+// already lower-cased and whose user ID is already trimmed.
+func promptUserCooldownLockKey(platform, userID string) string {
+	digest := sha256.Sum256([]byte("prompt-user-cooldown-v1\x00" + platform + "\x00" + userID))
+	return hex.EncodeToString(digest[:])
 }
 
 // promptConversationLockFallbackPlatform 标记降级身份来源,避免与真实 NewAPI
 // 平台代码混淆。
 const promptConversationLockFallbackPlatform = "codex-local"
+
+// promptFingerprintReplayPlatform marks fingerprint replay cooldown rows; they
+// bind a prompt fingerprint to a scope and never describe a person.
+const promptFingerprintReplayPlatform = "codex-fingerprint"
 
 // promptSessionFingerprint32 产出 32 位十六进制会话指纹,与 NewAPI 透传指纹的
 // 长度约定一致,因此降级身份可以复用同一套存储与校验不变量。
@@ -137,17 +149,15 @@ func verifiedPromptConversationLockIdentity(c *gin.Context, policyContext verifi
 }
 
 func promptConversationLockTTL(cfg promptfilter.Config) time.Duration {
-	hours := promptfilter.NormalizeAdvancedConfig(cfg.Advanced).Enforcement.ConversationLockTTLHours
-	return time.Duration(hours) * time.Hour
+	return cfg.Advanced.Enforcement.ConversationLockPolicy().TTL
 }
 
 func promptUserCyberCooldownTTL(cfg promptfilter.Config) time.Duration {
-	minutes := promptfilter.NormalizeAdvancedConfig(cfg.Advanced).Enforcement.UserCyberCooldownMinutes
-	return time.Duration(minutes) * time.Minute
+	return cfg.Advanced.Enforcement.ConversationLockPolicy().UserCooldown
 }
 
-func promptConversationLockExpired(item *database.PromptConversationLock, ttl time.Duration) bool {
-	return item == nil || (ttl > 0 && !item.LockedAt.After(time.Now().UTC().Add(-ttl)))
+func promptConversationLockExpiredAt(item *database.PromptConversationLock, ttl time.Duration, now time.Time) bool {
+	return item == nil || (ttl > 0 && !item.LockedAt.After(now.Add(-ttl)))
 }
 
 func promptCyberRestrictionDecision(item *database.PromptConversationLock, cfg promptfilter.Config) promptCyberRestriction {
@@ -363,16 +373,20 @@ func (h *Handler) promptConversationFingerprintReplayIdentity(c *gin.Context, si
 	return promptConversationLockIdentity{
 		Kind:               database.PromptConversationLockIdentityFingerprintReplay,
 		LockKey:            promptfilter.StableEvidenceFingerprint("prompt-fingerprint-replay-lock", scope),
-		Platform:           "codex-fingerprint",
+		Platform:           promptFingerprintReplayPlatform,
 		NewAPIUserID:       subject,
 		SessionFingerprint: fingerprint[:32],
 		SessionHash:        fingerprint,
 	}, true
 }
 
-func (h *Handler) promptConversationReplayFingerprint(c *gin.Context, signedBody []byte, endpoint, model string) string {
+// promptConversationEvidence loads the upstream-failure evidence for the
+// current request through the same source the CYB incident uses
+// (promptRuleLearningEvidenceForUpstreamFailure), seeding raw_body first so the
+// capture fallback can read it before local evaluation has run.
+func (h *Handler) promptConversationEvidence(c *gin.Context, signedBody []byte, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	if c == nil || h == nil {
-		return ""
+		return promptRuleLearningEvidence{}, false
 	}
 	if _, exists := c.Get("raw_body"); !exists {
 		if body := ingressRequestBody(c, signedBody); len(body) > 0 {
@@ -391,21 +405,31 @@ func (h *Handler) promptConversationReplayFingerprint(c *gin.Context, signedBody
 	if strings.TrimSpace(model) == "" {
 		model = strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	}
-	captured, ok := h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
+	return h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
+}
+
+// promptPolicyEvidenceFingerprintFor (prompt_rule_evidence.go) is the single
+// fingerprint rule shared by the upstream-CYB incident, the first-hit
+// fingerprint cooldown and the pre-forwarding cooldown check.
+
+// promptConversationReplayFingerprint keys the legacy unsigned fingerprint
+// replay lock. It keeps the d482b408 gate: evidence without captured text never
+// produced a replay fingerprint, so default behavior is unchanged.
+func (h *Handler) promptConversationReplayFingerprint(c *gin.Context, signedBody []byte, endpoint, model string) string {
+	captured, ok := h.promptConversationEvidence(c, signedBody, endpoint, model)
 	if !ok {
 		return ""
 	}
-	learningSourceText := strings.TrimSpace(envelopeDirectCurrentUserText(captured.Envelope))
-	if learningSourceText == "" && captured.PrimaryOrigin == string(promptfilter.OriginApplicationCandidate) {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" && len(captured.Envelope.Segments) == 0 {
-		learningSourceText = strings.TrimSpace(captured.Text)
-	}
-	if learningSourceText == "" {
-		_, learningSourceText = promptPolicyLearningContext(captured.Envelope)
-	}
-	return promptfilter.PromptEvidenceFingerprint(learningSourceText)
+	return promptPolicyEvidenceFingerprintFor(captured)
+}
+
+// promptConversationCooldownFingerprint keys the first-hit fingerprint cooldown
+// (ConversationLockTriggerCount > 1). Unlike the legacy replay key it does not
+// require captured current-user text, so a turn whose incident fingerprint is
+// non-public (for example tool context only) is cooled as well.
+func (h *Handler) promptConversationCooldownFingerprint(c *gin.Context, signedBody []byte, endpoint, model string) string {
+	captured, _ := h.promptConversationEvidence(c, signedBody, endpoint, model)
+	return promptPolicyEvidenceFingerprintFor(captured)
 }
 
 func (h *Handler) unsignedUpstreamCyberLockIdentity(c *gin.Context, signedBody []byte, endpoint, model string) (promptConversationLockIdentity, string, bool) {
@@ -432,54 +456,1094 @@ func (h *Handler) resolvePromptConversationLockIdentity(c *gin.Context, cfg prom
 	return promptConversationLockFallbackIdentity(c)
 }
 
-// 指纹重放冷却的存在性闸门:回退身份需要构建完整请求 envelope(全量 body
-// 遍历与脱敏),而绝大多数时间全局根本没有活动的指纹冷却。以短 TTL 缓存
-// "是否存在活动指纹锁"的结论,把每请求的 envelope 构建换成至多每 10 秒一次
-// 的轻量存在性查询。本实例新建指纹锁时立即置位;跨实例的新锁最多延迟一个
-// 闸门 TTL 才可见,对 best-effort 冷却可接受。
-const promptFingerprintReplayGateTTL = 10 * time.Second
+// ---------------------------------------------------------------------------
+// 会话锁运行时：内存索引 + 共享缓存（Redis）+ 后台异步持久化
+//
+// 判锁热路径不再访问 PostgreSQL：
+//   - 本进程内存维护活跃会话锁、用户冷却与指纹冷却索引（带过期清理）；
+//   - 共享缓存（Redis，SharedAcrossInstances）可用时同步读写并以它为准，
+//     供蓝绿双槽共享；不可用或超时时熔断几秒、降级为本进程内存，不报错、
+//     不阻塞；
+//   - prompt_conversation_locks 表只做后台异步持久化与恢复：首次判锁时
+//     后台从表里恢复仍有效的锁，此后每分钟后台刷新一次，补回其它槽写入
+//     的锁、清掉已被管理员解锁或已过期的锁；
+//   - 管理员在本进程解锁时，数据库层通过 release 监听同步清掉内存与共享
+//     缓存里的对应条目。
+// ---------------------------------------------------------------------------
 
-func (h *Handler) hasActiveFingerprintReplayLocks(ctx context.Context, cooldownTTL time.Duration) bool {
-	if h == nil || h.db == nil {
+const (
+	promptConversationLockSharedTimeout   = 250 * time.Millisecond
+	promptConversationLockSharedBackoff   = 5 * time.Second
+	promptConversationLockRefreshInterval = time.Minute
+	promptConversationLockRestoreWait     = 500 * time.Millisecond
+	promptConversationLockRestoreTimeout  = 10 * time.Second
+	promptConversationLockPersistQueue    = 1024
+	promptConversationLockPersistTimeout  = 3 * time.Second
+	promptConversationLockSweepInterval   = time.Minute
+	// 指纹冷却存在性闸门：回退身份需要构建完整请求 envelope(全量 body 遍历与
+	// 脱敏)，而绝大多数时间全局根本没有活动的指纹冷却。本进程内存里有指纹
+	// 冷却时闸门直接打开；否则至多每 10 秒查一次共享缓存里的存在性标记，跨
+	// 实例的新冷却最多延迟一个闸门 TTL 才可见，对 best-effort 冷却可接受。
+	promptFingerprintReplayGateTTL = 10 * time.Second
+
+	promptConversationLockUserKeyPrefix    = "u:"
+	promptConversationLockHitsKeyPrefix    = "h:"
+	promptConversationLockFingerprintGate  = "fp-active"
+	promptConversationLockFingerprintScope = "prompt-fingerprint-replay-lock"
+)
+
+// promptConversationLockStore is the persistence surface used by the runtime.
+// *database.DB implements it; tests substitute counting or failing stubs.
+type promptConversationLockStore interface {
+	LockPromptConversation(context.Context, database.PromptConversationLockInput) (*database.PromptConversationLock, bool, error)
+	ListActivePromptConversationLocks(context.Context, time.Time, int) ([]*database.PromptConversationLock, error)
+	RunBackgroundTask(func(context.Context)) bool
+}
+
+type promptConversationLockEntry struct {
+	item database.PromptConversationLock
+	// ttl is the effective TTL when the entry was written; it only sizes the
+	// shared-cache expiry. Validity checks always use the current policy.
+	ttl time.Duration
+	// sharedDirty marks an entry whose shared-cache write has not succeeded.
+	// A shared-cache miss never drops a dirty entry; the write is retried.
+	sharedDirty bool
+	// persistedAt is when the table confirmed this decision. Zero while the
+	// asynchronous write is pending or when the entry was learned from the
+	// shared cache; only confirmed entries may be dropped by a table refresh.
+	persistedAt time.Time
+}
+
+type promptConversationHit struct {
+	At       int64  `json:"at"`
+	Decision string `json:"decision"`
+}
+
+type promptConversationHitRecord struct {
+	Hits []promptConversationHit `json:"hits"`
+}
+
+type promptConversationPersistJob struct {
+	input database.PromptConversationLockInput
+	cache cache.TokenCache
+}
+
+type promptConversationLockRuntime struct {
+	store promptConversationLockStore
+	// clockOffset shifts the runtime clock in tests (nanoseconds).
+	clockOffset atomic.Int64
+
+	mu               sync.RWMutex
+	locks            map[string]*promptConversationLockEntry
+	users            map[string]*promptConversationLockEntry
+	hits             map[string]promptConversationHitRecord
+	fingerprintLocks int
+
+	lastSweep       atomic.Int64
+	sharedDownUntil atomic.Int64
+
+	gateMu     sync.Mutex
+	gateAt     time.Time
+	gateShared bool
+
+	refreshing  atomic.Bool
+	nextRefresh atomic.Int64
+	restored    atomic.Bool
+	restoreOnce sync.Once
+	restoreDone chan struct{}
+
+	persistQueue   chan promptConversationPersistJob
+	persistRunning atomic.Bool
+	persistPending atomic.Int64
+	persistDropped atomic.Int64
+}
+
+func newPromptConversationLockRuntime(store promptConversationLockStore) *promptConversationLockRuntime {
+	return &promptConversationLockRuntime{
+		store:        store,
+		locks:        make(map[string]*promptConversationLockEntry),
+		users:        make(map[string]*promptConversationLockEntry),
+		hits:         make(map[string]promptConversationHitRecord),
+		restoreDone:  make(chan struct{}),
+		persistQueue: make(chan promptConversationPersistJob, promptConversationLockPersistQueue),
+	}
+}
+
+// promptConversationLocks returns the handler's lock runtime, creating it on
+// first use. Callers must have checked ConversationLockEnabled and h.db, so a
+// disabled feature never allocates the runtime or touches storage.
+func (h *Handler) promptConversationLocks() *promptConversationLockRuntime {
+	if runtime := h.promptLockRuntime.Load(); runtime != nil {
+		return runtime
+	}
+	runtime := newPromptConversationLockRuntime(h.db)
+	if !h.promptLockRuntime.CompareAndSwap(nil, runtime) {
+		return h.promptLockRuntime.Load()
+	}
+	h.db.AddPromptConversationLockReleaseListener(func(release database.PromptConversationLockRelease) {
+		runtime.release(h.cache, release)
+	})
+	return runtime
+}
+
+func (r *promptConversationLockRuntime) clock() time.Time {
+	return time.Now().UTC().Add(time.Duration(r.clockOffset.Load()))
+}
+
+func promptConversationLockEffectiveTTL(kind string, policy promptfilter.ConversationLockPolicy) time.Duration {
+	if kind == database.PromptConversationLockIdentityFingerprintReplay {
+		return policy.UserCooldown
+	}
+	return policy.TTL
+}
+
+// promptConversationLockIndexesUser mirrors the user-cooldown predicate of
+// GetActivePromptConversationRestriction: only a verified upstream CYB expands
+// to the whole platform user; local rule locks stay on the exact session.
+func promptConversationLockIndexesUser(item *database.PromptConversationLock) bool {
+	return item != nil && item.IdentityKind == database.PromptConversationLockIdentityNewAPI &&
+		item.ReasonCode == newAPIUpstreamCyberPolicyReasonCode &&
+		item.Platform != "" && item.NewAPIUserID != ""
+}
+
+// ---- shared cache ----
+
+func (r *promptConversationLockRuntime) shared(tc cache.TokenCache) cache.TokenCache {
+	if tc == nil || !tc.SharedAcrossInstances() {
+		return nil
+	}
+	if until := r.sharedDownUntil.Load(); until != 0 && time.Now().UnixNano() < until {
+		return nil
+	}
+	return tc
+}
+
+// sharedFailed opens the circuit for a short backoff so an unreachable Redis
+// costs at most one timeout per backoff window instead of one per request.
+// Caller cancellations are not backend failures and leave the circuit closed.
+func (r *promptConversationLockRuntime) sharedFailed(parent context.Context, op string, err error) {
+	if err == nil || (parent != nil && parent.Err() != nil) {
+		return
+	}
+	if r.sharedDownUntil.Swap(time.Now().Add(promptConversationLockSharedBackoff).UnixNano()) == 0 {
+		log.Printf("prompt conversation lock shared cache %s failed; enforcing from process memory for %s: %v", op, promptConversationLockSharedBackoff, err)
+	}
+}
+
+func (r *promptConversationLockRuntime) sharedSucceeded(tc cache.TokenCache) {
+	if r.sharedDownUntil.Load() == 0 {
+		return
+	}
+	if r.sharedDownUntil.Swap(0) != 0 {
+		log.Printf("prompt conversation lock shared cache recovered; replaying locks written during the outage")
+		go r.replayDirty(tc)
+	}
+}
+
+func (r *promptConversationLockRuntime) readShared(parent context.Context, tc cache.TokenCache, keys []string) (map[string]json.RawMessage, bool) {
+	tc = r.shared(tc)
+	if tc == nil || len(keys) == 0 {
+		return nil, false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, promptConversationLockSharedTimeout)
+	defer cancel()
+	if len(keys) > 1 {
+		if batch, ok := tc.(cache.RuntimeBatchReader); ok {
+			values, err := batch.GetRuntimeBatch(ctx, database.PromptConversationLockCacheNamespace, keys)
+			if err != nil {
+				r.sharedFailed(parent, "read", err)
+				return nil, false
+			}
+			r.sharedSucceeded(tc)
+			return values, true
+		}
+	}
+	values := make(map[string]json.RawMessage, len(keys))
+	for _, key := range keys {
+		raw, found, err := tc.GetRuntime(ctx, database.PromptConversationLockCacheNamespace, key)
+		if err != nil {
+			r.sharedFailed(parent, "read", err)
+			return nil, false
+		}
+		if found {
+			values[key] = raw
+		}
+	}
+	r.sharedSucceeded(tc)
+	return values, true
+}
+
+// writeShared stores one entry with its remaining lifetime. The context is
+// detached from the request: a client that disconnects right after a CYB must
+// not leave the lock unpublished to the other slot.
+func (r *promptConversationLockRuntime) writeShared(parent context.Context, tc cache.TokenCache, key string, entry *promptConversationLockEntry, item database.PromptConversationLock, ttl time.Duration) bool {
+	if tc == nil {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = time.Duration(promptfilter.MaxConversationLockTTLMinutes) * time.Minute
+	}
+	remaining := item.LockedAt.Add(ttl).Sub(r.clock())
+	if remaining <= 0 {
+		return false
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return false
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), promptConversationLockSharedTimeout)
+	defer cancel()
+	if err := tc.SetRuntime(ctx, database.PromptConversationLockCacheNamespace, key, raw, remaining); err != nil {
+		r.sharedFailed(nil, "write", err)
+		return false
+	}
+	if entry != nil {
+		r.mu.Lock()
+		entry.sharedDirty = false
+		r.mu.Unlock()
+	}
+	r.sharedSucceeded(tc)
+	return true
+}
+
+func (r *promptConversationLockRuntime) deleteShared(tc cache.TokenCache, keys ...string) {
+	tc = r.shared(tc)
+	if tc == nil || len(keys) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), promptConversationLockSharedTimeout)
+	defer cancel()
+	for _, key := range keys {
+		if err := tc.DeleteRuntime(ctx, database.PromptConversationLockCacheNamespace, key); err != nil {
+			r.sharedFailed(nil, "delete", err)
+			return
+		}
+	}
+}
+
+// replayDirty republishes entries written while the shared cache was down.
+func (r *promptConversationLockRuntime) replayDirty(tc cache.TokenCache) {
+	type pending struct {
+		key   string
+		entry *promptConversationLockEntry
+		item  database.PromptConversationLock
+		ttl   time.Duration
+	}
+	r.mu.RLock()
+	items := make([]pending, 0)
+	for key, entry := range r.locks {
+		if entry.sharedDirty {
+			items = append(items, pending{key: key, entry: entry, item: entry.item, ttl: entry.ttl})
+		}
+	}
+	for key, entry := range r.users {
+		if entry.sharedDirty {
+			items = append(items, pending{key: promptConversationLockUserKeyPrefix + key, entry: entry, item: entry.item, ttl: entry.ttl})
+		}
+	}
+	r.mu.RUnlock()
+	for _, item := range items {
+		if !r.writeShared(context.Background(), r.shared(tc), item.key, item.entry, item.item, item.ttl) {
+			return
+		}
+	}
+}
+
+// ---- memory index ----
+
+func (r *promptConversationLockRuntime) index(user bool) map[string]*promptConversationLockEntry {
+	if user {
+		return r.users
+	}
+	return r.locks
+}
+
+func (r *promptConversationLockRuntime) putLocked(key string, entry *promptConversationLockEntry) {
+	if previous := r.locks[key]; previous != nil && previous.item.IdentityKind == database.PromptConversationLockIdentityFingerprintReplay {
+		r.fingerprintLocks--
+	}
+	r.locks[key] = entry
+	if entry.item.IdentityKind == database.PromptConversationLockIdentityFingerprintReplay {
+		r.fingerprintLocks++
+	}
+}
+
+func (r *promptConversationLockRuntime) removeLocked(key string) {
+	previous := r.locks[key]
+	if previous == nil {
+		return
+	}
+	if previous.item.IdentityKind == database.PromptConversationLockIdentityFingerprintReplay {
+		r.fingerprintLocks--
+	}
+	delete(r.locks, key)
+}
+
+func (r *promptConversationLockRuntime) memory(key string, ttl time.Duration, now time.Time, user bool) (*database.PromptConversationLock, *promptConversationLockEntry) {
+	r.mu.RLock()
+	entry := r.index(user)[key]
+	var item database.PromptConversationLock
+	if entry != nil {
+		item = entry.item
+	}
+	r.mu.RUnlock()
+	if entry == nil || item.Status != database.PromptConversationLockStatusActive || promptConversationLockExpiredAt(&item, ttl, now) {
+		return nil, nil
+	}
+	return &item, entry
+}
+
+// observeShared records a lock read from the shared cache, e.g. one written by
+// the other blue/green slot, so a later shared-cache outage still enforces it.
+func (r *promptConversationLockRuntime) observeShared(key string, item database.PromptConversationLock, ttl time.Duration, user bool) {
+	r.mu.RLock()
+	current := r.index(user)[key]
+	same := current != nil && current.item.DecisionID == item.DecisionID && current.item.LockedAt.Equal(item.LockedAt) && !current.sharedDirty
+	r.mu.RUnlock()
+	if same {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current = r.index(user)[key]
+	if current != nil && current.item.DecisionID == item.DecisionID && current.item.LockedAt.Equal(item.LockedAt) {
+		current.sharedDirty = false
+		return
+	}
+	entry := &promptConversationLockEntry{item: item, ttl: ttl}
+	if current != nil && current.item.DecisionID == item.DecisionID {
+		entry.persistedAt = current.persistedAt
+	}
+	if user {
+		r.users[key] = entry
+		return
+	}
+	r.putLocked(key, entry)
+}
+
+// forgetIf drops an entry only if it is still the one the caller inspected
+// and its shared write succeeded; a concurrent activation is never discarded.
+func (r *promptConversationLockRuntime) forgetIf(key string, entry *promptConversationLockEntry, user bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := r.index(user)[key]
+	if current == nil || (entry != nil && current != entry) || current.sharedDirty {
+		return
+	}
+	if user {
+		delete(r.users, key)
+		return
+	}
+	r.removeLocked(key)
+}
+
+// resolve answers one lookup. A healthy shared cache is authoritative so that
+// an unlock or expiry on the other slot is honored; process memory answers
+// when the shared cache is absent or unreachable.
+func (r *promptConversationLockRuntime) resolve(ctx context.Context, tc cache.TokenCache, memoryKey, sharedKey string, ttl time.Duration, values map[string]json.RawMessage, sharedOK, user bool) *database.PromptConversationLock {
+	if memoryKey == "" {
+		return nil
+	}
+	now := r.clock()
+	if sharedOK {
+		if raw, found := values[sharedKey]; found {
+			var item database.PromptConversationLock
+			if json.Unmarshal(raw, &item) == nil && item.Status == database.PromptConversationLockStatusActive && !promptConversationLockExpiredAt(&item, ttl, now) {
+				r.observeShared(memoryKey, item, ttl, user)
+				return &item
+			}
+			r.forgetIf(memoryKey, nil, user)
+			r.deleteShared(tc, sharedKey)
+			return nil
+		}
+		item, entry := r.memory(memoryKey, ttl, now, user)
+		if item == nil {
+			return nil
+		}
+		r.mu.RLock()
+		dirty := entry.sharedDirty
+		snapshot, entryTTL := entry.item, entry.ttl
+		r.mu.RUnlock()
+		if dirty {
+			// This instance's own write never reached the shared cache (outage
+			// or timeout). Keep enforcing it and retry the publication.
+			r.writeShared(ctx, r.shared(tc), sharedKey, entry, snapshot, entryTTL)
+			return item
+		}
+		r.forgetIf(memoryKey, entry, user)
+		return nil
+	}
+	item, _ := r.memory(memoryKey, ttl, now, user)
+	return item
+}
+
+func (r *promptConversationLockRuntime) lockFor(ctx context.Context, tc cache.TokenCache, key string, ttl time.Duration, values map[string]json.RawMessage, sharedOK bool) *database.PromptConversationLock {
+	return r.resolve(ctx, tc, key, key, ttl, values, sharedOK, false)
+}
+
+func (r *promptConversationLockRuntime) userCooldownFor(ctx context.Context, tc cache.TokenCache, userKey string, ttl time.Duration, values map[string]json.RawMessage, sharedOK bool) *database.PromptConversationLock {
+	return r.resolve(ctx, tc, userKey, promptConversationLockUserKeyPrefix+userKey, ttl, values, sharedOK, true)
+}
+
+// ---- fingerprint gate ----
+
+func (r *promptConversationLockRuntime) fingerprintGateOpen(ctx context.Context, tc cache.TokenCache) bool {
+	r.mu.RLock()
+	local := r.fingerprintLocks > 0
+	r.mu.RUnlock()
+	if local {
+		return true
+	}
+	shared := r.shared(tc)
+	if shared == nil {
 		return false
 	}
 	now := time.Now()
-	h.fpReplayGateMu.Lock()
-	if !h.fpReplayGateAt.IsZero() && now.Sub(h.fpReplayGateAt) < promptFingerprintReplayGateTTL {
-		active := h.fpReplayGateActive
-		h.fpReplayGateMu.Unlock()
-		return active
+	r.gateMu.Lock()
+	if !r.gateAt.IsZero() && now.Sub(r.gateAt) < promptFingerprintReplayGateTTL {
+		open := r.gateShared
+		r.gateMu.Unlock()
+		return open
 	}
-	h.fpReplayGateMu.Unlock()
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	r.gateMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	readCtx, cancel := context.WithTimeout(ctx, promptConversationLockSharedTimeout)
 	defer cancel()
-	active, err := h.db.HasActivePromptFingerprintReplayLocks(checkCtx, cooldownTTL)
+	_, found, err := shared.GetRuntime(readCtx, database.PromptConversationLockCacheNamespace, promptConversationLockFingerprintGate)
 	if err != nil {
-		// 查询失败不缓存结论,并按"可能有锁"放行后续检查:冷却语义优先于省 CPU。
-		return true
+		r.sharedFailed(ctx, "read", err)
+		return false
 	}
-	h.fpReplayGateMu.Lock()
-	h.fpReplayGateAt = now
-	h.fpReplayGateActive = active
-	h.fpReplayGateMu.Unlock()
-	return active
+	r.sharedSucceeded(shared)
+	r.gateMu.Lock()
+	r.gateAt = now
+	r.gateShared = found
+	r.gateMu.Unlock()
+	return found
 }
 
-func (h *Handler) markFingerprintReplayLockCreated() {
-	if h == nil {
+func (r *promptConversationLockRuntime) markFingerprintGate(ctx context.Context, tc cache.TokenCache, ttl time.Duration) {
+	r.gateMu.Lock()
+	r.gateAt = time.Now()
+	r.gateShared = true
+	r.gateMu.Unlock()
+	shared := r.shared(tc)
+	if shared == nil || ttl <= 0 {
 		return
 	}
-	h.fpReplayGateMu.Lock()
-	h.fpReplayGateAt = time.Now()
-	h.fpReplayGateActive = true
-	h.fpReplayGateMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), promptConversationLockSharedTimeout)
+	defer cancel()
+	if err := shared.SetRuntime(writeCtx, database.PromptConversationLockCacheNamespace, promptConversationLockFingerprintGate, json.RawMessage(`{"active":true}`), ttl); err != nil {
+		r.sharedFailed(nil, "write", err)
+	}
 }
+
+// ---- activation and trigger counting ----
+
+// activate makes a lock effective immediately in process memory and the shared
+// cache, then queues the table write. Replaying the decision that is already
+// active is idempotent, matching LockPromptConversation.
+func (r *promptConversationLockRuntime) activate(ctx context.Context, tc cache.TokenCache, raw database.PromptConversationLockInput, policy promptfilter.ConversationLockPolicy) *database.PromptConversationLock {
+	input, err := database.NormalizePromptConversationLockInput(raw)
+	if err != nil {
+		log.Printf("activate prompt conversation lock rejected decision=%s: %v", raw.DecisionID, err)
+		return nil
+	}
+	r.maybeSweep(policy)
+	ttl := promptConversationLockEffectiveTTL(input.IdentityKind, policy)
+	now := r.clock()
+	r.mu.Lock()
+	current := r.locks[input.LockKey]
+	if current != nil && current.item.Status == database.PromptConversationLockStatusActive && current.item.DecisionID == input.DecisionID {
+		item := current.item
+		r.mu.Unlock()
+		return &item
+	}
+	item := database.PromptConversationLock{
+		LockKey: input.LockKey, Status: database.PromptConversationLockStatusActive, IdentityKind: input.IdentityKind,
+		Platform: input.Platform, NewAPIUserID: input.NewAPIUserID,
+		SessionFingerprint: input.SessionFingerprint, SessionHash: input.SessionHash,
+		IncidentID: input.IncidentID, DecisionID: input.DecisionID, RequestID: input.RequestID,
+		ReasonCode: input.ReasonCode, Endpoint: input.Endpoint, Model: input.Model,
+		TriggerCount: 1, LockedAt: input.LockedAt, CreatedAt: now, UpdatedAt: now,
+	}
+	if current != nil {
+		item.ID = current.item.ID
+		item.TriggerCount = current.item.TriggerCount + 1
+		item.UnlockCount = current.item.UnlockCount
+		if !current.item.CreatedAt.IsZero() {
+			item.CreatedAt = current.item.CreatedAt
+		}
+	}
+	entry := &promptConversationLockEntry{item: item, ttl: ttl, sharedDirty: true}
+	r.putLocked(input.LockKey, entry)
+	var userEntry *promptConversationLockEntry
+	userKey := ""
+	if !policy.SessionOnly && promptConversationLockIndexesUser(&item) {
+		userKey = promptUserCooldownLockKey(item.Platform, item.NewAPIUserID)
+		userEntry = &promptConversationLockEntry{item: item, ttl: policy.UserCooldown, sharedDirty: true}
+		r.users[userKey] = userEntry
+	}
+	r.mu.Unlock()
+
+	if shared := r.shared(tc); shared != nil {
+		if r.writeShared(ctx, shared, input.LockKey, entry, item, ttl) && userEntry != nil {
+			r.writeShared(ctx, shared, promptConversationLockUserKeyPrefix+userKey, userEntry, item, policy.UserCooldown)
+		}
+	}
+	if item.IdentityKind == database.PromptConversationLockIdentityFingerprintReplay {
+		r.markFingerprintGate(ctx, tc, ttl)
+	}
+	r.enqueuePersist(input, tc)
+	return &item
+}
+
+// recordConversationHit adds one upstream CYB decision to the conversation's
+// sliding window and returns how many distinct decisions fall inside it.
+// The window lives in memory and the shared cache only: it is short-lived
+// state and the lock table has no column for it.
+//
+// The shared record is read outside r.mu, so two decisions of one conversation
+// arriving together can both read it before either writes it back. The window
+// is therefore rebuilt under r.mu from the union of the shared record and this
+// process's record (deduplicated by decision), which counts concurrent
+// decisions of this process correctly. Across blue/green slots the shared
+// cache has no compare-and-swap: concurrent writes from two slots remain
+// last-writer-wins, so cross-slot counting is best effort.
+func (r *promptConversationLockRuntime) recordConversationHit(ctx context.Context, tc cache.TokenCache, conversationKey, decisionID string, policy promptfilter.ConversationLockPolicy) int {
+	now := r.clock()
+	cutoff := now.Add(-policy.Window).UnixMilli()
+	sharedKey := promptConversationLockHitsKeyPrefix + conversationKey
+	var sharedRecord promptConversationHitRecord
+	values, sharedOK := r.readShared(ctx, tc, []string{sharedKey})
+	if sharedOK {
+		if raw, found := values[sharedKey]; found {
+			_ = json.Unmarshal(raw, &sharedRecord)
+		}
+	}
+	r.mu.Lock()
+	memoryRecord := r.hits[conversationKey]
+	hits := make([]promptConversationHit, 0, len(sharedRecord.Hits)+len(memoryRecord.Hits)+1)
+	positions := make(map[string]int, cap(hits))
+	add := func(hit promptConversationHit) {
+		if hit.At <= cutoff || hit.Decision == "" {
+			return
+		}
+		if index, exists := positions[hit.Decision]; exists {
+			// The same decision recorded twice keeps its first observation.
+			hits[index].At = min(hits[index].At, hit.At)
+			return
+		}
+		positions[hit.Decision] = len(hits)
+		hits = append(hits, hit)
+	}
+	for _, hit := range sharedRecord.Hits {
+		add(hit)
+	}
+	for _, hit := range memoryRecord.Hits {
+		add(hit)
+	}
+	add(promptConversationHit{At: now.UnixMilli(), Decision: decisionID})
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].At < hits[j].At })
+	if len(hits) > promptfilter.MaxConversationLockTriggerCount {
+		hits = hits[len(hits)-promptfilter.MaxConversationLockTriggerCount:]
+	}
+	record := promptConversationHitRecord{Hits: hits}
+	r.hits[conversationKey] = record
+	r.mu.Unlock()
+	if shared := r.shared(tc); shared != nil {
+		if raw, err := json.Marshal(record); err == nil {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), promptConversationLockSharedTimeout)
+			if err := shared.SetRuntime(writeCtx, database.PromptConversationLockCacheNamespace, sharedKey, raw, policy.Window); err != nil {
+				r.sharedFailed(nil, "write", err)
+			}
+			cancel()
+		}
+	}
+	return len(hits)
+}
+
+// ---- asynchronous persistence ----
+
+func (r *promptConversationLockRuntime) enqueuePersist(input database.PromptConversationLockInput, tc cache.TokenCache) {
+	if r.store == nil {
+		return
+	}
+	r.persistPending.Add(1)
+	select {
+	case r.persistQueue <- promptConversationPersistJob{input: input, cache: tc}:
+	default:
+		r.persistPending.Add(-1)
+		r.persistDropped.Add(1)
+		log.Printf("prompt conversation lock persistence queue full; lock stays enforced in memory/shared cache decision=%s", input.DecisionID)
+		return
+	}
+	r.startPersistWorker()
+}
+
+func (r *promptConversationLockRuntime) startPersistWorker() {
+	if !r.persistRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if r.store.RunBackgroundTask(r.persistLoop) {
+		return
+	}
+	r.persistRunning.Store(false)
+	// The database is shutting down; nothing can be written any more.
+	for {
+		select {
+		case job := <-r.persistQueue:
+			r.persistPending.Add(-1)
+			log.Printf("prompt conversation lock not persisted, database closing decision=%s", job.input.DecisionID)
+		default:
+			return
+		}
+	}
+}
+
+// persistLoop drains the queue and exits once it is empty, so no goroutine
+// outlives the burst that created it; DB.Close drains a running loop.
+func (r *promptConversationLockRuntime) persistLoop(ctx context.Context) {
+	for {
+		select {
+		case job := <-r.persistQueue:
+			r.persistOne(ctx, job)
+			r.persistPending.Add(-1)
+		default:
+			r.persistRunning.Store(false)
+			if len(r.persistQueue) == 0 || !r.persistRunning.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}
+}
+
+func (r *promptConversationLockRuntime) persistOne(ctx context.Context, job promptConversationPersistJob) {
+	writeCtx, cancel := context.WithTimeout(ctx, promptConversationLockPersistTimeout)
+	defer cancel()
+	item, _, err := r.store.LockPromptConversation(writeCtx, job.input)
+	if err != nil {
+		log.Printf("persist prompt conversation lock failed decision=%s: %v", job.input.DecisionID, err)
+		return
+	}
+	r.persisted(job.input, item, job.cache)
+}
+
+// persisted reconciles the table's answer with the memory index. The table
+// refuses to re-activate a decision an administrator already unlocked; the
+// in-memory activation of that replay is withdrawn here.
+func (r *promptConversationLockRuntime) persisted(input database.PromptConversationLockInput, item *database.PromptConversationLock, tc cache.TokenCache) {
+	now := r.clock()
+	var deletes []string
+	r.mu.Lock()
+	entry := r.locks[input.LockKey]
+	if entry == nil || entry.item.DecisionID != input.DecisionID {
+		r.mu.Unlock()
+		return
+	}
+	userKey := ""
+	if promptConversationLockIndexesUser(&entry.item) {
+		userKey = promptUserCooldownLockKey(entry.item.Platform, entry.item.NewAPIUserID)
+	}
+	userEntry := r.users[userKey]
+	if userEntry != nil && (userEntry.item.LockKey != input.LockKey || userEntry.item.DecisionID != input.DecisionID) {
+		userEntry = nil
+	}
+	if item == nil || item.Status != database.PromptConversationLockStatusActive {
+		r.removeLocked(input.LockKey)
+		deletes = append(deletes, input.LockKey)
+		if userEntry != nil {
+			delete(r.users, userKey)
+			deletes = append(deletes, promptConversationLockUserKeyPrefix+userKey)
+		}
+	} else {
+		for _, target := range []*promptConversationLockEntry{entry, userEntry} {
+			if target == nil {
+				continue
+			}
+			target.item.ID = item.ID
+			target.item.TriggerCount = item.TriggerCount
+			target.item.UnlockCount = item.UnlockCount
+			target.item.CreatedAt = item.CreatedAt
+			target.persistedAt = now
+		}
+	}
+	r.mu.Unlock()
+	r.deleteShared(tc, deletes...)
+}
+
+// ---- restore, refresh, release and sweep ----
+
+func (r *promptConversationLockRuntime) markRestored() {
+	r.restoreOnce.Do(func() {
+		r.restored.Store(true)
+		close(r.restoreDone)
+	})
+}
+
+// ensureRestored schedules the background table refresh and, only before the
+// first restore has finished and only when no shared cache can answer, waits a
+// bounded moment for it. The wait happens at most once per process start; a
+// request never runs the table query itself.
+func (r *promptConversationLockRuntime) ensureRestored(ctx context.Context, tc cache.TokenCache, policy promptfilter.ConversationLockPolicy) {
+	r.maybeRefresh(tc, policy)
+	if r.restored.Load() || r.shared(tc) != nil {
+		return
+	}
+	timer := time.NewTimer(promptConversationLockRestoreWait)
+	defer timer.Stop()
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	select {
+	case <-r.restoreDone:
+	case <-timer.C:
+	case <-done:
+	}
+}
+
+func (r *promptConversationLockRuntime) maybeRefresh(tc cache.TokenCache, policy promptfilter.ConversationLockPolicy) {
+	if r.store == nil {
+		r.markRestored()
+		return
+	}
+	now := time.Now().UnixNano()
+	if now < r.nextRefresh.Load() || !r.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	r.nextRefresh.Store(now + int64(promptConversationLockRefreshInterval))
+	if !r.store.RunBackgroundTask(func(ctx context.Context) {
+		defer r.refreshing.Store(false)
+		defer r.markRestored()
+		r.refresh(ctx, tc, policy)
+	}) {
+		r.refreshing.Store(false)
+		r.markRestored()
+	}
+}
+
+// refresh rebuilds the memory index from the lock table: rows still valid
+// under the current policy are added (and republished to the shared cache,
+// which also extends entries an older slot cached for only 30 seconds), and
+// entries the table confirmed earlier but no longer reports active are
+// dropped, which is how an unlock performed on the other slot reaches this
+// instance while the shared cache is unavailable.
+func (r *promptConversationLockRuntime) refresh(ctx context.Context, tc cache.TokenCache, policy promptfilter.ConversationLockPolicy) {
+	started := r.clock()
+	horizon := policy.TTL
+	if policy.UserCooldown > horizon {
+		horizon = policy.UserCooldown
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, promptConversationLockRestoreTimeout)
+	rows, err := r.store.ListActivePromptConversationLocks(queryCtx, started.Add(-horizon), database.MaxActivePromptConversationLockRestoreRows)
+	cancel()
+	if err != nil {
+		log.Printf("restore prompt conversation locks failed: %v", err)
+		return
+	}
+	complete := len(rows) < database.MaxActivePromptConversationLockRestoreRows
+	type sharedWrite struct {
+		key   string
+		entry *promptConversationLockEntry
+		item  database.PromptConversationLock
+		ttl   time.Duration
+	}
+	var writes []sharedWrite
+	var deletes []string
+	active := make(map[string]struct{}, len(rows))
+	r.mu.Lock()
+	// Rows arrive newest first; apply oldest first so the newest row wins.
+	for index := len(rows) - 1; index >= 0; index-- {
+		row := rows[index]
+		if row == nil || row.Status != database.PromptConversationLockStatusActive {
+			continue
+		}
+		ttl := promptConversationLockEffectiveTTL(row.IdentityKind, policy)
+		if promptConversationLockExpiredAt(row, ttl, started) {
+			continue
+		}
+		active[row.LockKey] = struct{}{}
+		current := r.locks[row.LockKey]
+		switch {
+		case current != nil && current.item.DecisionID == row.DecisionID:
+			current.item.ID = row.ID
+			current.item.TriggerCount = row.TriggerCount
+			current.item.UnlockCount = row.UnlockCount
+			current.item.CreatedAt = row.CreatedAt
+			if current.persistedAt.IsZero() {
+				current.persistedAt = started
+			}
+		case current == nil || row.LockedAt.After(current.item.LockedAt):
+			entry := &promptConversationLockEntry{item: *row, ttl: ttl, sharedDirty: true, persistedAt: started}
+			r.putLocked(row.LockKey, entry)
+			writes = append(writes, sharedWrite{key: row.LockKey, entry: entry, item: *row, ttl: ttl})
+		}
+		if policy.SessionOnly || !promptConversationLockIndexesUser(row) || promptConversationLockExpiredAt(row, policy.UserCooldown, started) {
+			continue
+		}
+		userKey := promptUserCooldownLockKey(row.Platform, row.NewAPIUserID)
+		currentUser := r.users[userKey]
+		switch {
+		case currentUser != nil && currentUser.item.LockKey == row.LockKey && currentUser.item.DecisionID == row.DecisionID:
+			if currentUser.persistedAt.IsZero() {
+				currentUser.persistedAt = started
+			}
+		case currentUser == nil || row.LockedAt.After(currentUser.item.LockedAt):
+			entry := &promptConversationLockEntry{item: *row, ttl: policy.UserCooldown, sharedDirty: true, persistedAt: started}
+			r.users[userKey] = entry
+			writes = append(writes, sharedWrite{key: promptConversationLockUserKeyPrefix + userKey, entry: entry, item: *row, ttl: policy.UserCooldown})
+		}
+	}
+	if complete {
+		for key, entry := range r.locks {
+			if _, ok := active[key]; ok || entry.persistedAt.IsZero() || !entry.persistedAt.Before(started) {
+				continue
+			}
+			r.removeLocked(key)
+			deletes = append(deletes, key)
+		}
+		for userKey, entry := range r.users {
+			if _, ok := active[entry.item.LockKey]; ok || entry.persistedAt.IsZero() || !entry.persistedAt.Before(started) {
+				continue
+			}
+			delete(r.users, userKey)
+			deletes = append(deletes, promptConversationLockUserKeyPrefix+userKey)
+		}
+	}
+	r.mu.Unlock()
+	if shared := r.shared(tc); shared != nil {
+		for _, write := range writes {
+			if !r.writeShared(ctx, shared, write.key, write.entry, write.item, write.ttl) {
+				break
+			}
+		}
+		r.deleteShared(shared, deletes...)
+	}
+}
+
+// release drops entries an administrator unlocked through this process's
+// database handle (or that the table expired). The admin handler deletes the
+// lock keys and, through ReleasePromptConversationSharedState, the derived
+// user-cooldown and trigger-window keys from the shared cache itself; this
+// listener repeats those shared deletes (idempotent) and clears process memory.
+func (r *promptConversationLockRuntime) release(tc cache.TokenCache, release database.PromptConversationLockRelease) {
+	deletes := make([]string, 0, len(release.LockKeys)*2+1)
+	released := make(map[string]struct{}, len(release.LockKeys))
+	r.mu.Lock()
+	for _, key := range release.LockKeys {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		released[key] = struct{}{}
+		r.removeLocked(key)
+		delete(r.hits, key)
+		deletes = append(deletes, key, promptConversationLockHitsKeyPrefix+key)
+	}
+	for userKey, entry := range r.users {
+		if _, ok := released[entry.item.LockKey]; ok {
+			delete(r.users, userKey)
+			deletes = append(deletes, promptConversationLockUserKeyPrefix+userKey)
+		}
+	}
+	if platform, userID := strings.TrimSpace(release.Platform), strings.TrimSpace(release.NewAPIUserID); platform != "" && userID != "" {
+		userKey := promptUserCooldownLockKey(platform, userID)
+		delete(r.users, userKey)
+		deletes = append(deletes, promptConversationLockUserKeyPrefix+userKey)
+	}
+	r.mu.Unlock()
+	r.deleteShared(tc, deletes...)
+}
+
+// ReleasePromptConversationSharedState deletes, directly from the shared cache,
+// the entries derived from released locks that only the relay knows how to
+// name: the trigger-window key (h:<lock key>) of every released lock and the
+// user-cooldown key (u:<user key>) — for a user-scope release always, for a
+// conversation-scope release only when the cached cooldown was created by one
+// of the released locks (unlocked carries those lock rows). The admin unlock
+// handler calls it after the table update, so an unlock reaches the other
+// blue/green slot even when this process never built its lock runtime, whose
+// release listener otherwise performs the same deletes. The lock keys
+// themselves are deleted by the caller.
+func ReleasePromptConversationSharedState(ctx context.Context, tc cache.TokenCache, release database.PromptConversationLockRelease, unlocked ...*database.PromptConversationLock) {
+	if tc == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	released := make(map[string]struct{}, len(release.LockKeys))
+	deletes := make([]string, 0, len(release.LockKeys)+1+len(unlocked))
+	for _, key := range release.LockKeys {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		released[key] = struct{}{}
+		deletes = append(deletes, promptConversationLockHitsKeyPrefix+key)
+	}
+	if platform, userID := strings.ToLower(strings.TrimSpace(release.Platform)), strings.TrimSpace(release.NewAPIUserID); platform != "" && userID != "" {
+		deletes = append(deletes, promptConversationLockUserKeyPrefix+promptUserCooldownLockKey(platform, userID))
+	}
+	for _, item := range unlocked {
+		if !promptConversationLockIndexesUser(item) {
+			continue
+		}
+		userKey := promptConversationLockUserKeyPrefix + promptUserCooldownLockKey(item.Platform, item.NewAPIUserID)
+		raw, found, err := tc.GetRuntime(ctx, database.PromptConversationLockCacheNamespace, userKey)
+		if err != nil || !found {
+			continue
+		}
+		var cached database.PromptConversationLock
+		if json.Unmarshal(raw, &cached) != nil {
+			continue
+		}
+		if _, ok := released[strings.ToLower(strings.TrimSpace(cached.LockKey))]; ok {
+			deletes = append(deletes, userKey)
+		}
+	}
+	for _, key := range deletes {
+		_ = tc.DeleteRuntime(ctx, database.PromptConversationLockCacheNamespace, key)
+	}
+}
+
+func (r *promptConversationLockRuntime) maybeSweep(policy promptfilter.ConversationLockPolicy) {
+	now := r.clock()
+	last := r.lastSweep.Load()
+	if last != 0 && now.UnixNano()-last < int64(promptConversationLockSweepInterval) {
+		return
+	}
+	if !r.lastSweep.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	cutoff := now.Add(-policy.Window).UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, entry := range r.locks {
+		if entry.item.Status != database.PromptConversationLockStatusActive ||
+			promptConversationLockExpiredAt(&entry.item, promptConversationLockEffectiveTTL(entry.item.IdentityKind, policy), now) {
+			r.removeLocked(key)
+		}
+	}
+	for key, entry := range r.users {
+		if promptConversationLockExpiredAt(&entry.item, policy.UserCooldown, now) {
+			delete(r.users, key)
+		}
+	}
+	for key, record := range r.hits {
+		if len(record.Hits) == 0 || record.Hits[len(record.Hits)-1].At <= cutoff {
+			delete(r.hits, key)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 指纹冷却身份（首撞只冷指纹）
+// ---------------------------------------------------------------------------
+
+// promptFingerprintCoolable reports whether a replay fingerprint names concrete
+// prompt text. promptPolicyEvidenceFingerprintFor returns "" when nothing
+// could be extracted — the request whose incident lands in the shared
+// cyber-insufficient bucket — and such a bucket must never be cooled: one
+// cooldown would block every unrelated request that also lacks text.
+func promptFingerprintCoolable(fingerprint string) bool {
+	if len(fingerprint) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(fingerprint)
+	return err == nil
+}
+
+// promptConversationFingerprintCooldownIdentity scopes a first-hit fingerprint
+// cooldown to the conversation's subject: the verified platform user, or the
+// downstream API key of a Codex-local session. It reuses the fingerprint_replay
+// row shape so the admin console lists and unlocks it like any replay lock.
+func promptConversationFingerprintCooldownIdentity(conversation promptConversationLockIdentity, fingerprint string) (promptConversationLockIdentity, bool) {
+	fingerprint = strings.ToLower(strings.TrimSpace(fingerprint))
+	if !promptFingerprintCoolable(fingerprint) {
+		return promptConversationLockIdentity{}, false
+	}
+	subject := ""
+	switch conversation.Kind {
+	case database.PromptConversationLockIdentityNewAPI:
+		if conversation.Platform == "" || conversation.NewAPIUserID == "" {
+			return promptConversationLockIdentity{}, false
+		}
+		subject = "newapi:" + conversation.Platform + ":" + conversation.NewAPIUserID
+	case database.PromptConversationLockIdentityCodexSession:
+		subject = strings.TrimSpace(conversation.NewAPIUserID)
+	}
+	if subject == "" {
+		return promptConversationLockIdentity{}, false
+	}
+	return promptConversationLockIdentity{
+		Kind:               database.PromptConversationLockIdentityFingerprintReplay,
+		LockKey:            promptfilter.StableEvidenceFingerprint(promptConversationLockFingerprintScope, subject+"\x00"+fingerprint),
+		Platform:           promptFingerprintReplayPlatform,
+		NewAPIUserID:       subject,
+		SessionFingerprint: fingerprint[:32],
+		SessionHash:        fingerprint,
+	}, true
+}
+
+func (h *Handler) activeConversationFingerprintCooldown(c *gin.Context, runtime *promptConversationLockRuntime, conversation promptConversationLockIdentity, policy promptfilter.ConversationLockPolicy, signedBody []byte, endpoint, model string) *database.PromptConversationLock {
+	ctx := c.Request.Context()
+	if !runtime.fingerprintGateOpen(ctx, h.cache) {
+		return nil
+	}
+	identity, ok := promptConversationFingerprintCooldownIdentity(conversation, h.promptConversationCooldownFingerprint(c, signedBody, endpoint, model))
+	if !ok {
+		return nil
+	}
+	values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
+	return runtime.lockFor(ctx, h.cache, identity.LockKey, policy.UserCooldown, values, sharedOK)
+}
+
+// coolPromptFingerprintAfterFirstCYB handles a CYB that has not yet reached
+// ConversationLockTriggerCount: only the exact non-public prompt fingerprint
+// is cooled; the conversation and the user stay unlocked.
+func (h *Handler) coolPromptFingerprintAfterFirstCYB(c *gin.Context, runtime *promptConversationLockRuntime, conversation promptConversationLockIdentity, policy promptfilter.ConversationLockPolicy, endpoint, model, incidentID, decisionID, requestID string) {
+	identity, ok := promptConversationFingerprintCooldownIdentity(conversation, h.promptConversationCooldownFingerprint(c, ingressRequestBody(c, nil), endpoint, model))
+	if !ok {
+		return
+	}
+	runtime.activate(context.WithoutCancel(c.Request.Context()), h.cache, database.PromptConversationLockInput{
+		LockKey: identity.LockKey, IdentityKind: identity.Kind,
+		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
+		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
+		IncidentID: incidentID, DecisionID: decisionID, RequestID: requestID,
+		ReasonCode: promptFingerprintReplayReasonCode, Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
+	}, policy)
+}
+
+// ---------------------------------------------------------------------------
+// 判锁与加锁入口
+// ---------------------------------------------------------------------------
 
 func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.Config, signedBody []byte, endpoint, model string) (*database.PromptConversationLock, bool) {
 	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return nil, false
 	}
-	lockTTL := promptConversationLockTTL(cfg)
+	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
+	runtime := h.promptConversationLocks()
+	ctx := c.Request.Context()
+	runtime.ensureRestored(ctx, h.cache, policy)
+	runtime.maybeSweep(policy)
 	policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody)
 	if verified {
 		userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
@@ -487,92 +1551,101 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 			return nil, false
 		}
 		conversationIdentity, hasConversationIdentity := verifiedPromptConversationLockIdentity(c, policyContext)
-		lockKey := ""
-		if hasConversationIdentity {
-			lockKey = conversationIdentity.LockKey
+		if policy.SessionOnly {
+			if !hasConversationIdentity {
+				// Global session-only mode never applies user-wide cooldowns;
+				// sessionless requests fall through to per-prompt fingerprint
+				// cooldown checked after local evaluation.
+				return nil, false
+			}
+			values, sharedOK := runtime.readShared(ctx, h.cache, []string{conversationIdentity.LockKey})
+			if item := runtime.lockFor(ctx, h.cache, conversationIdentity.LockKey, policy.TTL, values, sharedOK); item != nil {
+				return promptCyberRestrictionLock(item, true), true
+			}
+			return nil, false
 		}
-		if hasConversationIdentity && h.cache != nil {
-			if raw, found, err := h.cache.GetRuntime(c.Request.Context(), database.PromptConversationLockCacheNamespace, conversationIdentity.LockKey); err == nil && found {
-				var item database.PromptConversationLock
-				if json.Unmarshal(raw, &item) == nil && item.Status == database.PromptConversationLockStatusActive && !promptConversationLockExpired(&item, lockTTL) {
-					return promptCyberRestrictionLock(&item, true), true
-				}
-				_ = h.cache.DeleteRuntime(c.Request.Context(), database.PromptConversationLockCacheNamespace, conversationIdentity.LockKey)
+		keys := make([]string, 0, 2)
+		if hasConversationIdentity {
+			keys = append(keys, conversationIdentity.LockKey)
+		}
+		keys = append(keys, promptConversationLockUserKeyPrefix+userIdentity.LockKey)
+		values, sharedOK := runtime.readShared(ctx, h.cache, keys)
+		if hasConversationIdentity {
+			if item := runtime.lockFor(ctx, h.cache, conversationIdentity.LockKey, policy.TTL, values, sharedOK); item != nil {
+				return promptCyberRestrictionLock(item, true), true
 			}
 		}
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-		defer cancel()
-		item, exactConversation, err := h.db.GetActivePromptConversationRestriction(
-			ctx, lockKey, userIdentity.Platform, userIdentity.NewAPIUserID,
-			lockTTL, promptUserCyberCooldownTTL(cfg),
-		)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false
+		if item := runtime.userCooldownFor(ctx, h.cache, userIdentity.LockKey, policy.UserCooldown, values, sharedOK); item != nil {
+			return promptCyberRestrictionLock(item, false), true
 		}
-		if err != nil {
-			log.Printf("check prompt conversation restriction failed identity=%s: %v", userIdentity.LockKey[:12], err)
-			return nil, false
-		}
-		if exactConversation {
-			h.cachePromptConversationLock(c.Request.Context(), item, lockTTL)
-		}
-		return promptCyberRestrictionLock(item, exactConversation), true
+		// The first-hit fingerprint cooldown (TriggerCount > 1) is checked after
+		// local evaluation by activePromptFingerprintCooldown.
+		return nil, false
 	}
 
 	// 未接入签名 NewAPI 的部署只按 API Key + Codex 会话锁定当前会话；不应用
 	// 用户级冷却，避免共享 Key 下不同用户相互影响。
-	identity, ok := promptConversationLockFallbackIdentity(c)
-	if !ok && h.hasActiveFingerprintReplayLocks(c.Request.Context(), promptUserCyberCooldownTTL(cfg)) {
-		identity, ok = h.promptConversationFingerprintReplayIdentity(c, signedBody, endpoint, model)
+	if identity, ok := promptConversationLockFallbackIdentity(c); ok {
+		values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
+		if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.TTL, values, sharedOK); item != nil {
+			return promptCyberRestrictionLock(item, true), true
+		}
+		return nil, false
 	}
+	if !runtime.fingerprintGateOpen(ctx, h.cache) {
+		return nil, false
+	}
+	identity, ok := h.promptConversationFingerprintReplayIdentity(c, signedBody, endpoint, model)
 	if !ok {
 		return nil, false
 	}
-	effectiveTTL := lockTTL
-	if identity.Kind == database.PromptConversationLockIdentityFingerprintReplay {
-		effectiveTTL = promptUserCyberCooldownTTL(cfg)
+	values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
+	if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.UserCooldown, values, sharedOK); item != nil {
+		return promptCyberRestrictionLock(item, true), true
 	}
-	if h.cache != nil {
-		if raw, found, err := h.cache.GetRuntime(c.Request.Context(), database.PromptConversationLockCacheNamespace, identity.LockKey); err == nil && found {
-			var item database.PromptConversationLock
-			if json.Unmarshal(raw, &item) == nil && item.Status == database.PromptConversationLockStatusActive && !promptConversationLockExpired(&item, effectiveTTL) {
-				return promptCyberRestrictionLock(&item, true), true
-			}
-			_ = h.cache.DeleteRuntime(c.Request.Context(), database.PromptConversationLockCacheNamespace, identity.LockKey)
-		}
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-	defer cancel()
-	item, err := h.db.GetActivePromptConversationLockWithTTL(ctx, identity.LockKey, effectiveTTL)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false
-	}
-	if err != nil {
-		log.Printf("check fallback prompt conversation lock failed identity=%s: %v", identity.LockKey[:12], err)
-		return nil, false
-	}
-	h.cachePromptConversationLock(c.Request.Context(), item, effectiveTTL)
-	return promptCyberRestrictionLock(item, true), true
+	return nil, false
 }
 
-func (h *Handler) cachePromptConversationLock(ctx context.Context, item *database.PromptConversationLock, lockTTL time.Duration) {
-	if h == nil || h.cache == nil || item == nil || item.Status != database.PromptConversationLockStatusActive {
-		return
+// activePromptFingerprintCooldown answers the first-hit fingerprint cooldown
+// (ConversationLockTriggerCount > 1) of the request's conversation. Callers run
+// it after local evaluation, before forwarding: the fingerprint then comes from
+// the learning evidence captured from the evaluated envelope, the same source
+// coolPromptFingerprintAfterFirstCYB records from. When local evaluation is
+// disabled both fall back to the same raw-body capture. Conversation locks and
+// user cooldowns stay in activePromptConversationLock, before evaluation.
+func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilter.Config, signedBody []byte, endpoint, model string) (*database.PromptConversationLock, bool) {
+	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
+		return nil, false
 	}
-	cacheTTL := promptConversationLockCacheTTL
-	if lockTTL > 0 {
-		remaining := time.Until(item.LockedAt.Add(lockTTL))
-		if remaining <= 0 {
-			return
+	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
+	if policy.TriggerCount <= 1 && !policy.SessionOnly {
+		return nil, false
+	}
+	var identity promptConversationLockIdentity
+	exactConversation := false
+	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody); verified {
+		userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
+		if !ok {
+			return nil, false
 		}
-		if remaining < cacheTTL {
-			cacheTTL = remaining
+		identity = userIdentity
+		if conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext); ok {
+			identity = conversationIdentity
+			exactConversation = true
 		}
+	} else if fallback, ok := promptConversationLockFallbackIdentity(c); ok {
+		identity = fallback
+		exactConversation = true
+	} else {
+		return nil, false
 	}
-	raw, err := json.Marshal(item)
-	if err == nil {
-		_ = h.cache.SetRuntime(ctx, database.PromptConversationLockCacheNamespace, item.LockKey, raw, cacheTTL)
+	if policy.TriggerCount <= 1 && exactConversation {
+		return nil, false
 	}
+	if item := h.activeConversationFingerprintCooldown(c, h.promptConversationLocks(), identity, policy, signedBody, endpoint, model); item != nil {
+		return promptCyberRestrictionLock(item, true), true
+	}
+	return nil, false
 }
 
 func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoint, model, incidentID string, metadata newAPIPolicyDecisionMetadata) bool {
@@ -583,6 +1656,7 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	if !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return false
 	}
+	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
 	policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, ingressRequestBody(c, nil))
 	identity := promptConversationLockIdentity{}
 	exactConversation := false
@@ -604,23 +1678,29 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 		}
 		exactConversation = true
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	defer cancel()
-	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
+	runtime := h.promptConversationLocks()
+	ctx := context.WithoutCancel(c.Request.Context())
+	if policy.SessionOnly && !exactConversation {
+		// Global session-only mode never locks a shared NewAPI user when no
+		// session fingerprint is present; cool only the offending prompt fingerprint.
+		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, metadata.DecisionID, metadata.RequestID)
+		return false
+	}
+	if policy.TriggerCount > 1 &&
+		runtime.recordConversationHit(ctx, h.cache, identity.LockKey, metadata.DecisionID, policy) < policy.TriggerCount {
+		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, metadata.DecisionID, metadata.RequestID)
+		return false
+	}
+	item := runtime.activate(ctx, h.cache, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: metadata.DecisionID, RequestID: metadata.RequestID,
-		ReasonCode: metadata.ReasonCode, Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
-	})
-	if err != nil {
-		log.Printf("persist prompt conversation lock failed decision=%s: %v", metadata.DecisionID, err)
-		return false
-	}
+		ReasonCode: metadata.ReasonCode, Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
+	}, policy)
 	if !exactConversation {
 		return false
 	}
-	h.cachePromptConversationLock(c.Request.Context(), item, promptConversationLockTTL(cfg))
 	return item != nil && item.Status == database.PromptConversationLockStatusActive
 }
 
@@ -636,31 +1716,28 @@ func (h *Handler) lockPromptConversationAfterUnsignedUpstreamCYB(c *gin.Context,
 	if !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return false
 	}
+	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
 	signedBody := ingressRequestBody(c, nil)
 	identity, reasonCode, ok := h.unsignedUpstreamCyberLockIdentity(c, signedBody, endpoint, model)
 	if !ok {
 		return false
 	}
 	requestID := ensurePromptPolicyRequestCorrelationID(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	defer cancel()
-	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
+	decisionID := "upstream-cy:" + requestID
+	runtime := h.promptConversationLocks()
+	ctx := context.WithoutCancel(c.Request.Context())
+	if identity.Kind == database.PromptConversationLockIdentityCodexSession && policy.TriggerCount > 1 &&
+		runtime.recordConversationHit(ctx, h.cache, identity.LockKey, decisionID, policy) < policy.TriggerCount {
+		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, decisionID, requestID)
+		return false
+	}
+	item := runtime.activate(ctx, h.cache, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
-		IncidentID: incidentID, DecisionID: "upstream-cy:" + requestID, RequestID: requestID,
-		ReasonCode: reasonCode, Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
-	})
-	if err != nil {
-		log.Printf("persist unsigned upstream CY replay lock failed request=%s: %v", requestID, err)
-		return false
-	}
-	lockTTL := promptConversationLockTTL(cfg)
-	if identity.Kind == database.PromptConversationLockIdentityFingerprintReplay {
-		lockTTL = promptUserCyberCooldownTTL(cfg)
-		h.markFingerprintReplayLockCreated()
-	}
-	h.cachePromptConversationLock(c.Request.Context(), item, lockTTL)
+		IncidentID: incidentID, DecisionID: decisionID, RequestID: requestID,
+		ReasonCode: reasonCode, Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
+	}, policy)
 	return item != nil && item.Status == database.PromptConversationLockStatusActive
 }
 
@@ -693,6 +1770,11 @@ func (h *Handler) lockPromptConversationOnLocalBlock(c *gin.Context, cfg promptf
 	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return false
 	}
+	// 辅助层拦截(prompt_context_blocked)判的是工具 / 应用带来的内容,不是用户
+	// 本人的提示词:只拦下本次请求,不锁会话,也不写用户冷却和指纹冷却。
+	if promptContextBlockDecision(decision) {
+		return false
+	}
 	if !promptGuardBlockHasLocalEvidence(decision, verdict) {
 		return false
 	}
@@ -707,20 +1789,14 @@ func (h *Handler) lockPromptConversationOnLocalBlock(c *gin.Context, cfg promptf
 	// 每次本地 block 使用独立的决策 ID,使 trigger_count 如实反映命中次数;
 	// 同一请求重放则保持幂等。
 	decisionID := "local-block:" + ensurePromptPolicyRequestCorrelationID(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
-	defer cancel()
-	item, _, err := h.db.LockPromptConversation(ctx, database.PromptConversationLockInput{
+	runtime := h.promptConversationLocks()
+	item := runtime.activate(context.WithoutCancel(c.Request.Context()), h.cache, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		DecisionID: decisionID, ReasonCode: reasonCode,
-		Endpoint: endpoint, Model: model, LockedAt: time.Now().UTC(),
-	})
-	if err != nil {
-		log.Printf("persist local-block prompt conversation lock failed decision=%s: %v", decisionID, err)
-		return false
-	}
-	h.cachePromptConversationLock(c.Request.Context(), item, promptConversationLockTTL(cfg))
+		Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
+	}, cfg.Advanced.Enforcement.ConversationLockPolicy())
 	return item != nil && item.Status == database.PromptConversationLockStatusActive
 }
 
@@ -729,6 +1805,20 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 	if !locked {
 		return false
 	}
+	return h.respondPromptCyberRestriction(c, cfg, item, signedBody, responseBody, endpoint, model)
+}
+
+// rejectPromptFingerprintCooldown is the post-evaluation counterpart of
+// rejectLockedPromptConversation for the first-hit fingerprint cooldown.
+func (h *Handler) rejectPromptFingerprintCooldown(c *gin.Context, cfg promptfilter.Config, signedBody, responseBody []byte, endpoint, model string) bool {
+	item, locked := h.activePromptFingerprintCooldown(c, cfg, signedBody, endpoint, model)
+	if !locked {
+		return false
+	}
+	return h.respondPromptCyberRestriction(c, cfg, item, signedBody, responseBody, endpoint, model)
+}
+
+func (h *Handler) respondPromptCyberRestriction(c *gin.Context, cfg promptfilter.Config, item *database.PromptConversationLock, signedBody, responseBody []byte, endpoint, model string) bool {
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 	switch profile {
