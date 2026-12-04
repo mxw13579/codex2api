@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,17 @@ const (
 
 	ArchiveKindBanFreeze   = "ban_freeze"
 	ArchiveKindConditional = "conditional"
+
+	// 蓝绿两个槽把同一个宿主机目录挂到 /data：每个进程只在 rolling/<实例标识>/
+	// 下读写自己的滚动分段，实例目录里的心跳文件由工作协程随 30 秒清理定时器刷新。
+	rollingInstancePrefix = "inst-"
+	rollingHeartbeatFile  = "heartbeat"
+	// 兄弟实例目录的心跳超过该时长未更新才视为已退出并删除。远大于 30 秒的
+	// 刷新周期，留出余量覆盖一次耗时较长的封号固化（固化期间工作协程不刷新心跳）。
+	rollingInstanceStaleAfter = 10 * time.Minute
+	// rolling/ 根目录下旧版本（单目录布局）留下的 .seg 没有心跳可查，只按修改时间
+	// 判断：超过最大滚动窗口后对任何进程都已无用，才删除。
+	rollingLegacySegmentStaleAfter = time.Duration(MaxRollingWindowMinutes+5) * time.Minute
 )
 
 var (
@@ -163,7 +176,9 @@ type workerCommand struct {
 // archive freezing, conditional armed captures, and archive retention cleanup.
 type Manager struct {
 	baseDir     string
-	rollingDir  string
+	rollingRoot string // <baseDir>/rolling，各实例子目录的父目录
+	instanceID  string // 本进程的滚动子目录名，启动时生成
+	rollingDir  string // <baseDir>/rolling/<instanceID>，本进程只读写、只清理这里
 	archivesDir string
 
 	mu       sync.RWMutex
@@ -200,11 +215,23 @@ type Manager struct {
 }
 
 func NewManager(baseDir string, settings Settings) (*Manager, error) {
+	m, err := newManager(baseDir, settings)
+	if err != nil {
+		return nil, err
+	}
+	go m.run()
+	return m, nil
+}
+
+// newManager prepares directories and state without starting the worker.
+func newManager(baseDir string, settings Settings) (*Manager, error) {
 	if strings.TrimSpace(baseDir) == "" {
 		baseDir = ResolveDefaultDir()
 	}
 	baseDir = filepath.Clean(baseDir)
-	rollingDir := filepath.Join(baseDir, "rolling")
+	rollingRoot := filepath.Join(baseDir, "rolling")
+	instanceID := newRollingInstanceID()
+	rollingDir := filepath.Join(rollingRoot, instanceID)
 	archivesDir := filepath.Join(baseDir, "archives")
 	if err := os.MkdirAll(rollingDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create ban capture rolling dir: %w", err)
@@ -225,6 +252,8 @@ func NewManager(baseDir string, settings Settings) (*Manager, error) {
 
 	m := &Manager{
 		baseDir:     baseDir,
+		rollingRoot: rollingRoot,
+		instanceID:  instanceID,
 		rollingDir:  rollingDir,
 		archivesDir: archivesDir,
 		settings:    NormalizeSettings(settings),
@@ -241,12 +270,14 @@ func NewManager(baseDir string, settings Settings) (*Manager, error) {
 		nowFunc:     time.Now,
 	}
 
-	// Remove stale temporary rolling files left by previous runs.
-	m.cleanAllRollingFilesOnStartup()
+	// 先写本实例心跳，再清理确认已无人使用的残留目录；另一个槽正在用的目录
+	// 心跳是新的，不会被删。
+	if err := m.touchRollingHeartbeat(); err != nil {
+		log.Printf("[ban-capture] write rolling heartbeat failed: %v", err)
+	}
+	m.cleanStaleRollingSiblings()
 	// Immediately honor retention on startup.
 	_, _ = m.PruneExpiredArchives()
-
-	go m.run()
 	return m, nil
 }
 
@@ -454,6 +485,10 @@ func (m *Manager) run() {
 	defer func() {
 		m.closeArmedLocked()
 		m.closeAllSegments()
+		// 正常退出时删掉本实例的滚动子目录；别的槽的目录不动。
+		if err := os.RemoveAll(m.rollingDir); err != nil {
+			log.Printf("[ban-capture] remove rolling dir %s failed: %v", m.rollingDir, err)
+		}
 		if m.encoder != nil {
 			m.encoder.Close()
 		}
@@ -578,6 +613,13 @@ func (m *Manager) appendToRollingSegment(rec PacketRecord, compressed []byte, ra
 	if seg == nil {
 		segPath := filepath.Join(m.rollingDir, fmt.Sprintf("seg-%d.seg", minute))
 		f, err := os.OpenFile(segPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+		if errors.Is(err, fs.ErrNotExist) {
+			// 本实例目录被别的槽误判为残留删掉了（例如固化耗时过长导致心跳过期）：
+			// 重建目录和心跳后重试一次。
+			if hbErr := m.touchRollingHeartbeat(); hbErr == nil {
+				f, err = os.OpenFile(segPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+			}
+		}
 		if err != nil {
 			return rollingEntry{}, err
 		}
@@ -645,6 +687,11 @@ func (m *Manager) evictAccountBuffer(accountID int64, buf *accountBuffer, cfg Se
 func (m *Manager) pruneRolling() {
 	cfg := m.Settings()
 	now := m.now()
+
+	if err := m.touchRollingHeartbeat(); err != nil {
+		log.Printf("[ban-capture] refresh rolling heartbeat failed: %v", err)
+	}
+	m.cleanStaleRollingSiblings()
 
 	for accID, buf := range m.accounts {
 		m.evictAccountBuffer(accID, buf, cfg, now)
@@ -768,7 +815,7 @@ func (m *Manager) handleBanFreeze(ev BanEvent) {
 }
 
 func (m *Manager) writeBanArchive(ev BanEvent, linkedWithData []int64, entries []rollingEntry, cfg Settings, now time.Time) error {
-	id := fmt.Sprintf("ban-acct-%d-%s-%s", ev.TriggerAccountID, now.Format("20060102-150405"), randomHex(2))
+	id := fmt.Sprintf("ban-acct-%d-%s-%s", ev.TriggerAccountID, now.Format("20060102-150405"), randomHex(4))
 	finalPath := filepath.Join(m.archivesDir, id+".jsonl.zst")
 	tmpPath := finalPath + ".tmp"
 	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
@@ -896,7 +943,7 @@ func (m *Manager) armWindow(minutes int, reason string, auto bool) {
 	}
 
 	cfg := m.Settings()
-	id := fmt.Sprintf("triggered-%s-%s", now.Format("20060102-150405"), randomHex(2))
+	id := fmt.Sprintf("triggered-%s-%s", now.Format("20060102-150405"), randomHex(4))
 	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
 	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
 
@@ -992,19 +1039,105 @@ func (m *Manager) closeAllSegments() {
 	}
 }
 
-func (m *Manager) cleanAllRollingFilesOnStartup() {
-	entries, err := os.ReadDir(m.rollingDir)
+// newRollingInstanceID returns this process's rolling sub-directory name. Blue
+// and green containers both run as pid 1, so the pid alone is not unique; the
+// hostname (container id by default), start time and random bytes are.
+func newRollingInstanceID() string {
+	host, _ := os.Hostname()
+	host = sanitizeInstanceComponent(host, 24)
+	if host == "" {
+		host = "host"
+	}
+	return fmt.Sprintf("%s%s-p%d-%s-%s", rollingInstancePrefix, host, os.Getpid(),
+		strconv.FormatInt(time.Now().UnixNano(), 36), randomHex(8))
+}
+
+func sanitizeInstanceComponent(s string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// touchRollingHeartbeat refreshes this instance's heartbeat. A missing file or
+// directory (first start, or removed by a sibling) is recreated.
+func (m *Manager) touchRollingHeartbeat() error {
+	path := filepath.Join(m.rollingDir, rollingHeartbeatFile)
+	now := m.now()
+	err := os.Chtimes(path, now, now)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(m.rollingDir, 0o700); err != nil {
+		return err
+	}
+	info := fmt.Sprintf("{\"instance_id\":%q,\"pid\":%d,\"written_at\":%q}\n",
+		m.instanceID, os.Getpid(), now.Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(info), 0o600); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
+}
+
+// cleanStaleRollingSiblings removes rolling data nobody uses any more: sibling
+// instance directories whose heartbeat is older than rollingInstanceStaleAfter,
+// and legacy root-level .seg files older than any possible rolling window. This
+// instance's own directory is never touched here.
+func (m *Manager) cleanStaleRollingSiblings() {
+	entries, err := os.ReadDir(m.rollingRoot)
 	if err != nil {
 		return
 	}
+	now := m.now()
 	for _, entry := range entries {
+		name := entry.Name()
+		full := filepath.Join(m.rollingRoot, name)
 		if entry.IsDir() {
+			if name == m.instanceID || !strings.HasPrefix(name, rollingInstancePrefix) {
+				continue
+			}
+			lastSeen, ok := rollingInstanceLastSeen(full)
+			if !ok || now.Sub(lastSeen) <= rollingInstanceStaleAfter {
+				continue
+			}
+			if err := os.RemoveAll(full); err != nil {
+				log.Printf("[ban-capture] remove stale rolling dir %s failed: %v", name, err)
+			} else {
+				log.Printf("[ban-capture] removed stale rolling dir %s (last heartbeat %s)", name, lastSeen.UTC().Format(time.RFC3339))
+			}
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".seg") {
-			_ = os.Remove(filepath.Join(m.rollingDir, entry.Name()))
+		if !strings.HasSuffix(name, ".seg") {
+			continue
 		}
+		info, err := entry.Info()
+		if err != nil || now.Sub(info.ModTime()) <= rollingLegacySegmentStaleAfter {
+			continue
+		}
+		_ = os.Remove(full)
 	}
+}
+
+// rollingInstanceLastSeen returns the heartbeat mtime, falling back to the
+// directory mtime when the heartbeat has not been written yet.
+func rollingInstanceLastSeen(dir string) (time.Time, bool) {
+	if fi, err := os.Stat(filepath.Join(dir, rollingHeartbeatFile)); err == nil {
+		return fi.ModTime(), true
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return fi.ModTime(), true
 }
 
 func (m *Manager) refreshRuntimeSnapshot() {
