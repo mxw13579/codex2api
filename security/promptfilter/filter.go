@@ -3915,8 +3915,10 @@ const boundedRedactedPreviewMinSampleBytes = 4096
 // 字符上限安全截断输入再跑脱敏正则，大文本不再对全文执行 10 个脱敏正则。
 //
 // 安全截断：在 UTF-8 边界截断后，丢弃末尾不完整的 ASCII 令牌（凭据、邮箱、JWT 等
-// 只由令牌字符组成），使跨越截断点的秘密整体不进入样本；带 "前缀+值" 的脱敏规则
-// 在样本里替换出的前缀与全文相同。样本折叠空白、脱敏后的字符数必须严格超过
+// 只由令牌字符组成），使跨越截断点的秘密整体不进入样本；再丢弃令牌前的尾部空白，
+// 样本因此不以空白结尾，"前缀+值" 规则的前缀（如 Cookie 规则 `cookie\s*[:=]\s*`
+// 末尾的空白）不会被样本里的值部分抢走，替换出的前缀与全文相同；值整段落在截断
+// 点之后时样本里只剩前缀，是全文结果的前缀。样本折叠空白、脱敏后的字符数必须严格超过
 // maxRunes，前 maxRunes 个字符才与全文结果一致；否则（空白或被脱敏内容过多、
 // 样本含 PEM 块等）退回对全文执行 RedactedPreview，保证输出与改前逐字相同。
 func BoundedRedactedPreview(text string, maxRunes int) string {
@@ -3936,7 +3938,7 @@ func BoundedRedactedPreview(text string, maxRunes int) string {
 	for tokenStart > 0 && cachedPreviewTokenByte(sample[tokenStart-1]) {
 		tokenStart--
 	}
-	sample = sample[:tokenStart]
+	sample = strings.TrimRightFunc(sample[:tokenStart], unicode.IsSpace)
 	// 私钥等 PEM 块可能跨越截断点，样本无法证明与全文脱敏一致，直接走全文路径。
 	if strings.Contains(sample, "-----BEGIN") {
 		return RedactedPreview(text, maxRunes)
