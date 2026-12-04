@@ -86,8 +86,14 @@ type Decision struct {
 	Signals               []Signal      `json:"signals,omitempty"`
 	Errors                []string      `json:"errors,omitempty"`
 	ReviewText            string        `json:"-"`
-	legacyVerdict         Verdict
-	deferredAudit         *DeferredAudit
+	// SyncInspectedOrigins records the source layers whose non-empty text the
+	// synchronous detectors were given under a layer mode other than off. Layers
+	// resolved to off, segments moved to the deferred shadow audit and segments
+	// dropped by the performance budget are absent. It is in-memory evidence for
+	// this request only and is never serialized or persisted.
+	SyncInspectedOrigins GuardOriginSet `json:"-"`
+	legacyVerdict        Verdict
+	deferredAudit        *DeferredAudit
 }
 
 // DeferredAudit is an immutable snapshot of auxiliary shadow-only content
@@ -265,6 +271,7 @@ func (p *Pipeline) Evaluate(ctx context.Context, request GuardRequest) Decision 
 	}
 	request.Envelope = syncEnvelope
 	decision := p.evaluateResolved(ctx, request, detectionContext)
+	decision.SyncInspectedOrigins = synchronouslyInspectedOrigins(request.Envelope, detectionContext)
 	decision.ApplicationPromptKind = applicationPromptKind
 	decision.ApprovalReviewModelUntrusted = untrustedApprovalModel
 	decision.Truncated = request.Envelope.Truncated

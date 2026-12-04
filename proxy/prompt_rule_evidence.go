@@ -38,6 +38,10 @@ type promptRuleLearningEvidence struct {
 	ReviewError     string
 	Matches         []promptfilter.Match
 	Envelope        promptfilter.RequestEnvelope
+	// SyncInspectedOrigins is the set of source layers the synchronous local
+	// evaluation actually scanned (Decision.SyncInspectedOrigins). It lives only
+	// in this in-memory snapshot and is never persisted.
+	SyncInspectedOrigins promptfilter.GuardOriginSet
 }
 
 const (
@@ -153,6 +157,8 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 		ReviewError:     evaluation.Verdict.ReviewError,
 		Matches:         append([]promptfilter.Match(nil), evaluation.Verdict.Matched...),
 		Envelope:        evaluation.Envelope,
+
+		SyncInspectedOrigins: evaluation.Decision.SyncInspectedOrigins,
 	})
 }
 
@@ -334,12 +340,30 @@ func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvai
 		return database.PromptPolicyComparisonLocalDetected
 	}
 	// A completed evaluation of a turn without current-user text (such as a
-	// pure function_call_output round) still inspected the tool/history text it
-	// carried, so a clean local result there is a real miss.
-	if !promptAvailable && !promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
+	// pure function_call_output round) is a real miss only when it synchronously
+	// scanned the tool/history text the turn carried. Text in a layer that was
+	// off or deferred to the async shadow audit was never checked before
+	// forwarding, so such a turn keeps the evidence_unavailable classification.
+	if !promptAvailable && !promptPolicyInspectedAuxiliaryText(captured) {
 		return database.PromptPolicyComparisonEvidenceUnavailable
 	}
 	return database.PromptPolicyComparisonConfirmedMiss
+}
+
+// promptPolicyInspectedAuxiliaryText reports whether the captured envelope
+// carries non-empty tool-argument, tool-output, or history text in a layer the
+// synchronous local evaluation scanned.
+func promptPolicyInspectedAuxiliaryText(captured promptRuleLearningEvidence) bool {
+	inspected := captured.SyncInspectedOrigins
+	for _, segment := range captured.Envelope.Segments {
+		switch segment.Origin {
+		case promptfilter.OriginToolArguments, promptfilter.OriginToolOutput, promptfilter.OriginHistory:
+			if inspected.Has(segment.Origin) && strings.TrimSpace(segment.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // promptPolicyEnvelopeHasAuxiliaryText reports whether the envelope carries

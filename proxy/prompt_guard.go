@@ -601,6 +601,12 @@ func (h *Handler) evaluateLegacyPromptGuard(c *gin.Context, ctx context.Context,
 		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
 		decision.PrimaryDetector = "legacy_regex"
 	}
+	// The legacy filter scans only the current-user text, linked history included.
+	for _, segment := range envelope.Segments {
+		if (segment.Origin == promptfilter.OriginCurrentUser || (segment.Origin == promptfilter.OriginHistory && segment.Linked)) && strings.TrimSpace(segment.Text) != "" {
+			decision.SyncInspectedOrigins = decision.SyncInspectedOrigins.With(segment.Origin)
+		}
+	}
 	if decision.Terminal {
 		decision.ReasonCode = "terminal_policy_match"
 	} else if decision.Action == promptfilter.ActionBlock {
