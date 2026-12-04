@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1012,39 +1013,53 @@ func (r *promptConversationLockRuntime) activate(ctx context.Context, tc cache.T
 // sliding window and returns how many distinct decisions fall inside it.
 // The window lives in memory and the shared cache only: it is short-lived
 // state and the lock table has no column for it.
+//
+// The shared record is read outside r.mu, so two decisions of one conversation
+// arriving together can both read it before either writes it back. The window
+// is therefore rebuilt under r.mu from the union of the shared record and this
+// process's record (deduplicated by decision), which counts concurrent
+// decisions of this process correctly. Across blue/green slots the shared
+// cache has no compare-and-swap: concurrent writes from two slots remain
+// last-writer-wins, so cross-slot counting is best effort.
 func (r *promptConversationLockRuntime) recordConversationHit(ctx context.Context, tc cache.TokenCache, conversationKey, decisionID string, policy promptfilter.ConversationLockPolicy) int {
 	now := r.clock()
 	cutoff := now.Add(-policy.Window).UnixMilli()
 	sharedKey := promptConversationLockHitsKeyPrefix + conversationKey
-	var record promptConversationHitRecord
+	var sharedRecord promptConversationHitRecord
 	values, sharedOK := r.readShared(ctx, tc, []string{sharedKey})
 	if sharedOK {
 		if raw, found := values[sharedKey]; found {
-			_ = json.Unmarshal(raw, &record)
+			_ = json.Unmarshal(raw, &sharedRecord)
 		}
 	}
 	r.mu.Lock()
-	if !sharedOK {
-		record = r.hits[conversationKey]
-	}
-	hits := make([]promptConversationHit, 0, len(record.Hits)+1)
-	seen := false
-	for _, hit := range record.Hits {
+	memoryRecord := r.hits[conversationKey]
+	hits := make([]promptConversationHit, 0, len(sharedRecord.Hits)+len(memoryRecord.Hits)+1)
+	positions := make(map[string]int, cap(hits))
+	add := func(hit promptConversationHit) {
 		if hit.At <= cutoff || hit.Decision == "" {
-			continue
+			return
 		}
-		if hit.Decision == decisionID {
-			seen = true
+		if index, exists := positions[hit.Decision]; exists {
+			// The same decision recorded twice keeps its first observation.
+			hits[index].At = min(hits[index].At, hit.At)
+			return
 		}
+		positions[hit.Decision] = len(hits)
 		hits = append(hits, hit)
 	}
-	if !seen {
-		hits = append(hits, promptConversationHit{At: now.UnixMilli(), Decision: decisionID})
+	for _, hit := range sharedRecord.Hits {
+		add(hit)
 	}
+	for _, hit := range memoryRecord.Hits {
+		add(hit)
+	}
+	add(promptConversationHit{At: now.UnixMilli(), Decision: decisionID})
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].At < hits[j].At })
 	if len(hits) > promptfilter.MaxConversationLockTriggerCount {
 		hits = hits[len(hits)-promptfilter.MaxConversationLockTriggerCount:]
 	}
-	record = promptConversationHitRecord{Hits: hits}
+	record := promptConversationHitRecord{Hits: hits}
 	r.hits[conversationKey] = record
 	r.mu.Unlock()
 	if shared := r.shared(tc); shared != nil {
