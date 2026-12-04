@@ -97,3 +97,54 @@ func TestConversationLockFingerprintCooldownWebSocketUsesCurrentFrame(t *testing
 		t.Fatal("replaying the cooled prompt on the same connection was forwarded")
 	}
 }
+
+// The post-evaluation fingerprint cooldown covers the chat completions and
+// Anthropic messages entries as well (Codex-local session identity).
+func TestConversationLockFingerprintCooldownCoversChatAndMessages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cases := []struct {
+		name     string
+		endpoint string
+		model    string
+		body     func(string) []byte
+		inspect  func(*Handler, *gin.Context, []byte, string) bool
+	}{
+		{"chat", "/v1/chat/completions", "gpt-5.5", func(prompt string) []byte {
+			return []byte(pgV2JSON(map[string]any{"model": "gpt-5.5", "messages": []any{map[string]any{"role": "user", "content": prompt}}}))
+		}, func(h *Handler, c *gin.Context, body []byte, model string) bool {
+			return h.inspectPromptFilterOpenAI(c, body, "/v1/chat/completions", model)
+		}},
+		{"messages", "/v1/messages", "claude-sonnet-4-5", func(prompt string) []byte {
+			return []byte(pgV2JSON(map[string]any{"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": []any{map[string]any{"role": "user", "content": prompt}}}))
+		}, func(h *Handler, c *gin.Context, body []byte, model string) bool {
+			return h.inspectPromptFilterAnthropic(c, body, "/v1/messages", model)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, _ := newPromptConversationLockTestHandler(t)
+			setPromptLockConfig(handler, func(cfg *promptfilter.Config) { cfg.Advanced.Enforcement.ConversationLockTriggerCount = 2 })
+			session := "cooldown-" + tc.name + "-session"
+			risky := tc.body("synthetic " + tc.name + " risky prompt")
+			other := tc.body("please summarize the synthetic " + tc.name + " notes")
+			request := func(body []byte) (*gin.Context, *httptest.ResponseRecorder) {
+				return promptLockUnsigned(tc.endpoint, session, "198.51.100.9:1234", 999, body)
+			}
+
+			c, _ := request(risky)
+			if tc.inspect(handler, c, risky, tc.model) {
+				t.Fatal("first request was rejected locally")
+			}
+			handler.logUpstreamCyberPolicy(c, tc.endpoint, tc.model, []byte(`{"error":{"code":"cyber_policy"}}`))
+
+			replay, replayRecorder := request(risky)
+			if !tc.inspect(handler, replay, risky, tc.model) || !strings.Contains(replayRecorder.Body.String(), promptFingerprintReplayReasonCode) {
+				t.Fatalf("replayed prompt was not cooled: %s", replayRecorder.Body.String())
+			}
+			free, freeRecorder := request(other)
+			if tc.inspect(handler, free, other, tc.model) {
+				t.Fatalf("different prompt was cooled: %s", freeRecorder.Body.String())
+			}
+		})
+	}
+}
