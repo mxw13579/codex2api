@@ -92,6 +92,9 @@ type RequestEnvelope struct {
 	AuxiliaryTruncated   bool        `json:"auxiliary_truncated,omitempty"`
 	// SkippedOffOrigins records auxiliary origins that were skipped during
 	// extraction because their resolved Guard layer mode was off.
+	// tool_arguments, tool_output and history are recorded only when the
+	// request carried non-empty content of that layer; other origins are
+	// recorded whenever their extraction point was reached.
 	SkippedOffOrigins    GuardOriginSet `json:"-"`
 	currentUserExactText string
 	currentUserPrecheck  *currentUserPrecheck
@@ -787,24 +790,118 @@ func (b *envelopeBuilder) shouldSkipOrigin(origin SegmentOrigin) bool {
 	if b == nil || !b.skipOrigins.Has(origin) {
 		return false
 	}
-	if b.envelope != nil {
-		b.envelope.SkippedOffOrigins = b.envelope.SkippedOffOrigins.With(origin)
+	b.markSkippedOrigin(origin)
+	return true
+}
+
+// shouldSkipOriginContent is shouldSkipOrigin for an extraction point whose
+// layer text is value. The origin is recorded in SkippedOffOrigins only when
+// value actually carries content, so a request without text in that layer
+// never reports it as skipped. The check is shallow and never extracts.
+func (b *envelopeBuilder) shouldSkipOriginContent(origin SegmentOrigin, value gjson.Result) bool {
+	if b == nil || !b.skipOrigins.Has(origin) {
+		return false
+	}
+	if envelopeResultHasContent(value) {
+		b.markSkippedOrigin(origin)
 	}
 	return true
 }
 
-func (b *envelopeBuilder) shouldSkipSegmentOrigin(origin SegmentOrigin) bool {
+// shouldSkipSegmentText reports whether text of origin is skipped because the
+// layer is off, recording the origin only for non-blank text. The previous
+// user candidate is captured tentatively even when history is off; the caller
+// drops it (and records history) unless the current turn is a continuation.
+func (b *envelopeBuilder) shouldSkipSegmentText(origin SegmentOrigin, text string) bool {
+	if b == nil || !b.skipOrigins.Has(origin) {
+		return false
+	}
 	if origin == OriginHistory && b.capturingPreviousUser {
 		return false
 	}
-	return b.shouldSkipOrigin(origin)
+	if strings.TrimSpace(text) != "" {
+		b.markSkippedOrigin(origin)
+	}
+	return true
+}
+
+// shouldSkipToolArguments is the skip check of appendToolArguments: the
+// tool_arguments origin is recorded only when result carries one of the
+// argument fields appendToolArguments would have extracted.
+func (b *envelopeBuilder) shouldSkipToolArguments(result gjson.Result) bool {
+	if b == nil || !b.skipOrigins.Has(OriginToolArguments) {
+		return false
+	}
+	if envelopeToolArgumentsHaveContent(result) {
+		b.markSkippedOrigin(OriginToolArguments)
+	}
+	return true
+}
+
+func (b *envelopeBuilder) markSkippedOrigin(origin SegmentOrigin) {
+	if b != nil && b.envelope != nil {
+		b.envelope.SkippedOffOrigins = b.envelope.SkippedOffOrigins.With(origin)
+	}
+}
+
+// envelopeResultHasContent reports, without extracting, whether a JSON value
+// would yield layer text: a non-blank string, or a non-empty array or object.
+// Containers are not walked, so one holding only blank strings still counts;
+// that over-approximation can only cause one unneeded evidence re-extraction,
+// never a missed one. Scalars other than strings are not extracted.
+func envelopeResultHasContent(value gjson.Result) bool {
+	switch {
+	case !value.Exists() || value.Type == gjson.Null:
+		return false
+	case value.Type == gjson.String:
+		return strings.TrimSpace(value.Str) != ""
+	case value.IsArray() || value.IsObject():
+		found := false
+		value.ForEach(func(_, _ gjson.Result) bool {
+			found = true
+			return false
+		})
+		return found
+	default:
+		return false
+	}
+}
+
+// envelopeToolArgumentsHaveContent mirrors the fields appendToolArguments
+// extracts: a non-blank string argument, or any other non-null value (which is
+// extracted as its raw JSON text).
+func envelopeToolArgumentsHaveContent(result gjson.Result) bool {
+	if !result.Exists() || !result.IsObject() {
+		return false
+	}
+	has := func(argument gjson.Result) bool {
+		if !argument.Exists() || argument.Type == gjson.Null {
+			return false
+		}
+		if argument.Type == gjson.String {
+			return strings.TrimSpace(argument.Str) != ""
+		}
+		return true
+	}
+	if has(result.Get("arguments")) || has(result.Get("function.arguments")) || has(result.Get("input")) ||
+		has(result.Get("action")) || has(result.Get("query")) {
+		return true
+	}
+	found := false
+	if calls := result.Get("tool_calls"); calls.IsArray() {
+		calls.ForEach(func(_, call gjson.Result) bool {
+			found = has(call.Get("function.arguments")) || has(call.Get("arguments"))
+			return !found
+		})
+	}
+	return found
 }
 
 func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string) {
 	if b == nil || b.envelope == nil {
 		return
 	}
-	if b.shouldSkipSegmentOrigin(origin) {
+	if b.shouldSkipSegmentText(origin, text) {
 		return
 	}
 	tentativeSkippedHistory := origin == OriginHistory && b.capturingPreviousUser && b.skipOrigins.Has(OriginHistory)
@@ -1031,13 +1128,11 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 		blockType := strings.ToLower(strings.TrimSpace(result.Get("type").String()))
 		switch blockType {
 		case "tool_result", "function_call_output", "computer_call_output", "mcp_call_output":
-			if !b.shouldSkipOrigin(OriginToolOutput) {
-				b.appendResultDepth(OriginToolOutput, "tool", firstExistingResult(result, "output", "content", "text"), depth+1)
+			if output := firstExistingResult(result, "output", "content", "text"); !b.shouldSkipOriginContent(OriginToolOutput, output) {
+				b.appendResultDepth(OriginToolOutput, "tool", output, depth+1)
 			}
 		case "tool_use", "function_call", "computer_call", "mcp_call":
-			if !b.shouldSkipOrigin(OriginToolArguments) {
-				b.appendToolArguments(result, role)
-			}
+			b.appendToolArguments(result, role)
 		case "encrypted_content":
 			// Opaque server-side encrypted continuation payload (gpt-5.6 store=false
 			// reasoning). It carries no scannable plaintext, so it is recognized and
@@ -1051,10 +1146,9 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 				b.markAdapterUnclassified(blockType)
 				return
 			}
-			if !b.shouldSkipSegmentOrigin(origin) {
-				if text := result.Get("text"); text.Type == gjson.String {
-					b.append(origin, role, text.String())
-				}
+			// append applies the off-layer skip and records it only for non-blank text.
+			if text := result.Get("text"); text.Type == gjson.String {
+				b.append(origin, role, text.String())
 			}
 			if content := result.Get("content"); content.Exists() {
 				b.appendResultDepth(origin, role, content, depth+1)
@@ -1064,9 +1158,7 @@ func (b *envelopeBuilder) appendResultDepth(origin SegmentOrigin, role string, r
 			b.appendAttachmentReferencesDepth(result, role, depth)
 		}
 	case result.Type == gjson.String:
-		if !b.shouldSkipSegmentOrigin(origin) {
-			b.append(origin, role, result.String())
-		}
+		b.append(origin, role, result.String())
 	}
 }
 
@@ -1338,24 +1430,22 @@ func (b *envelopeBuilder) appendTypedInputItem(item gjson.Result, currentUser bo
 	case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
 		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
 		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result":
-		if !b.shouldSkipOrigin(OriginToolOutput) {
-			b.appendResult(OriginToolOutput, "tool", firstExistingResult(item, "output", "content", "text"))
+		if output := firstExistingResult(item, "output", "content", "text"); !b.shouldSkipOriginContent(OriginToolOutput, output) {
+			b.appendResult(OriginToolOutput, "tool", output)
 		}
 	case "function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
 		"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
 		"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
 		"computer_call", "file_search_call", "image_generation_call", "web_search_call", "tool_use":
-		if !b.shouldSkipOrigin(OriginToolArguments) {
-			b.appendToolArguments(item, "assistant")
-		}
+		b.appendToolArguments(item, "assistant")
 	case "agent_message":
 		// These are assistant/agent replay items from an existing Codex session.
 		// Treating their content as the current user prompt makes fixed transport
 		// labels such as "Payload:" look like user intent and creates false hits.
 		b.appendAgentMessage(item)
 	case "output_text", "refusal":
-		if !b.shouldSkipOrigin(OriginHistory) {
-			b.appendResult(OriginHistory, "assistant", firstExistingResult(item, "content", "text", "output"))
+		if content := firstExistingResult(item, "content", "text", "output"); !b.shouldSkipOriginContent(OriginHistory, content) {
+			b.appendResult(OriginHistory, "assistant", content)
 		}
 	case "reasoning":
 		if !b.shouldSkipOrigin(OriginSessionContext) {
@@ -1442,9 +1532,9 @@ func recognizedEnvelopeContentBlockType(blockType string) bool {
 }
 
 func (b *envelopeBuilder) appendAgentMessage(item gjson.Result) {
-	if !b.shouldSkipOrigin(OriginHistory) {
+	if content := firstExistingResult(item, "content", "text", "output"); !b.shouldSkipOriginContent(OriginHistory, content) {
 		start := len(b.envelope.Segments)
-		b.appendResult(OriginHistory, "assistant", firstExistingResult(item, "content", "text", "output"))
+		b.appendResult(OriginHistory, "assistant", content)
 		write := start
 		for index := start; index < len(b.envelope.Segments); index++ {
 			segment := b.envelope.Segments[index]
@@ -1500,7 +1590,7 @@ func stripAgentMessageEnvelope(text string) string {
 }
 
 func (b *envelopeBuilder) appendToolArguments(result gjson.Result, role string) {
-	if !result.Exists() || !result.IsObject() || b.shouldSkipOrigin(OriginToolArguments) {
+	if !result.Exists() || !result.IsObject() || b.shouldSkipToolArguments(result) {
 		return
 	}
 	appendArgument := func(argument gjson.Result) {

@@ -508,30 +508,75 @@ func promptPolicyAuxiliaryFingerprintText(envelope promptfilter.RequestEnvelope)
 	return strings.Join(parts, "\n")
 }
 
+// promptPolicyEvidenceAuxiliaryOrigins are the auxiliary layers upstream-CYB
+// evidence reads besides the current-user prompt: tool_arguments and
+// tool_output fingerprint a turn without a direct prompt, and together with
+// linked history they form the learning context. Skipping any other off layer
+// (attachment_refs, ...) during extraction never triggers a re-extraction.
+var promptPolicyEvidenceAuxiliaryOrigins = promptfilter.GuardOriginSet(0).
+	With(promptfilter.OriginToolArguments).
+	With(promptfilter.OriginToolOutput).
+	With(promptfilter.OriginHistory)
+
+// promptPolicyEvidenceLayersSkipped reports whether extraction skipped
+// non-empty content of an evidence layer because that layer was off.
+func promptPolicyEvidenceLayersSkipped(envelope promptfilter.RequestEnvelope) bool {
+	return envelope.SkippedOffOrigins&promptPolicyEvidenceAuxiliaryOrigins != 0
+}
+
+// promptPolicyFullEvidenceEnvelope re-extracts every layer of the request body
+// for upstream-CYB evidence. The result is cached in the request-local
+// security state, keyed by the body buffer, so a request (or WebSocket frame,
+// whose state is reset per frame) re-extracts at most once, and the
+// post-evaluation fingerprint cooldown check, the first-hit cooldown record and
+// the incident all read the same envelope and therefore the same fingerprint.
+func (h *Handler) promptPolicyFullEvidenceEnvelope(c *gin.Context, endpoint, model string, transport promptfilter.Transport) (promptfilter.RequestEnvelope, bool) {
+	if h == nil || h.store == nil || c == nil {
+		return promptfilter.RequestEnvelope{}, false
+	}
+	body := ingressRequestBody(c, nil)
+	if len(body) == 0 {
+		if rawBody, hasRaw := c.Get("raw_body"); hasRaw {
+			body, _ = rawBody.([]byte)
+		}
+	}
+	if len(body) == 0 {
+		return promptfilter.RequestEnvelope{}, false
+	}
+	state := promptRequestSecurityState(c)
+	if state != nil && state.evidenceEnvelopeReady && sameRequestBodyBuffer(state.evidenceEnvelopeBody, body) {
+		return state.evidenceEnvelope, true
+	}
+	cfg := h.promptFilterConfigForRequest(c)
+	if transport == "" {
+		transport = promptfilter.TransportHTTP
+	}
+	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
+		body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
+	)
+	if state != nil {
+		state.evidenceEnvelopeBody = body
+		state.evidenceEnvelope = envelope
+		state.evidenceEnvelopeReady = true
+		state.evidenceEnvelopeRebuilds++
+	}
+	return envelope, true
+}
+
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	if raw, exists := c.Get(promptRuleLearningEvidenceContextKey); exists {
 		if captured, ok := raw.(promptRuleLearningEvidence); ok {
 			available := strings.TrimSpace(captured.Text) != ""
-			// On the hot path, off-mode auxiliary layers are skipped during envelope
-			// extraction. When an upstream CYB (or cooldown fingerprint check) lands
-			// on a turn without current-user text, re-extract from raw_body so
-			// auxiliary tool/history fingerprints and learning context stay intact.
-			if !available && captured.Envelope.SkippedOffOrigins != 0 && h != nil && h.store != nil {
-				body := ingressRequestBody(c, nil)
-				if len(body) == 0 {
-					if rawBody, hasRaw := c.Get("raw_body"); hasRaw {
-						body, _ = rawBody.([]byte)
-					}
-				}
-				if len(body) > 0 {
-					cfg := h.promptFilterConfigForRequest(c)
-					transport := captured.Envelope.Transport
-					if transport == "" {
-						transport = promptfilter.TransportHTTP
-					}
-					captured.Envelope = promptfilter.BuildEnvelopeWithModelsAndPerformance(
-						body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
-					)
+			// Off-mode auxiliary layers are skipped during envelope extraction. A
+			// turn without current-user text is fingerprinted from its tool text, so
+			// when an upstream CYB (or the fingerprint cooldown check) lands on such
+			// a turn and extraction actually skipped tool or history content,
+			// re-extract it once per request so the fingerprint and learning
+			// context stay intact. With these layers on (production layers) the
+			// evaluated envelope is used as is.
+			if !available && promptPolicyEvidenceLayersSkipped(captured.Envelope) {
+				if envelope, rebuilt := h.promptPolicyFullEvidenceEnvelope(c, endpoint, model, captured.Envelope.Transport); rebuilt {
+					captured.Envelope = envelope
 				}
 			}
 			return captured, available
