@@ -141,6 +141,35 @@ func pgV2ProxyConfigs() map[string]promptfilter.Config {
 	newAPI.Advanced.NewAPI.Enabled = true
 	newAPI.Advanced.NewAPI.MaxClockSkewSeconds = 120
 	configs["online_newapi"] = newAPI
+	// "online" above keeps the recommended outer mode (block). This is the real
+	// production configuration: outer prompt_filter_mode monitor with guard.mode
+	// enforce, current user enforce, auxiliary layers shadow, attachments off,
+	// async shadow audit off, segment cache 4096 / 600 s, conversation lock and
+	// model review off.
+	production := promptfilter.RecommendedConfig()
+	production.Enabled = true
+	production.Mode = promptfilter.ModeMonitor
+	production.Advanced.Guard.Mode = promptfilter.GuardModeEnforce
+	productionShadow := promptfilter.GuardLayerModeConfig{Mode: promptfilter.GuardModeShadow}
+	productionOff := promptfilter.GuardLayerModeConfig{Mode: promptfilter.GuardModeOff}
+	production.Advanced.Guard.Layers = promptfilter.GuardLayerConfig{
+		CurrentUser:       promptfilter.GuardLayerModeConfig{Mode: promptfilter.GuardModeEnforce},
+		History:           productionShadow,
+		System:            productionShadow,
+		Developer:         productionShadow,
+		Instructions:      productionShadow,
+		ToolOutput:        productionShadow,
+		ToolArguments:     productionShadow,
+		SessionContext:    productionShadow,
+		AttachmentRefs:    productionOff,
+		AttachmentContent: productionOff,
+	}
+	production.Advanced.Guard.Performance.AsyncShadowAuxiliaryEnabled = false
+	production.Advanced.Guard.Performance.ExactSegmentCacheEntries = 4096
+	production.Advanced.Guard.Performance.ExactSegmentCacheTTLSeconds = 600
+	production.Advanced.Enforcement.ConversationLockEnabled = false
+	production.Review.Enabled = false
+	configs["online_production"] = promptfilter.NormalizeConfig(production)
 	return configs
 }
 

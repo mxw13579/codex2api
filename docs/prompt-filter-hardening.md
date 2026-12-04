@@ -127,3 +127,12 @@ Five auxiliary layers may be explicitly set to `warn` or `enforce`: `tool_argume
 `history`, `attachment_refs`, `session_context` and `attachment_content` remain audit-only: `enforce` is stored as `shadow`, and `threshold` / `strict_only` have no effect there.
 
 Upgrade note: up to 1.0.31 every auxiliary layer resolved explicit `warn` / `enforce` to `shadow`, and an explicit `enforce` on `instructions` was normalized to `shadow` when the configuration was loaded. After the upgrade an explicit `warn` or `enforce` on the five layers above takes effect. Review stored configurations before upgrading; layers set to `shadow`, `off` or `inherit` behave as before.
+
+## Conversation lock state (prompt guard v2)
+
+With `enforcement.conversation_lock_enabled`, the pre-forwarding lock check reads process memory and, when configured, the shared runtime cache (Redis); it never queries PostgreSQL. Lock rows are written to `prompt_conversation_locks` asynchronously and a background refresh reloads them about once a minute.
+
+- A healthy shared cache is authoritative so that an unlock or expiry on the other blue/green slot is honored. A missing key is therefore treated as unlocked. Two accepted consequences: after `conversation_lock_ttl_minutes` / `conversation_lock_ttl_hours` is raised, keys written before the change still carry their old lifetime and can expire before the new TTL; and if Redis is flushed, a lock is not enforced until the next table refresh restores it (at most about one minute). When the shared cache is unreachable, each slot enforces from its own memory.
+- `conversation_lock_trigger_count` counts distinct upstream `cyber_policy` decisions per conversation inside `conversation_lock_window_minutes`. Within one process concurrent decisions are merged; across slots the shared cache has no compare-and-swap, so concurrent counting from both slots is best effort.
+- The first-hit fingerprint cooldown (trigger count above 1) is compared after local evaluation, before forwarding, with the same fingerprint the incident records. Conversation locks and user cooldowns are still checked before evaluation.
+- An administrator unlock deletes the lock key and the derived user-cooldown and trigger-window keys from the shared cache directly, so the release reaches the other slot even if the admin process has never served a locked request.
