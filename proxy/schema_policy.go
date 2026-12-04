@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/tidwall/gjson"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/sjson"
 )
 
@@ -30,13 +30,19 @@ func codexStructuredOutputSchemaPolicy(model string, websocket, lite bool) schem
 // decision. In particular, preserved WS constraints cannot leak into HTTP
 // fallback or a request whose model/Lite signal was rewritten later.
 func normalizeCodexStructuredOutputForTransport(body []byte, websocket, lite bool) []byte {
+	return normalizeCodexStructuredOutputForTransportWith(nil, body, websocket, lite)
+}
+
+// normalizeCodexStructuredOutputForTransportWith 同 normalizeCodexStructuredOutputForTransport；
+// 字段经 fields 读取（nil 时逐路径查找）。
+func normalizeCodexStructuredOutputForTransportWith(fields *jsonbody.Fields, body []byte, websocket, lite bool) []byte {
 	if !bytes.Contains(body, []byte(`"minLength"`)) && !bytes.Contains(body, []byte(`"maxLength"`)) && !bytes.Contains(body, []byte(`\u`)) {
 		return body
 	}
-	if codexStructuredOutputSchemaPolicy(gjson.GetBytes(body, "model").String(), websocket, lite).preserveStringLengths {
+	if codexStructuredOutputSchemaPolicy(fields.String(body, "model"), websocket, lite).preserveStringLengths {
 		return body
 	}
-	format := gjson.GetBytes(body, "text.format")
+	format := fields.Get(body, "text.format")
 	if !format.IsObject() {
 		return body
 	}

@@ -132,11 +132,17 @@ func codexResponsesToolsContainHostedWebSearch(tools gjson.Result) bool {
 // a hosted web_search tool either at top-level tools[] or inside an input[]
 // additional_tools carrier item. A custom function named web_search returns false.
 func CodexBodyDeclaresHostedWebSearch(body []byte) bool {
-	if codexResponsesToolsContainHostedWebSearch(gjson.GetBytes(body, "tools")) {
+	return CodexBodyDeclaresHostedWebSearchWith(nil, body)
+}
+
+// CodexBodyDeclaresHostedWebSearchWith 同 CodexBodyDeclaresHostedWebSearch；顶层字段经
+// fields 读取（nil 时逐路径查找）。
+func CodexBodyDeclaresHostedWebSearchWith(fields *jsonbody.Fields, body []byte) bool {
+	if codexResponsesToolsContainHostedWebSearch(fields.Get(body, "tools")) {
 		return true
 	}
 	found := false
-	gjson.GetBytes(body, "input").ForEach(func(_, item gjson.Result) bool {
+	fields.Get(body, "input").ForEach(func(_, item gjson.Result) bool {
 		if strings.TrimSpace(item.Get("type").String()) == "additional_tools" &&
 			codexResponsesToolsContainHostedWebSearch(item.Get("tools")) {
 			found = true
@@ -150,7 +156,13 @@ func CodexBodyDeclaresHostedWebSearch(body []byte) bool {
 // codexResponsesBodyHasHostedWebSearch reports a top-level Responses hosted search tool.
 // A custom function named web_search is not a hosted tool and stays untouched.
 func codexResponsesBodyHasHostedWebSearch(body []byte) bool {
-	return codexResponsesToolsContainHostedWebSearch(gjson.GetBytes(body, "tools"))
+	return codexResponsesBodyHasHostedWebSearchWith(nil, body)
+}
+
+// codexResponsesBodyHasHostedWebSearchWith 同 codexResponsesBodyHasHostedWebSearch；
+// tools 经 fields 读取（nil 时逐路径查找）。
+func codexResponsesBodyHasHostedWebSearchWith(fields *jsonbody.Fields, body []byte) bool {
+	return codexResponsesToolsContainHostedWebSearch(fields.Get(body, "tools"))
 }
 
 // executeCodexResponsesRequest sends a Codex Responses request. In the default

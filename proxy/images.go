@@ -711,12 +711,26 @@ func responsesBodyHasImageGenerationTool(body []byte) bool {
 var responsesImageGenerationRequestFields = append([]string{"model", "tool_choice"}, responsesImageGenerationOptionFields...)
 
 func responsesBodyRequestsImageGeneration(body []byte) bool {
-	values, single := jsonbody.TopLevel(body, responsesImageGenerationRequestFields...)
-	field := func(i int) gjson.Result {
-		if single {
-			return values[i]
+	return responsesBodyRequestsImageGenerationWith(nil, body)
+}
+
+// responsesBodyRequestsImageGenerationWith 同 responsesBodyRequestsImageGeneration；
+// body 是合法 JSON 对象时顶层字段经 fields 读取（此时与 TopLevel 结果相同），否则
+// 保持原来的 TopLevel / 逐路径读法。
+func responsesBodyRequestsImageGenerationWith(fields *jsonbody.Fields, body []byte) bool {
+	var field func(i int) gjson.Result
+	if fields.ValidObject(body) {
+		field = func(i int) gjson.Result {
+			return fields.Get(body, responsesImageGenerationRequestFields[i])
 		}
-		return gjson.GetBytes(body, responsesImageGenerationRequestFields[i])
+	} else {
+		values, single := jsonbody.TopLevel(body, responsesImageGenerationRequestFields...)
+		field = func(i int) gjson.Result {
+			if single {
+				return values[i]
+			}
+			return gjson.GetBytes(body, responsesImageGenerationRequestFields[i])
+		}
 	}
 	if isImageOnlyModel(field(0).String()) {
 		return true
@@ -999,6 +1013,12 @@ func stripResponsesImageGenerationTool(body []byte) []byte {
 	return stripResponsesImageGenerationCapabilities(body)
 }
 
+// stripResponsesImageGenerationToolWith 同 stripResponsesImageGenerationTool；顶层字段
+// 经 fields 读取（nil 时逐路径查找）。
+func stripResponsesImageGenerationToolWith(fields *jsonbody.Fields, body []byte) []byte {
+	return stripResponsesImageGenerationCapabilitiesWith(fields, body)
+}
+
 // stripImageGenerationToolsFromArray 从工具数组里剔除图片能力声明：扁平的
 // {"type":"image_generation"} 与 namespace 形式 {"type":"namespace","name":"image_gen"}。
 // 返回保留下来的工具及是否发生过移除。
@@ -1037,6 +1057,12 @@ func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bo
 //     工具选择保持不变。
 //  4. 清理网关自己追加的图片桥接 instructions，保留用户自带的 instructions 内容。
 func stripResponsesImageGenerationCapabilities(body []byte) []byte {
+	return stripResponsesImageGenerationCapabilitiesWith(nil, body)
+}
+
+// stripResponsesImageGenerationCapabilitiesWith 同 stripResponsesImageGenerationCapabilities；
+// 顶层字段经 fields 读取（nil 时逐路径查找）。改写内容与顺序不变。
+func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body []byte) []byte {
 	// 以下四步各自改写的必要条件：1/2 要有解码后为 image_generation 或 image_gen 的
 	// 字符串，3 要有与之大小写不敏感相等的 tool_choice，4 要有桥接标记（其子串
 	// codex2api-codex-image-generation）。原文里两者都不可能出现时 body 必然原样返回。
@@ -1046,7 +1072,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 	}
 
 	// 1. 顶层 tools[]
-	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
+	if tools := fields.Get(body, "tools"); tools.Exists() && tools.IsArray() {
 		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
 			if len(kept) == 0 {
 				body, _ = sjson.DeleteBytes(body, "tools")
@@ -1058,10 +1084,10 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 
 	// 2. Responses Lite: only inspect matching carriers. Ordinary conversation
 	// items stay opaque, including when a different carrier must be rewritten.
-	body = stripResponsesInputImageTools(body)
+	body = stripResponsesInputImageToolsWith(fields, body)
 
 	// 3. tool_choice：仅删显式指向图片工具的选择
-	if choice := gjson.GetBytes(body, "tool_choice"); choice.Exists() {
+	if choice := fields.Get(body, "tool_choice"); choice.Exists() {
 		var target string
 		if choice.Type == gjson.String {
 			target = strings.TrimSpace(choice.String())
@@ -1077,7 +1103,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 	}
 
 	// 4. 桥接 instructions（网关注入的引导文案）
-	if instructions := gjson.GetBytes(body, "instructions").String(); strings.Contains(instructions, codexImageGenerationBridgeMarker) {
+	if instructions := fields.Get(body, "instructions").String(); strings.Contains(instructions, codexImageGenerationBridgeMarker) {
 		cleaned := strings.ReplaceAll(instructions, "\n\n"+codexImageGenerationBridgeText, "")
 		cleaned = strings.ReplaceAll(cleaned, codexImageGenerationBridgeText, "")
 		cleaned = strings.TrimSpace(cleaned)
@@ -1091,6 +1117,12 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 }
 
 func stripResponsesInputImageTools(body []byte) []byte {
+	return stripResponsesInputImageToolsWith(nil, body)
+}
+
+// stripResponsesInputImageToolsWith 同 stripResponsesInputImageTools；顶层 input 经
+// fields 读取（nil 时逐路径查找）。带查询的路径仍交给 gjson。
+func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []byte {
 	// The wildcard admits whitespace around the type, matching the existing
 	// TrimSpace policy, and decodes JSON escapes. It returns only a candidate
 	// carrier rather than copying the entire input just to learn none exists.
@@ -1100,7 +1132,7 @@ func stripResponsesInputImageTools(body []byte) []byte {
 		!gjson.GetBytes(body, `input.#(type%"*additional_tools*")`).Exists() {
 		return body
 	}
-	input := gjson.GetBytes(body, "input")
+	input := fields.Get(body, "input")
 	if !input.IsArray() {
 		return body
 	}

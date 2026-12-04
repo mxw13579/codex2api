@@ -351,6 +351,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		return writeResponsesWSErrorForContext(c, conn, apiKeyModelRequestError(err).apiErr)
 	}
 	defer func() { c.Request = quotaParentRequest }()
+	// 每个 response.create 是独立的逻辑请求：本轮的顶层字段查找共用一份新快照，
+	// 轮次结束随 c.Request 复原一起丢弃，不让后续轮次持有本轮请求体。
+	turnFields := installRequestBodyFields(c)
 	multiAgentV2State := &codexMultiAgentV2State{}
 	if codexMultiAgentV2CompatEnabled() {
 		c.Request = c.Request.WithContext(withCodexMultiAgentV2State(c.Request.Context(), multiAgentV2State))
@@ -371,7 +374,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// prior frame's compaction badges.
 	compactionMeta := requestBodyCompactionMeta(rawBody)
 	cacheRequestCompactionMeta(c, compactionMeta)
-	cacheRequestUltraMode(c, resolveRequestUltraMode(nil, rawBody))
+	cacheRequestUltraMode(c, resolveRequestUltraModeWith(requestBodyFieldsFromGin(c), nil, rawBody))
 
 	supportedModels := h.supportedModelIDs(c.Request.Context())
 	rememberDaybreakRequest(c, rawBody)
@@ -426,7 +429,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		markPromptRequestAction(c, "allow")
 	}
 
-	rawBody = normalizeServiceTierField(rawBody)
+	rawBody = normalizeServiceTierFieldWith(rawBody, turnFields)
 	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
 		apiErr = api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest)
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
@@ -462,8 +465,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	ruleIdentity := h.payloadRuleIdentity(c)
 	// 上下文压缩轮豁免首字超时看门狗（issue #381）：压缩首帧天然慢，超时换号无益。
 	bodySignalCompact := compactionMeta.ProtocolTriggered
-	reasoningEffort := extractReasoningEffort(rawBody)
-	serviceTier := extractServiceTier(rawBody)
+	reasoningEffort := extractReasoningEffortWith(turnFields, rawBody)
+	serviceTier := extractServiceTierWith(turnFields, rawBody)
 	if serviceTier != "" {
 		c.Set("x-service-tier", resolveServiceTier("", serviceTier))
 	}
@@ -837,9 +840,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		// Decide accelerated transport before continuation expansion. Applying
 		// this only in ExecuteRequest would strip a WS previous_response_id
 		// without first restoring its history when Payload injects ultrafast.
-		transportTier := extractServiceTier(codexBody)
+		transportTier := extractServiceTierWith(turnFields, codexBody)
 		if !account.IsRelayStyle() {
-			transportTier = EffectiveRequestedServiceTier(codexBody, effectiveModel, downstreamHeaders, attemptIdentity)
+			transportTier = EffectiveRequestedServiceTierWith(turnFields, codexBody, effectiveModel, downstreamHeaders, attemptIdentity)
 		}
 		if useWebsocket && !relayUpstreamWS && !account.IsRelayStyle() && fastTierRequiresHTTP(transportTier) {
 			useWebsocket = false
@@ -894,7 +897,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 		}
 		// service_tier 记账按 payload 规则改写后的值归因（覆写 service_tier 的规则才生效）。
-		serviceTier = EffectiveRequestedServiceTier(upstreamBody, effectiveModel, downstreamHeaders, attemptIdentity)
+		serviceTier = EffectiveRequestedServiceTierWith(turnFields, upstreamBody, effectiveModel, downstreamHeaders, attemptIdentity)
 		if continuationContextLost && (requestedUltrafast(c.Request.Context()) || isUltrafastTier(serviceTier)) {
 			ttftGuard.Stop()
 			upstreamCancel()

@@ -15,6 +15,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -245,15 +246,21 @@ func scopeCodexTurnMetadataHeaderValue(raw string, account *auth.Account, downst
 // rawCodexTurnID 取一次上游请求携带的原始 turn_id：请求体平铺键优先，其次内嵌
 // turn metadata，最后下游请求头。必须在指纹收敛改写请求体之前调用。
 func rawCodexTurnID(body []byte, headers http.Header) string {
-	if v := gjson.GetBytes(body, "client_metadata.turn_id"); v.Type == gjson.String {
+	return rawCodexTurnIDWith(nil, body, headers)
+}
+
+// rawCodexTurnIDWith 同 rawCodexTurnID；字段经 fields 读取（nil 时逐路径查找）。
+// 返回值是拷贝，不引用 body。
+func rawCodexTurnIDWith(fields *jsonbody.Fields, body []byte, headers http.Header) string {
+	if v := fields.Get(body, "client_metadata.turn_id"); v.Type == gjson.String {
 		if id := strings.TrimSpace(v.String()); id != "" {
-			return id
+			return strings.Clone(id)
 		}
 	}
-	if embedded := gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata"); embedded.Type == gjson.String && jsondepth.Valid(embedded.String()) {
+	if embedded := fields.Get(body, "client_metadata.x-codex-turn-metadata"); embedded.Type == gjson.String && jsondepth.Valid(embedded.String()) {
 		if v := gjson.Get(embedded.String(), "turn_id"); v.Type == gjson.String {
 			if id := strings.TrimSpace(v.String()); id != "" {
-				return id
+				return strings.Clone(id)
 			}
 		}
 	}
@@ -275,10 +282,15 @@ func rawCodexTurnID(body []byte, headers http.Header) string {
 //
 // 不打印、不保存任何标识的原值或派生值（暴露面表只存哈希）。
 func observeCodexTurnScope(account *auth.Account, body []byte, headers http.Header) {
+	observeCodexTurnScopeWith(nil, account, body, headers)
+}
+
+// observeCodexTurnScopeWith 同 observeCodexTurnScope；字段经 fields 读取（nil 时逐路径查找）。
+func observeCodexTurnScopeWith(fields *jsonbody.Fields, account *auth.Account, body []byte, headers http.Header) {
 	if account == nil || account.ID() <= 0 {
 		return
 	}
-	turnID := rawCodexTurnID(body, headers)
+	turnID := rawCodexTurnIDWith(fields, body, headers)
 	if turnID == "" {
 		return
 	}

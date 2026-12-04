@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -29,7 +30,13 @@ func CodexRoutingHintDisabled() bool {
 // tier 放行 priority（fast 归一化）、ultrafast 与 flex；default 是显式的标准路由哨兵，
 // 与缺失/auto/scale/未知值一样降为 model-only 形态。
 func buildCodexRoutingHint(requestBody []byte) string {
-	results := gjson.GetManyBytes(requestBody, "model", "service_tier")
+	return buildCodexRoutingHintWith(nil, requestBody)
+}
+
+// buildCodexRoutingHintWith 同 buildCodexRoutingHint；字段经 fields 读取（nil 时逐路径
+// 查找，与 gjson.GetManyBytes 逐个 GetBytes 相同）。返回值是新拼接的字符串。
+func buildCodexRoutingHintWith(fields *jsonbody.Fields, requestBody []byte) string {
+	results := [2]gjson.Result{fields.Get(requestBody, "model"), fields.Get(requestBody, "service_tier")}
 	model := strings.TrimSpace(results[0].String())
 	if model == "" || strings.ContainsAny(model, ";=") {
 		return ""
@@ -52,6 +59,11 @@ func buildCodexRoutingHint(requestBody []byte) string {
 // 账号自定义头传入的一律不认），再仅对官方 Codex 账号按最终出站 body 合成。
 // 中转/Grok（relay-style）账号只剥不发。
 func ApplyCodexRoutingHint(headers http.Header, account *auth.Account, requestBody []byte) {
+	ApplyCodexRoutingHintWith(nil, headers, account, requestBody)
+}
+
+// ApplyCodexRoutingHintWith 同 ApplyCodexRoutingHint；字段经 fields 读取（nil 时逐路径查找）。
+func ApplyCodexRoutingHintWith(fields *jsonbody.Fields, headers http.Header, account *auth.Account, requestBody []byte) {
 	if headers == nil {
 		return
 	}
@@ -59,7 +71,7 @@ func ApplyCodexRoutingHint(headers http.Header, account *auth.Account, requestBo
 	if account == nil || account.IsRelayStyle() || CodexRoutingHintDisabled() {
 		return
 	}
-	if hint := buildCodexRoutingHint(requestBody); hint != "" {
+	if hint := buildCodexRoutingHintWith(fields, requestBody); hint != "" {
 		headers.Set(codexRoutingHintHeader, hint)
 	}
 }

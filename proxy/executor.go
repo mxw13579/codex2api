@@ -436,10 +436,16 @@ func CodexExcludeHeaderValue(headers http.Header) string {
 }
 
 func codexResponsesLiteRequested(requestBody []byte, headers http.Header) bool {
+	return codexResponsesLiteRequestedWith(nil, requestBody, headers)
+}
+
+// codexResponsesLiteRequestedWith 同 codexResponsesLiteRequested；请求体字段经 fields
+// 读取（nil 时逐路径查找）。
+func codexResponsesLiteRequestedWith(fields *jsonbody.Fields, requestBody []byte, headers http.Header) bool {
 	if headers != nil && strings.EqualFold(strings.TrimSpace(headers.Get(codexResponsesLiteHeader)), "true") {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(gjson.GetBytes(requestBody, codexResponsesLiteWSMetadataPath).String()), "true")
+	return strings.EqualFold(strings.TrimSpace(fields.Get(requestBody, codexResponsesLiteWSMetadataPath).String()), "true")
 }
 
 // prepareCodexResponsesLiteTransport keeps the request-scoped Responses Lite
@@ -447,6 +453,12 @@ func codexResponsesLiteRequested(requestBody []byte, headers http.Header) bool {
 // signal in a header; WebSocket carries it on each response.create frame so a
 // pooled connection can safely serve both Lite and non-Lite requests.
 func prepareCodexResponsesLiteTransport(requestBody []byte, headers http.Header, useWebsocket, enabled bool) ([]byte, http.Header) {
+	return prepareCodexResponsesLiteTransportWith(nil, requestBody, headers, useWebsocket, enabled)
+}
+
+// prepareCodexResponsesLiteTransportWith 同 prepareCodexResponsesLiteTransport；存在性
+// 判断经 fields 读取（nil 时逐路径查找）。
+func prepareCodexResponsesLiteTransportWith(fields *jsonbody.Fields, requestBody []byte, headers http.Header, useWebsocket, enabled bool) ([]byte, http.Header) {
 	forwardHeaders := headers
 	headersCloned := false
 	if headers != nil && headers.Get(codexResponsesLiteHeader) != "" {
@@ -463,12 +475,12 @@ func prepareCodexResponsesLiteTransport(requestBody []byte, headers http.Header,
 		} else {
 			// 信号被模型门禁剥离（或下游标记非 true）时，清掉体内残留标记，
 			// 避免不支持 lite 的模型把标记带上 WS 上游触发 400。
-			requestBody = jsonbody.DeletePath(requestBody, codexResponsesLiteWSMetadataPath)
+			requestBody = jsonbody.DeletePathWith(fields, requestBody, codexResponsesLiteWSMetadataPath)
 		}
 		return requestBody, forwardHeaders
 	}
 
-	requestBody = jsonbody.DeletePath(requestBody, codexResponsesLiteWSMetadataPath)
+	requestBody = jsonbody.DeletePathWith(fields, requestBody, codexResponsesLiteWSMetadataPath)
 	if enabled {
 		if !headersCloned {
 			forwardHeaders = headers.Clone()
@@ -587,6 +599,11 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 顶层字段查找沿用入口安装的快照；直接调用方没有时在这里补一份，WS 执行器经 ctx 共用。
+	// 返回时请求体已经发出（之后只剩读响应流），丢掉快照，不让它在流式期间
+	// 继续持有本次各版本的请求体。
+	ctx, fields := ensureRequestBodyFields(ctx)
+	defer fields.Release()
 	headers = headers.Clone()
 	if headers == nil {
 		headers = make(http.Header)
@@ -600,7 +617,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// their explicit ultrafast intent before any Payload rule can rewrite it.
 	var ultra bool
 	var tierErr *Error
-	requestBody, ultra, tierErr = normalizeUltrafastBody(requestBody)
+	requestBody, ultra, tierErr = normalizeUltrafastBodyWith(requestBody, fields)
 	if tierErr != nil {
 		return nil, tierErr
 	}
@@ -610,17 +627,17 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// Payload 规则改写：在 WS/HTTP 分叉前统一应用，两条上游路径共享改写结果。
 	// 生图请求跳过——其 instructions/工具由网关自行构造，改写会破坏桥接协议。
 	detectorProbe := isCodexDetectorRequest(ctx)
-	if !responsesBodyRequestsImageGeneration(requestBody) && !detectorProbe {
-		RecordObservedInstructions(requestBody, headers)
-		requestBody = ApplyPayloadRulesToBody(requestBody, gjson.GetBytes(requestBody, "model").String(), headers, PayloadRuleIdentityFromContext(ctx))
-		requestBody, _, tierErr = normalizeUltrafastBody(requestBody)
+	if !responsesBodyRequestsImageGenerationWith(fields, requestBody) && !detectorProbe {
+		recordObservedInstructionsWith(fields, requestBody, headers)
+		requestBody = applyPayloadRulesToBodyWith(fields, requestBody, fields.Get(requestBody, "model").String(), headers, PayloadRuleIdentityFromContext(ctx))
+		requestBody, _, tierErr = normalizeUltrafastBodyWith(requestBody, fields)
 		if tierErr != nil {
 			return nil, tierErr
 		}
 		// 规则改写发生在各 handler 的 service_tier 净化之后，规则注入的 flex/auto 等
 		// 上游不接受的层级会原样发出并触发 400，这里补一次净化兜底。用量日志的
 		// requested tier 归因走 EffectiveRequestedServiceTier（净化前取值），不受影响。
-		requestBody = sanitizeServiceTierForUpstream(requestBody)
+		requestBody = sanitizeServiceTierForUpstreamWith(fields, requestBody)
 	}
 	if err := guardUltrafastUpstream(ctx, account, requestBody); err != nil {
 		return nil, err
@@ -631,17 +648,17 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		return nil, daybreakErr
 	}
 	if upstreamCookieLoggingEnabled() {
-		ctx = context.WithValue(ctx, upstreamCookieModelKey{}, gjson.GetBytes(requestBody, "model").String())
+		ctx = context.WithValue(ctx, upstreamCookieModelKey{}, fields.String(requestBody, "model"))
 	}
 	// 指纹收敛在 WS/HTTP 分叉前统一改写请求体，两条上游路径共享结果；请求头侧的
 	// 收敛（ApplyCodexFingerprintHeaders）从同一份「账号 + 下游头」推导，取值一致。
 	rawHeaders, rawBody := headers, requestBody
-	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
+	headers = prepareCodexFingerprintHeadersWith(fields, account, headers, requestBody)
 	// 客户端缓存键 == 客户端会话标识时，出站缓存键取收敛后的 session-id（只用于出站取值）。
 	alignedCacheKey := codexSessionAlignedCacheKey(account, rawHeaders, rawBody, headers)
 	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
-	observeCodexTurnScope(account, requestBody, headers)
-	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers, apiKey)
+	observeCodexTurnScopeWith(fields, account, requestBody, headers)
+	requestBody = applyCodexFingerprintToBodyWith(fields, requestBody, account, headers, apiKey)
 	// 账号绑定时区：改写 environment_context 的时区/日期，与指纹收敛一样在分叉前统一处理。
 	requestBody = ApplyCodexTimezoneToBody(requestBody, account, time.Now())
 	// Codex multi-agent v2 兼容层：仅在调用方显式安装状态、部署方开启开关、
@@ -661,7 +678,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// lite 信号收敛：签名在 payload 规则改写后采集（规则可注入/删除 WS 标记，改写
 	// 前采集会让注入失效、删除被回填），模型也已被入口映射/规则定稿——已知不支持
 	// lite 的模型带信号上游必 400，发出前剥离。
-	responsesLite := gateResponsesLiteForAccount(codexResponsesLiteRequested(requestBody, headers), requestBody, account)
+	responsesLite := gateResponsesLiteForAccountWith(fields, codexResponsesLiteRequestedWith(fields, requestBody, headers), requestBody, account)
 	wantWebsocket := CurrentRuntimeSettings().CodexForceWebsocket
 	if len(useWebsocket) > 0 {
 		wantWebsocket = useWebsocket[0]
@@ -671,12 +688,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	// Agent Identity 账号强制走 HTTP：其鉴权是每请求动态签名的 AgentAssertion 头，
 	// 长连接 WS 的一次握手鉴权模型不适配，v1 统一走 HTTP。
-	if fastTierRequiresHTTP(extractServiceTier(requestBody)) && strings.TrimSpace(gjson.GetBytes(requestBody, "previous_response_id").String()) != "" {
+	if fastTierRequiresHTTP(extractServiceTierWith(fields, requestBody)) && strings.TrimSpace(fields.Get(requestBody, "previous_response_id").String()) != "" {
 		// A handler must restore WS history before switching to HTTP. This
 		// also catches Payload changes racing its transport-tier preview.
 		return nil, serviceTierConflict("Accelerated HTTP requests require complete continuation input; previous_response_id cannot be silently discarded")
 	}
-	if account.IsCodexAgentIdentity() || fastTierRequiresHTTP(extractServiceTier(requestBody)) {
+	if account.IsCodexAgentIdentity() || fastTierRequiresHTTP(extractServiceTierWith(fields, requestBody)) {
 		// Payload rules run after handler transport selection. Re-evaluate the
 		// final tier so an injected accelerated tier cannot use a stale WS hint.
 		wantWebsocket = false
@@ -700,7 +717,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 			// stateless 连接 ID 仅用于 WS 连接池隔离，保证同一 API Key 的并发请求
 			// 不挤在一条连接上排队。
 			sessionID = statelessWebsocketSessionID()
-			if strings.TrimSpace(gjson.GetBytes(requestBody, "prompt_cache_key").String()) == "" {
+			if strings.TrimSpace(fields.Get(requestBody, "prompt_cache_key").String()) == "" {
 				det := deterministicPromptCacheKey(apiKey, account)
 				if CurrentRuntimeSettings().IsolateRequestsByDefault() {
 					// 默认隔离：每请求唯一的 prompt_cache_key 写入 response.create 帧体，实现上游
@@ -723,12 +740,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		}
 	}
 	if wantWebsocket && WebsocketExecuteFunc != nil {
-		requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, true, responsesLite)
+		requestBody, headers = prepareCodexResponsesLiteTransportWith(fields, requestBody, headers, true, responsesLite)
 		if responsesLite {
 			requestBody = normalizeCodexResponsesLiteBody(requestBody, false)
 		}
 		requestBody = ensureCodexWebSearchToolForHistory(requestBody, false)
-		requestBody = normalizeCodexStructuredOutputForTransport(requestBody, true, responsesLite)
+		requestBody = normalizeCodexStructuredOutputForTransportWith(fields, requestBody, true, responsesLite)
 		// 出站前最后兜底：任何中间改写都不能把普通 input 项放到
 		// compaction_trigger 后面，否则上游直接返回 invalid_request_error。
 		requestBody = normalizeCompactionTriggerFinal(requestBody, false)
@@ -754,12 +771,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		// 静默落回 HTTP 会让“以为开了 WS 实际走 HTTP”难以排查，这里显式告警。
 		log.Printf("[WS] 警告: 期望走 WebSocket 上游，但 WebsocketExecuteFunc 未注册，已回退到 HTTP (account %d)", account.ID())
 	}
-	requestBody, headers = prepareCodexResponsesLiteTransport(requestBody, headers, false, responsesLite)
+	requestBody, headers = prepareCodexResponsesLiteTransportWith(fields, requestBody, headers, false, responsesLite)
 	if responsesLite {
 		requestBody = normalizeCodexResponsesLiteBody(requestBody, true)
 	}
 	requestBody = ensureCodexWebSearchToolForHistory(requestBody, responsesLite)
-	requestBody = normalizeCodexStructuredOutputForTransport(requestBody, false, responsesLite)
+	requestBody = normalizeCodexStructuredOutputForTransportWith(fields, requestBody, false, responsesLite)
 	requestBody = normalizeCompactionTriggerFinal(requestBody, false)
 
 	account.Mu().RLock()
@@ -790,7 +807,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 
 	// Preserve the verified official shape; generic clients still receive the
 	// existing instructions compatibility default.
-	if !gjson.GetBytes(requestBody, "instructions").Exists() && !PreserveCodexOfficialRequestFields(requestBody) {
+	if !fields.Get(requestBody, "instructions").Exists() && !PreserveCodexOfficialRequestFieldsWith(fields, requestBody) {
 		requestBody, _ = sjson.SetBytes(requestBody, "instructions", "")
 	}
 
@@ -807,7 +824,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	)
 
 	// 3. 注入 prompt_cache_key（如果请求体中没有，且 sessionID 不为空）
-	existingCacheKey := strings.TrimSpace(gjson.GetBytes(requestBody, "prompt_cache_key").String())
+	existingCacheKey := strings.TrimSpace(fields.String(requestBody, "prompt_cache_key"))
 	cacheKey := existingCacheKey
 	if sessionID != "" {
 		cacheKey = sessionID
@@ -817,7 +834,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// 客户端缓存键就是它的会话标识时，改取收敛后的 session-id，保持两者相等。
 	if cacheKey != "" {
 		cacheKey = outboundCodexCacheKey(account, cacheKey, sessionID, alignedCacheKey)
-		requestBody = jsonbody.SetString(requestBody, "prompt_cache_key", cacheKey)
+		requestBody = jsonbody.SetStringWith(fields, requestBody, "prompt_cache_key", cacheKey)
 	}
 
 	endpoint := CodexBaseURL + "/responses"
@@ -852,8 +869,8 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 
 	var pipelineFile *os.File
 	var routingHeaders http.Header
-	requestModel := strings.Clone(gjson.GetBytes(requestBody, "model").String())
-	finalServiceTier := extractServiceTier(requestBody) // survives image-pipeline spooling
+	requestModel := fields.String(requestBody, "model")
+	finalServiceTier := extractServiceTierWith(fields, requestBody) // survives image-pipeline spooling
 	if pipeline := pipelineFromContext(ctx); pipeline != nil {
 		var err error
 		pipelineFile, err = pipeline.spool(outboundBody)
@@ -862,11 +879,12 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 		}
 		defer removePipelineFile(pipelineFile)
 		routingHeaders = make(http.Header)
-		ApplyCodexRoutingHint(routingHeaders, account, requestBody)
+		ApplyCodexRoutingHintWith(fields, routingHeaders, account, requestBody)
 		// Queue-generated image requests contain no encrypted input items. Clear
 		// transformed and compressed payloads before waiting on the HTTP transport.
 		requestBody = nil
 		outboundBody = nil
+		fields.Release()
 	}
 	send := func() (sendResponse *http.Response, sendErr error) {
 		var reader io.Reader = bytes.NewReader(outboundBody)
@@ -908,7 +926,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 				req.Header[key] = append([]string(nil), values...)
 			}
 		} else {
-			ApplyCodexRoutingHint(req.Header, account, requestBody)
+			ApplyCodexRoutingHintWith(fields, req.Header, account, requestBody)
 		}
 
 		egress.ApplyHeaders(req.Header)

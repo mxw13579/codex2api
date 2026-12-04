@@ -6,7 +6,6 @@ import (
 	"log"
 
 	"github.com/codex2api/auth"
-	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -18,8 +17,9 @@ func guardDaybreakUpstream(ctx context.Context, account *auth.Account, body []by
 		body, _ = sjson.SetBytes(body, "model", request.Model)
 		body, _ = sjson.SetBytes(body, "access_programs.cyber", request.Program)
 	}
-	model := gjson.GetBytes(body, "model").String()
-	program := gjson.GetBytes(body, "access_programs.cyber").String()
+	fields := RequestBodyFields(ctx)
+	model := fields.String(body, "model")
+	program := fields.String(body, "access_programs.cyber")
 	if program != auth.DaybreakBlue && program != auth.DaybreakRed {
 		return body, nil
 	}
