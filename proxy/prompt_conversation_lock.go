@@ -1512,11 +1512,8 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 		if item := runtime.userCooldownFor(ctx, h.cache, userIdentity.LockKey, policy.UserCooldown, values, sharedOK); item != nil {
 			return promptCyberRestrictionLock(item, false), true
 		}
-		if hasConversationIdentity && policy.TriggerCount > 1 {
-			if item := h.activeConversationFingerprintCooldown(c, runtime, conversationIdentity, policy, signedBody, endpoint, model); item != nil {
-				return promptCyberRestrictionLock(item, true), true
-			}
-		}
+		// The first-hit fingerprint cooldown (TriggerCount > 1) is checked after
+		// local evaluation by activePromptFingerprintCooldown.
 		return nil, false
 	}
 
@@ -1526,11 +1523,6 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 		values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
 		if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.TTL, values, sharedOK); item != nil {
 			return promptCyberRestrictionLock(item, true), true
-		}
-		if policy.TriggerCount > 1 {
-			if item := h.activeConversationFingerprintCooldown(c, runtime, identity, policy, signedBody, endpoint, model); item != nil {
-				return promptCyberRestrictionLock(item, true), true
-			}
 		}
 		return nil, false
 	}
@@ -1543,6 +1535,42 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 	}
 	values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
 	if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.UserCooldown, values, sharedOK); item != nil {
+		return promptCyberRestrictionLock(item, true), true
+	}
+	return nil, false
+}
+
+// activePromptFingerprintCooldown answers the first-hit fingerprint cooldown
+// (ConversationLockTriggerCount > 1) of the request's conversation. Callers run
+// it after local evaluation, before forwarding: the fingerprint then comes from
+// the learning evidence captured from the evaluated envelope, the same source
+// coolPromptFingerprintAfterFirstCYB records from. When local evaluation is
+// disabled both fall back to the same raw-body capture. Conversation locks and
+// user cooldowns stay in activePromptConversationLock, before evaluation.
+func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilter.Config, signedBody []byte, endpoint, model string) (*database.PromptConversationLock, bool) {
+	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
+		return nil, false
+	}
+	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
+	if policy.TriggerCount <= 1 {
+		return nil, false
+	}
+	var identity promptConversationLockIdentity
+	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody); verified {
+		if _, ok := verifiedPromptUserCooldownIdentity(c, policyContext); !ok {
+			return nil, false
+		}
+		conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext)
+		if !ok {
+			return nil, false
+		}
+		identity = conversationIdentity
+	} else if fallback, ok := promptConversationLockFallbackIdentity(c); ok {
+		identity = fallback
+	} else {
+		return nil, false
+	}
+	if item := h.activeConversationFingerprintCooldown(c, h.promptConversationLocks(), identity, policy, signedBody, endpoint, model); item != nil {
 		return promptCyberRestrictionLock(item, true), true
 	}
 	return nil, false
@@ -1699,6 +1727,20 @@ func (h *Handler) rejectLockedPromptConversation(c *gin.Context, cfg promptfilte
 	if !locked {
 		return false
 	}
+	return h.respondPromptCyberRestriction(c, cfg, item, signedBody, responseBody, endpoint, model)
+}
+
+// rejectPromptFingerprintCooldown is the post-evaluation counterpart of
+// rejectLockedPromptConversation for the first-hit fingerprint cooldown.
+func (h *Handler) rejectPromptFingerprintCooldown(c *gin.Context, cfg promptfilter.Config, signedBody, responseBody []byte, endpoint, model string) bool {
+	item, locked := h.activePromptFingerprintCooldown(c, cfg, signedBody, endpoint, model)
+	if !locked {
+		return false
+	}
+	return h.respondPromptCyberRestriction(c, cfg, item, signedBody, responseBody, endpoint, model)
+}
+
+func (h *Handler) respondPromptCyberRestriction(c *gin.Context, cfg promptfilter.Config, item *database.PromptConversationLock, signedBody, responseBody []byte, endpoint, model string) bool {
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 	switch profile {
