@@ -34,6 +34,56 @@ type PacketSide struct {
 	BodyBytes       int           `json:"body_bytes"`
 	BodyTruncated   bool          `json:"body_truncated,omitempty"`
 	ContentEncoding string        `json:"content_encoding,omitempty"`
+
+	// RawBody lets the request goroutine hand over body bytes without
+	// converting them: the background worker fills Body / BodyTruncated from
+	// RawBody (the first MaxCapturedBodyBytes or more of the body) and
+	// BodyBytes (the full body length) exactly as BoundBody would, then drops
+	// RawBody. Never serialized. The slice must not be modified after Record.
+	RawBody []byte `json:"-"`
+}
+
+// materializeRawBody converts RawBody into the serialized Body fields. It runs
+// on the worker goroutine so the request path does not pay for the string copy.
+func (s *PacketSide) materializeRawBody() {
+	if s.RawBody == nil {
+		return
+	}
+	raw := s.RawBody
+	s.RawBody = nil
+	total := s.BodyBytes
+	if total < len(raw) {
+		total = len(raw)
+	}
+	s.Body, s.BodyBytes, s.BodyTruncated = boundBodyPrefix(raw, total, MaxCapturedBodyBytes)
+}
+
+// RetainBody returns what a record needs to keep of raw without copying when
+// raw fits in MaxCapturedBodyBytes. Larger bodies are cut to a private copy of
+// the first MaxCapturedBodyBytes so the queue never pins a huge buffer. Only
+// use it when raw is provably not modified until the worker has run.
+func RetainBody(raw []byte) []byte {
+	if len(raw) <= MaxCapturedBodyBytes {
+		if len(raw) == 0 {
+			return nil
+		}
+		return raw
+	}
+	return CopyBody(raw)
+}
+
+// CopyBody returns a private copy of at most MaxCapturedBodyBytes of raw, for
+// bodies whose owners may still rewrite them before the worker runs.
+func CopyBody(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > MaxCapturedBodyBytes {
+		raw = raw[:MaxCapturedBodyBytes]
+	}
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	return out
 }
 
 type PacketResponse struct {
@@ -158,7 +208,12 @@ func shortSHA256(s string) string {
 // BoundBody converts raw bytes to a bounded string for storage, reporting the
 // true byte length and whether truncation occurred.
 func BoundBody(raw []byte, maxBytes int) (body string, totalBytes int, truncated bool) {
-	totalBytes = len(raw)
+	return boundBodyPrefix(raw, len(raw), maxBytes)
+}
+
+// boundBodyPrefix is BoundBody for a body of totalBytes of which prefix holds
+// at least the first min(totalBytes, maxBytes) bytes.
+func boundBodyPrefix(prefix []byte, totalBytes int, maxBytes int) (body string, total int, truncated bool) {
 	if totalBytes == 0 {
 		return "", 0, false
 	}
@@ -166,7 +221,13 @@ func BoundBody(raw []byte, maxBytes int) (body string, totalBytes int, truncated
 		maxBytes = MaxCapturedBodyBytes
 	}
 	if totalBytes <= maxBytes {
-		return string(raw), totalBytes, false
+		if len(prefix) > totalBytes {
+			prefix = prefix[:totalBytes]
+		}
+		return string(prefix), totalBytes, false
 	}
-	return fmt.Sprintf("%s\n...[TRUNCATED total_bytes=%d]", string(raw[:maxBytes]), totalBytes), totalBytes, true
+	if len(prefix) > maxBytes {
+		prefix = prefix[:maxBytes]
+	}
+	return fmt.Sprintf("%s\n...[TRUNCATED total_bytes=%d]", string(prefix), totalBytes), totalBytes, true
 }

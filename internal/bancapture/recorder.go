@@ -576,6 +576,9 @@ func (m *Manager) handleRecord(rec PacketRecord) {
 	if !cfg.Enabled {
 		return
 	}
+	// Body string conversion and truncation happen here, off the request path.
+	rec.Inbound.materializeRawBody()
+	rec.Outbound.materializeRawBody()
 	rawJSON, err := json.Marshal(rec)
 	if err != nil {
 		return

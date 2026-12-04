@@ -18,6 +18,10 @@ import (
 
 var globalBanCaptureManager atomic.Pointer[bancapture.Manager]
 
+// banCaptureRecordFunc hands a finished record to the manager. Benchmarks swap
+// it to measure request-goroutine work without the background worker.
+var banCaptureRecordFunc = (*bancapture.Manager).Record
+
 // SetBanCaptureManager wires the process-wide ban flight recorder into proxy paths.
 func SetBanCaptureManager(mgr *bancapture.Manager) {
 	globalBanCaptureManager.Store(mgr)
@@ -39,14 +43,20 @@ type banCaptureIngress struct {
 	headers           http.Header
 	clientIP          string
 	downstreamKeyHint string
-	body              []byte
+	// body is a private, read-only copy of at most MaxCapturedBodyBytes of the
+	// ingress body, shared by every upstream attempt's record; bodyBytes is the
+	// full ingress body length.
+	body      []byte
+	bodyBytes int
 }
 
 type banCaptureWSOutbound struct {
 	mu      sync.RWMutex
 	url     string
 	headers http.Header
-	body    []byte
+	// body references the executor's final response.create frame (not a
+	// copy); see RecordCodexWebsocketOutboundCapture.
+	body []byte
 }
 
 func attachBanCaptureIngress(c *gin.Context) {
@@ -79,8 +89,14 @@ func setBanCaptureInboundBody(c *gin.Context, body []byte) {
 		return
 	}
 	state.mu.Lock()
-	if len(state.body) == 0 {
-		state.body = bytes.Clone(body)
+	if state.bodyBytes == 0 {
+		// The ingress body also lives in the gin context (raw_body) where dozens
+		// of readers share it, and the record is consumed asynchronously, possibly
+		// after the request ends. Not every holder can be proven never to rewrite
+		// it in place, so keep one bounded private copy here, once per request;
+		// every upstream attempt's record then shares this read-only copy.
+		state.body = bancapture.CopyBody(body)
+		state.bodyBytes = len(body)
 	}
 	state.mu.Unlock()
 }
@@ -99,6 +115,15 @@ func withBanCaptureWSState(ctx context.Context) (context.Context, *banCaptureWSO
 
 // RecordCodexWebsocketOutboundCapture is invoked by proxy/wsrelay once the
 // final outbound WS handshake headers and response.create body are prepared.
+//
+// wsBody is retained without copying until the background worker has turned
+// it into the record, so callers must not modify it afterwards. The only
+// caller, wsrelay's ExecuteRequestViaWebsocket, satisfies this: its wsBody
+// starts as a private bytes.Clone in prepareWebsocketBody, every later rewrite
+// goes through sjson/jsonbody (which return new slices or the input
+// unchanged), after this call it is only read (gjson lookups and gorilla's
+// client WriteMessage, which copies into its own masked write buffer), and it
+// is not stored anywhere once the executor returns.
 func RecordCodexWebsocketOutboundCapture(ctx context.Context, wsURL string, headers http.Header, wsBody []byte) {
 	if ctx == nil {
 		return
@@ -113,7 +138,7 @@ func RecordCodexWebsocketOutboundCapture(ctx context.Context, wsURL string, head
 		wsState.headers = headers.Clone()
 	}
 	if len(wsBody) > 0 {
-		wsState.body = bytes.Clone(wsBody)
+		wsState.body = wsBody
 	}
 	wsState.mu.Unlock()
 }
@@ -166,7 +191,11 @@ func observeUpstreamHTTPBanCapture(
 		}
 		contentEncoding = req.Header.Get("Content-Encoding")
 	}
-	recordAndCheckBan(mgr, ctx, account, "http", outMethod, outURL, "", "", contentEncoding, nil, nil, outHeaders, outBody, resp, reqErr, duration)
+	// The HTTP request body is the executor's requestBody, which may alias the
+	// caller's or the ingress body when no rewrite applied (jsonbody returns its
+	// input unchanged); its holders cannot all be proven never to rewrite it
+	// before the asynchronous worker runs, so it is copied once (bounded).
+	recordAndCheckBan(mgr, ctx, account, "http", outMethod, outURL, "", "", contentEncoding, nil, nil, outHeaders, outBody, false, resp, reqErr, duration)
 }
 
 func observeUpstreamWSBanCapture(
@@ -198,10 +227,19 @@ func observeUpstreamWSBanCapture(
 	if outHeaders == nil {
 		outHeaders = fallbackHeaders
 	}
-	if len(outBody) == 0 {
+	// The captured frame body is retained by reference (see
+	// RecordCodexWebsocketOutboundCapture). The fallback is the executor's
+	// rawBody, shared with its caller, so it is copied.
+	outBodyStable := len(outBody) > 0
+	if !outBodyStable {
 		outBody = fallbackBody
 	}
-	recordAndCheckBan(mgr, ctx, account, "websocket", http.MethodGet, outURL, sessionID, apiKey, "", fallbackHeaders, fallbackBody, outHeaders, outBody, resp, reqErr, duration)
+	recordAndCheckBan(mgr, ctx, account, "websocket", http.MethodGet, outURL, sessionID, apiKey, "", fallbackHeaders, fallbackBody, outHeaders, outBody, outBodyStable, resp, reqErr, duration)
+}
+
+// sameBanCaptureBytes reports whether a and b are the same slice.
+func sameBanCaptureBytes(a, b []byte) bool {
+	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
 }
 
 func recordAndCheckBan(
@@ -218,6 +256,7 @@ func recordAndCheckBan(
 	fallbackInBody []byte,
 	outHeaders http.Header,
 	outBody []byte,
+	outBodyStable bool,
 	resp *http.Response,
 	reqErr error,
 	duration time.Duration,
@@ -227,15 +266,14 @@ func recordAndCheckBan(
 	if ctx != nil {
 		if ing, ok := ctx.Value(banCaptureIngressKey{}).(*banCaptureIngress); ok && ing != nil {
 			ing.mu.RLock()
-			inBodyStr, inTotal, inTrunc := bancapture.BoundBody(ing.body, bancapture.MaxCapturedBodyBytes)
 			inSide = bancapture.PacketSide{
-				Method:        ing.method,
-				URL:           ing.rawURL,
-				UserAgent:     ing.headers.Get("User-Agent"),
-				Headers:       bancapture.SanitizeHeaders(ing.headers),
-				Body:          inBodyStr,
-				BodyBytes:     inTotal,
-				BodyTruncated: inTrunc,
+				Method:    ing.method,
+				URL:       ing.rawURL,
+				UserAgent: ing.headers.Get("User-Agent"),
+				Headers:   bancapture.SanitizeHeaders(ing.headers),
+				// ing.body is a private read-only copy; share it, no new copy.
+				RawBody:   ing.body,
+				BodyBytes: ing.bodyBytes,
 			}
 			endpoint = ing.path
 			clientIP = ing.clientIP
@@ -243,11 +281,12 @@ func recordAndCheckBan(
 			ing.mu.RUnlock()
 		}
 	}
+	inFromFallback := false
 	if inSide.BodyBytes == 0 && len(fallbackInBody) > 0 {
-		inBodyStr, inTotal, inTrunc := bancapture.BoundBody(fallbackInBody, bancapture.MaxCapturedBodyBytes)
-		inSide.Body = inBodyStr
-		inSide.BodyBytes = inTotal
-		inSide.BodyTruncated = inTrunc
+		// Caller-owned bytes: copy once (bounded); the worker converts them.
+		inSide.RawBody = bancapture.CopyBody(fallbackInBody)
+		inSide.BodyBytes = len(fallbackInBody)
+		inFromFallback = true
 	}
 	if len(inSide.Headers) == 0 && len(fallbackInHeaders) > 0 {
 		inSide.Headers = bancapture.SanitizeHeaders(fallbackInHeaders)
@@ -257,15 +296,23 @@ func recordAndCheckBan(
 		keyHint = bancapture.MaskAPIKeyHint(apiKey)
 	}
 
-	outBodyStr, outTotal, outTrunc := bancapture.BoundBody(outBody, bancapture.MaxCapturedBodyBytes)
+	var outRaw []byte
+	switch {
+	case outBodyStable:
+		outRaw = bancapture.RetainBody(outBody)
+	case inFromFallback && sameBanCaptureBytes(outBody, fallbackInBody):
+		// Both sides fell back to the same caller slice: share its one copy.
+		outRaw = inSide.RawBody
+	default:
+		outRaw = bancapture.CopyBody(outBody)
+	}
 	outSide := bancapture.PacketSide{
 		Method:          outMethod,
 		URL:             outURL,
 		UserAgent:       "",
 		Headers:         bancapture.SanitizeHeaders(outHeaders),
-		Body:            outBodyStr,
-		BodyBytes:       outTotal,
-		BodyTruncated:   outTrunc,
+		RawBody:         outRaw,
+		BodyBytes:       len(outBody),
 		ContentEncoding: contentEncoding,
 	}
 	if outHeaders != nil {
@@ -329,7 +376,7 @@ func recordAndCheckBan(
 		Outbound:          outSide,
 		Response:          pktResp,
 	}
-	mgr.Record(rec)
+	banCaptureRecordFunc(mgr, rec)
 
 	// Strictly freeze ONLY on confirmed account/workspace ban responses.
 	// Plain 401 (token_expired, bare 401, etc.) returns banned=false.
