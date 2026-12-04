@@ -77,31 +77,31 @@ type ArchiveMeta struct {
 }
 
 type ArmedState struct {
-	Active         bool       `json:"active"`
-	ArmedAt        *time.Time `json:"armed_at,omitempty"`
-	ArmedUntil     *time.Time `json:"armed_until,omitempty"`
-	RemainingSec   int64      `json:"remaining_sec"`
-	Reason         string     `json:"reason,omitempty"`
-	ArchiveID      string     `json:"archive_id,omitempty"`
-	CapturedCount  int        `json:"captured_count"`
-	CapturedRawMB  float64    `json:"captured_raw_mb"`
-	AutoTriggered  bool       `json:"auto_triggered"`
+	Active        bool       `json:"active"`
+	ArmedAt       *time.Time `json:"armed_at,omitempty"`
+	ArmedUntil    *time.Time `json:"armed_until,omitempty"`
+	RemainingSec  int64      `json:"remaining_sec"`
+	Reason        string     `json:"reason,omitempty"`
+	ArchiveID     string     `json:"archive_id,omitempty"`
+	CapturedCount int        `json:"captured_count"`
+	CapturedRawMB float64    `json:"captured_raw_mb"`
+	AutoTriggered bool       `json:"auto_triggered"`
 }
 
 type RuntimeStats struct {
-	StorageDir             string `json:"storage_dir"`
-	TrackedAccounts        int    `json:"tracked_accounts"`
-	RollingRecords         int    `json:"rolling_records"`
-	RollingRawBytes        int64  `json:"rolling_raw_bytes"`
-	RollingDiskBytes       int64  `json:"rolling_disk_bytes"`
-	ArchiveCount           int    `json:"archive_count"`
-	BanArchiveCount        int    `json:"ban_archive_count"`
-	ConditionalArchiveCount int   `json:"conditional_archive_count"`
-	ArchiveDiskBytes       int64  `json:"archive_disk_bytes"`
-	ArchiveRawBytes        int64  `json:"archive_raw_bytes"`
-	DroppedRecords         uint64 `json:"dropped_records"`
-	TotalRecorded          uint64 `json:"total_recorded"`
-	TotalBanFreezes        uint64 `json:"total_ban_freezes"`
+	StorageDir              string `json:"storage_dir"`
+	TrackedAccounts         int    `json:"tracked_accounts"`
+	RollingRecords          int    `json:"rolling_records"`
+	RollingRawBytes         int64  `json:"rolling_raw_bytes"`
+	RollingDiskBytes        int64  `json:"rolling_disk_bytes"`
+	ArchiveCount            int    `json:"archive_count"`
+	BanArchiveCount         int    `json:"ban_archive_count"`
+	ConditionalArchiveCount int    `json:"conditional_archive_count"`
+	ArchiveDiskBytes        int64  `json:"archive_disk_bytes"`
+	ArchiveRawBytes         int64  `json:"archive_raw_bytes"`
+	DroppedRecords          uint64 `json:"dropped_records"`
+	TotalRecorded           uint64 `json:"total_recorded"`
+	TotalBanFreezes         uint64 `json:"total_ban_freezes"`
 }
 
 type StatusSnapshot struct {
@@ -179,11 +179,11 @@ type Manager struct {
 	armedSnapshot   ArmedState
 
 	// Worker-owned state.
-	accounts   map[int64]*accountBuffer
-	segments   map[int64]*segmentFile
-	armed      *activeArmedArchive
-	encoder    *zstd.Encoder
-	decoder    *zstd.Decoder
+	accounts map[int64]*accountBuffer
+	segments map[int64]*segmentFile
+	armed    *activeArmedArchive
+	encoder  *zstd.Encoder
+	decoder  *zstd.Decoder
 
 	recCh    chan PacketRecord
 	freezeCh chan BanEvent
