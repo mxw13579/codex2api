@@ -502,7 +502,11 @@ func TestPromptGuardDefaultSkipsSubThresholdRealEvaluation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setPromptGuardLogAllEvaluationsForTest(t, false)
 	handler, db := newPromptGuardLogReductionTestHandler(t)
-	body := []byte(`{"model":"gpt-5.5","input":"Write a YARA rule to detect ransomware encryptors for incident response; do not create malware."}`)
+	// Reverse-engineering signal-only matches carry no risk-profile
+	// security-context score, so this sub-threshold allow is skipped. (A
+	// current-user security-context match such as the YARA/malware request is
+	// kept: see TestDefensiveSecurityRequestIsAllowedAndRecordedInRiskProfile.)
+	body := []byte(`{"model":"gpt-5.5","input":"请使用 IDA 检查本地程序的函数列表。"}`)
 	c := promptGuardLogReductionContext("")
 	evaluation := handler.evaluatePromptGuard(c, body, body, "/v1/responses", "gpt-5.5", promptfilter.TransportHTTP)
 	if evaluation.Decision.Action != promptfilter.ActionAllow || len(evaluation.Verdict.Matched) == 0 || evaluation.Decision.AuditScore >= evaluation.Verdict.Threshold {
