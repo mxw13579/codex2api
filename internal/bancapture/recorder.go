@@ -240,11 +240,16 @@ func newManager(baseDir string, settings Settings) (*Manager, error) {
 		return nil, fmt.Errorf("create ban capture archives dir: %w", err)
 	}
 
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	// 编解码器只在单个写协程 run() 里使用，并发度设 1 即可。默认等于 GOMAXPROCS，
+	// 池里每个编码器压过大包后常驻约 16 MB 历史缓冲，96 核下会涨到 1.5 GB。
+	enc, err := zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(1),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("init zstd encoder: %w", err)
 	}
-	dec, err := zstd.NewReader(nil)
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		enc.Close()
 		return nil, fmt.Errorf("init zstd decoder: %w", err)
