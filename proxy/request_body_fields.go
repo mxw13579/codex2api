@@ -11,6 +11,16 @@ import (
 // request (or one WebSocket turn) shares a single snapshot cache, so the many
 // top-level lookups made on the same body version along the request path skip
 // the long input array only once. See jsonbody.Fields for the aliasing rules.
+//
+// Invariant this snapshot depends on: a request body slice is never modified in
+// place. Every rewrite must produce a new slice (sjson.SetBytes / DeleteBytes /
+// SetRawBytes without options already do), because a snapshot is keyed by the
+// body slice identity (first byte address + length) and its cached values alias
+// the body's memory. An in-place rewrite keeps that identity while changing the
+// bytes, so later lookups would silently return stale values. Do not use
+// sjson.Options{ReplaceInPlace: true} or Optimistic (or the *Options setter
+// variants) on request bodies; TestRequestBodyNoInPlaceSJSONRewrites guards
+// proxy/, security/ and internal/ against it.
 type requestBodyFieldsKey struct{}
 
 // withNewRequestBodyFields installs a fresh snapshot cache. Use it where one
