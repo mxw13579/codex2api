@@ -211,7 +211,18 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	checkText := promptfilter.RedactedPreview(captured.Text, promptFilterFullTextMaxRunes)
 	learningSourceText := promptPolicyLearningSourceText(captured)
 	learningPrompt := promptPolicyRedactedLearningText(learningSourceText, promptPolicyLearningPromptRunes, promptPolicyLearningPromptBytes)
-	learningContext, _ := promptPolicyLearningContext(captured.Envelope)
+	// Off-mode tool/history layers were skipped during extraction. A turn with
+	// current-user text is fingerprinted from that text alone, so the hot path
+	// keeps the evaluated envelope; only this rare upstream-CYB path re-extracts
+	// (at most once per request) to keep the skipped tool/history context in the
+	// learning evidence. The fingerprint below still comes from captured.
+	learningEnvelope := captured.Envelope
+	if available && promptPolicyEvidenceLayersSkipped(captured.Envelope) {
+		if envelope, rebuilt := h.promptPolicyFullEvidenceEnvelope(c, endpoint, model, captured.Envelope.Transport); rebuilt {
+			learningEnvelope = envelope
+		}
+	}
+	learningContext, _ := promptPolicyLearningContext(learningEnvelope)
 	// The incident fingerprint, the first-hit fingerprint cooldown and the
 	// pre-forwarding cooldown check all derive from this one selection rule.
 	fingerprint, evidenceQuality := promptPolicyEvidenceFingerprintAndQuality(captured)

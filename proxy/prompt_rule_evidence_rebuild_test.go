@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // promptToolResultTurnContentBody is promptToolResultTurnBody with the tool
@@ -217,5 +219,76 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	}
 	if !frame(first, "ws-evidence-3") {
 		t.Fatal("replaying the cooled tool-result frame on the same connection was forwarded")
+	}
+}
+
+// With the tool layers off (balanced + inherit) a turn that carries both a
+// current-user prompt and tool content is fingerprinted from the prompt alone,
+// as in d482b408, so the post-evaluation cooldown check keeps the evaluated
+// envelope. Only the rare upstream-CYB path re-extracts, once, so the learning
+// context of the incident keeps the skipped tool content.
+func TestUpstreamCyberPolicyLearningContextKeepsOffToolLayersWithPrompt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, db := newPromptConversationLockTestHandler(t)
+	setPromptLockConfig(handler, func(cfg *promptfilter.Config) { cfg.Advanced.Enforcement.ConversationLockTriggerCount = 2 })
+	openPromptFingerprintGate(t, handler)
+	const prompt = "Please summarize the synthetic notes in two sentences."
+	const toolOutput = "synthetic tool output zeta"
+	body, err := json.Marshal(map[string]any{
+		"model": "gpt-5.5",
+		"input": []map[string]any{
+			{"type": "function_call", "call_id": "call_synthetic_1", "name": "shell", "arguments": `{"command":["cat","synthetic-notes.txt"]}`},
+			{"type": "function_call_output", "call_id": "call_synthetic_1", "output": toolOutput},
+			{"role": "user", "content": prompt},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, recorder := promptLockSigned(t, "prompt-with-off-tools", promptLockSessionA, body)
+	if code := promptLockInspect(t, handler, c, recorder, body); code != "" {
+		t.Fatalf("benign prompt with tool content was rejected locally: %q", code)
+	}
+	captured, _ := c.MustGet(promptRuleLearningEvidenceContextKey).(promptRuleLearningEvidence)
+	if !promptPolicyEvidenceLayersSkipped(captured.Envelope) || promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
+		t.Fatalf("precondition: off tool layers were extracted (set %b, segments %+v)", captured.Envelope.SkippedOffOrigins, captured.Envelope.Segments)
+	}
+	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 0 {
+		t.Fatalf("post-evaluation cooldown check rebuilt the envelope %d times for a turn with a prompt, want 0", n)
+	}
+
+	incidentID, accepted := handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	if !accepted || incidentID == "" {
+		t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)
+	}
+	want := promptfilter.PromptEvidenceFingerprint(prompt)
+	if recorded := handler.promptConversationCooldownFingerprint(c, body, "/v1/responses", "gpt-5.5"); recorded != want {
+		t.Fatalf("cooldown fingerprint = %q, want the d482b408 prompt fingerprint %q", recorded, want)
+	}
+	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
+		t.Fatalf("upstream-CYB path rebuilt the envelope %d times, want 1", n)
+	}
+	waitPromptFilterAuditIdle(t, db)
+	incident, err := db.GetPromptPolicyIncident(context.Background(), incidentID)
+	if err != nil {
+		t.Fatalf("GetPromptPolicyIncident: %v", err)
+	}
+	if !incident.PromptAvailable || incident.PromptFingerprint != want {
+		t.Fatalf("incident available=%t fingerprint=%q, want available with %q", incident.PromptAvailable, incident.PromptFingerprint, want)
+	}
+	metadata := promptPolicyEvidenceMetadata(t, db, incident)
+	found := map[string]bool{}
+	for _, segment := range gjson.Get(metadata, "learning_evidence.context").Array() {
+		origin := segment.Get("origin").String()
+		switch {
+		case origin == string(promptfilter.OriginToolOutput) && strings.Contains(segment.Get("text").String(), toolOutput):
+			found[origin] = true
+		case origin == string(promptfilter.OriginToolArguments) && strings.Contains(segment.Get("text").String(), "synthetic-notes.txt"):
+			found[origin] = true
+		}
+	}
+	if !found[string(promptfilter.OriginToolOutput)] || !found[string(promptfilter.OriginToolArguments)] {
+		t.Fatalf("learning context lost the off tool layers: %s", gjson.Get(metadata, "learning_evidence.context").Raw)
 	}
 }
