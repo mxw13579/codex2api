@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/codex2api/database"
 	"github.com/codex2api/security/promptfilter"
 )
 
@@ -60,6 +61,9 @@ func parsePromptGuardLogAllEvaluations(raw string) bool {
 // review error, and its decision neither scored, suggested warn/block, nor
 // reached the audit threshold. The adapter-unclassified audit has no score by
 // construction but is an explicit audit state, so it is never skipped here.
+// A current-user evaluation whose matches feed the risk profile's
+// security-context score is kept too: its row is what produces the
+// local_security_context_observed risk event.
 func promptGuardEvaluationLogSkippable(source string, verdict promptfilter.Verdict, decision *promptfilter.Decision) bool {
 	if source != "local_filter" || verdict.Action != promptfilter.ActionAllow || verdict.ReviewError != "" || verdict.Reviewed {
 		return false
@@ -70,10 +74,29 @@ func promptGuardEvaluationLogSkippable(source string, verdict promptfilter.Verdi
 	if promptFilterDecisionRequiresAudit(decision) {
 		return false
 	}
+	if promptGuardCurrentUserSecurityContext(verdict, decision) {
+		return false
+	}
 	return decision.Score == 0 &&
 		decision.WouldAction != promptfilter.ActionWarn &&
 		decision.WouldAction != promptfilter.ActionBlock &&
 		decision.AuditScore < verdict.Threshold
+}
+
+// promptGuardCurrentUserSecurityContext mirrors the risk profile's
+// local_security_context_observed condition for an allowed log: the primary
+// origin is the current user and a matched rule has a security-context
+// category with positive weight (database.promptRiskSecurityContextScore).
+func promptGuardCurrentUserSecurityContext(verdict promptfilter.Verdict, decision *promptfilter.Decision) bool {
+	if decision == nil || decision.PrimaryOrigin != promptfilter.OriginCurrentUser {
+		return false
+	}
+	for _, match := range verdict.Matched {
+		if match.Weight > 0 && database.PromptRiskSecurityContextCategory(match.Category) {
+			return true
+		}
+	}
+	return false
 }
 
 // promptGuardAuxiliaryShadowHit reports whether an allowed evaluation is an

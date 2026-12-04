@@ -415,15 +415,27 @@ func promptRiskSecurityContextScore(log PromptFilterLog) (int, bool) {
 	}
 	score := 0
 	for _, match := range matches {
-		switch strings.ToLower(strings.TrimSpace(match.Category)) {
-		case "prompt_injection", "malware", "evasion", "exploit", "web_attack", "network_attack",
-			"credential_attack", "unauthorized_access", "remote_access", "social_engineering",
-			"supply_chain", "resource_abuse", "container_security", "cloud_security",
-			"wireless_attack", "iot_security", "api_security", "blockchain_security":
+		if PromptRiskSecurityContextCategory(match.Category) {
 			score += max(0, match.Weight)
 		}
 	}
 	return score, score > 0
+}
+
+// PromptRiskSecurityContextCategory reports whether a matched rule category
+// contributes to the risk profile's security-context score, i.e. whether an
+// allowed current-user log matching it becomes a
+// local_security_context_observed risk event.
+func PromptRiskSecurityContextCategory(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "prompt_injection", "malware", "evasion", "exploit", "web_attack", "network_attack",
+		"credential_attack", "unauthorized_access", "remote_access", "social_engineering",
+		"supply_chain", "resource_abuse", "container_security", "cloud_security",
+		"wireless_attack", "iot_security", "api_security", "blockchain_security":
+		return true
+	default:
+		return false
+	}
 }
 
 func promptRiskObservedFingerprint(_ string, preview string) string {

@@ -56,11 +56,12 @@ func promptGuardLogReductionContext(sessionID string) *gin.Context {
 
 // subThresholdAllowEvaluation is an allowed current-user evaluation whose only
 // evidence is a signal-only match below the audit threshold. d482b408 persisted
-// it because it has a match.
+// it because it has a match. Its category has no risk-profile security-context
+// score, so the row would not produce a risk event either.
 func subThresholdAllowEvaluation() (promptfilter.Verdict, promptfilter.Decision) {
 	verdict := promptfilter.Verdict{
 		Enabled: true, Mode: promptfilter.ModeMonitor, Action: promptfilter.ActionAllow, Threshold: 50,
-		Matched:     []promptfilter.Match{{Name: "w1_signal_only", Category: "malware", Weight: 10, SignalOnly: true}},
+		Matched:     []promptfilter.Match{{Name: "w1_signal_only", Category: "reverse_engineering", Weight: 10, SignalOnly: true}},
 		TextPreview: "synthetic sub-threshold prompt",
 	}
 	decision := promptfilter.Decision{
@@ -119,6 +120,18 @@ func TestPromptGuardEvaluationLogSkippablePredicate(t *testing.T) {
 			(*d).ReasonCode = promptfilter.ReasonCodeAdapterUnclassified
 			(*d).AuditScore = 0
 		}, false},
+		// A current-user match with a risk-profile security-context category is
+		// what produces the local_security_context_observed risk event.
+		{"current_user_security_context", "local_filter", func(v *promptfilter.Verdict, _ **promptfilter.Decision) {
+			v.Matched = append(v.Matched, promptfilter.Match{Name: "w1_signal_only_malware", Category: "malware", Weight: 10, SignalOnly: true})
+		}, false},
+		{"current_user_security_context_zero_weight", "local_filter", func(v *promptfilter.Verdict, _ **promptfilter.Decision) {
+			v.Matched = append(v.Matched, promptfilter.Match{Name: "w1_zero_weight_malware", Category: "malware", Weight: 0, SignalOnly: true})
+		}, true},
+		{"auxiliary_security_context", "local_filter", func(v *promptfilter.Verdict, d **promptfilter.Decision) {
+			v.Matched = append(v.Matched, promptfilter.Match{Name: "w1_signal_only_malware", Category: "malware", Weight: 10, SignalOnly: true})
+			(*d).PrimaryOrigin = promptfilter.OriginToolOutput
+		}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
