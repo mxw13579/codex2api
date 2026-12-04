@@ -111,7 +111,23 @@ func promptGuardAuxiliaryShadowHit(source string, verdict promptfilter.Verdict, 
 	case "", promptfilter.OriginCurrentUser, promptfilter.OriginApplicationCandidate:
 		return false
 	}
+	if promptGuardDecisionHasCurrentUserAction(decision) {
+		return false
+	}
 	return verdict.Threshold > 0 && decision.AuditScore >= verdict.Threshold
+}
+
+// promptGuardDecisionHasCurrentUserAction reports whether a current-user
+// signal suggested warn or block. An auxiliary signal can outscore it and
+// become the primary origin, but the current-user signal is still per-request
+// user evidence that must not be deduplicated away with repeated context.
+func promptGuardDecisionHasCurrentUserAction(decision *promptfilter.Decision) bool {
+	for _, signal := range decision.Signals {
+		if signal.Origin == promptfilter.OriginCurrentUser && signal.SuggestedAction != "" && signal.SuggestedAction != promptfilter.ActionAllow {
+			return true
+		}
+	}
+	return false
 }
 
 type promptGuardShadowLogDedupKey [sha256.Size]byte

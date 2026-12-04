@@ -274,6 +274,23 @@ func TestPromptGuardAuxiliaryShadowHitPredicate(t *testing.T) {
 		{"reviewed", func(v *promptfilter.Verdict, _ *promptfilter.Decision) { v.Reviewed = true }, "local_filter", false},
 		{"review_error", func(v *promptfilter.Verdict, _ *promptfilter.Decision) { v.ReviewError = "timeout" }, "local_filter", false},
 		{"other_source", nil, "upstream_cyber_policy", false},
+		// A current-user signal that would warn or block is user evidence even
+		// when an auxiliary signal scored higher and became the primary origin.
+		{"current_user_would_warn", func(_ *promptfilter.Verdict, d *promptfilter.Decision) {
+			d.Signals = []promptfilter.Signal{
+				{Origin: promptfilter.OriginToolOutput, SuggestedAction: promptfilter.ActionBlock, Score: 100},
+				{Origin: promptfilter.OriginCurrentUser, SuggestedAction: promptfilter.ActionWarn, Score: 40},
+			}
+		}, "local_filter", false},
+		{"current_user_would_block", func(_ *promptfilter.Verdict, d *promptfilter.Decision) {
+			d.Signals = []promptfilter.Signal{{Origin: promptfilter.OriginCurrentUser, SuggestedAction: promptfilter.ActionBlock, Score: 60}}
+		}, "local_filter", false},
+		{"current_user_allow_signal", func(_ *promptfilter.Verdict, d *promptfilter.Decision) {
+			d.Signals = []promptfilter.Signal{
+				{Origin: promptfilter.OriginToolOutput, SuggestedAction: promptfilter.ActionBlock, Score: 100},
+				{Origin: promptfilter.OriginCurrentUser, SuggestedAction: promptfilter.ActionAllow, Score: 10},
+			}
+		}, "local_filter", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -328,6 +345,20 @@ func TestPromptGuardAuxiliaryShadowLogDeduplicatesPerSessionOriginAndRules(t *te
 	}
 	if got := countPromptFilterLogs(t, db); got != 8 {
 		t.Fatalf("persisted logs = %d, want current-user rows kept (8)", got)
+	}
+
+	// An auxiliary primary origin that also carries a current-user would-warn
+	// signal keeps every row: that signal is user evidence, not repeated context.
+	mixed, mixedDecision := auxiliaryShadowHitEvaluation(promptfilter.OriginToolOutput, ruleA, ruleB)
+	mixedDecision.Signals = []promptfilter.Signal{
+		{Origin: promptfilter.OriginToolOutput, SuggestedAction: promptfilter.ActionBlock, Score: 120},
+		{Origin: promptfilter.OriginCurrentUser, SuggestedAction: promptfilter.ActionWarn, Score: 40},
+	}
+	for range 2 {
+		handler.logPromptFilterVerdictWithDecision(promptGuardLogReductionContext(sessionA), "/v1/responses", "gpt-5.5", "local_filter", "", mixed, &mixedDecision, nil)
+	}
+	if got := countPromptFilterLogs(t, db); got != 10 {
+		t.Fatalf("persisted logs = %d, want rows with current-user would-warn evidence kept (10)", got)
 	}
 }
 
