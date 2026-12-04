@@ -28,8 +28,10 @@ import (
 //     covered because every variant's fixed lines are listed.
 //   - Official XML-style fragment tags (<environment_context>, <cwd>, ...) are
 //     removed, but the values between them (cwd, dates, shells, paths, roots)
-//     stay in the scored residue. Attribute values must be simple tokens or the
-//     tag is kept verbatim.
+//     stay in the scored residue. Only the tag and attribute names are template
+//     structure: attribute values are interpolated too and stay in the residue
+//     in place of the tag. Attribute values must be simple tokens or the tag is
+//     kept verbatim.
 //   - The Claude Code identity header lines are removed; the billing header's
 //     keys are removed while its values stay scored.
 //
@@ -70,6 +72,7 @@ var (
 		`</?(?:` + strings.Join(officialTemplateTagNames, "|") + `)(?:\s+[a-z_]+="[A-Za-z0-9_.:/@+\-]{0,128}")*\s*/?>` +
 			`|</?permissions instructions>`,
 	)
+	officialTemplateTagAttributeValuePattern = regexp.MustCompile(`="([^"]*)"`)
 
 	officialTemplateDigestsOnce sync.Once
 	officialTemplateDigestSet   map[[officialTemplateDigestBytes]byte]struct{}
@@ -125,7 +128,7 @@ func officialClientTemplateResidue(text string) (residue string, stripped bool) 
 		}
 		untagged := line
 		if strings.IndexByte(line, '<') >= 0 {
-			untagged = officialTemplateTagPattern.ReplaceAllString(line, " ")
+			untagged = officialTemplateTagPattern.ReplaceAllStringFunc(line, officialTemplateTagResidue)
 			if untagged != line {
 				stripped = true
 			}
@@ -144,6 +147,27 @@ func officialClientTemplateResidue(text string) (residue string, stripped bool) 
 		return text, false
 	}
 	return strings.Join(kept, "\n"), true
+}
+
+// officialTemplateTagResidue replaces one recognized official tag with its
+// attribute values. The tag and attribute names are fixed template structure,
+// but the values are interpolated, so a payload spread over attribute values
+// is scored like the text between the tags instead of being exempted with the
+// tag.
+func officialTemplateTagResidue(tag string) string {
+	if strings.IndexByte(tag, '"') < 0 {
+		return " "
+	}
+	var residue strings.Builder
+	residue.WriteByte(' ')
+	for _, match := range officialTemplateTagAttributeValuePattern.FindAllStringSubmatch(tag, -1) {
+		if match[1] == "" {
+			continue
+		}
+		residue.WriteString(match[1])
+		residue.WriteByte(' ')
+	}
+	return residue.String()
 }
 
 // claudeCodeHeaderLineResidue recognizes one Claude Code system header line.
