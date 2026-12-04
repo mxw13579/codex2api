@@ -292,3 +292,76 @@ func TestBanCaptureDisabledPathIsAllocationFree(t *testing.T) {
 		t.Fatalf("unexpected synthetic body")
 	}
 }
+
+type banCaptureTrackedBody struct {
+	r      io.Reader
+	closed bool
+}
+
+func (b *banCaptureTrackedBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *banCaptureTrackedBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+// B3: after peeking an error body the caller must still read the exact
+// original bytes, and its Close must reach the original body.
+func TestBanCapturePeekedErrorBodyKeepsContentAndClose(t *testing.T) {
+	installBanCaptureTestManager(t, bancapture.DefaultSettings())
+	account := banCaptureTestAccount(701)
+	for _, size := range []int{512, bancapture.MaxCapturedErrorBodyBytes, bancapture.MaxCapturedErrorBodyBytes + 40000} {
+		original := append([]byte(`{"error":{"code":"server_error","message":"`), patternedBanCaptureBody(size, 21)...)
+		original = append(original, []byte(`"}}`)...)
+		tracked := &banCaptureTrackedBody{r: bytes.NewReader(original)}
+		resp := &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}, Body: tracked}
+		req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/responses", nil)
+		observeUpstreamHTTPBanCapture(req.Context(), account, req, [][]byte{[]byte(`{"model":"synthetic"}`)}, resp, nil, time.Millisecond)
+
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("size %d: read wrapped body: %v", size, err)
+		}
+		if !bytes.Equal(got, original) {
+			t.Fatalf("size %d: wrapped body returned %d bytes, want the original %d bytes", size, len(got), len(original))
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("size %d: close: %v", size, err)
+		}
+		if !tracked.closed {
+			t.Fatalf("size %d: Close did not reach the original response body", size)
+		}
+	}
+}
+
+// B3: on the WebSocket path the original body is an io.Pipe reader. Closing
+// the wrapped body without reading past the peek must release the writer.
+func TestBanCapturePeekedErrorBodyCloseReleasesPipeWriter(t *testing.T) {
+	installBanCaptureTestManager(t, bancapture.DefaultSettings())
+	account := banCaptureTestAccount(702)
+	pr, pw := io.Pipe()
+	writerDone := make(chan error, 1)
+	go func() {
+		payload := append([]byte(`{"error":{"code":"server_error","message":"`), patternedBanCaptureBody(3*bancapture.MaxCapturedErrorBodyBytes, 22)...)
+		_, err := pw.Write(payload)
+		writerDone <- err
+	}()
+	resp := &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: pr}
+	ctx, wsState := withBanCaptureWSState(httptest.NewRequest(http.MethodPost, "/v1/responses", nil).Context())
+	observeUpstreamWSBanCapture(ctx, account, wsState, "sess", "", http.Header{}, []byte(`{"model":"synthetic"}`), resp, nil, time.Millisecond)
+
+	prefix := make([]byte, 16)
+	if _, err := io.ReadFull(resp.Body, prefix); err != nil || !bytes.HasPrefix([]byte(`{"error":{"code":"server_error"`), prefix) {
+		t.Fatalf("wrapped body prefix = %q err=%v", prefix, err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case err := <-writerDone:
+		if err == nil {
+			t.Fatalf("writer finished without error; the pipe was drained instead of closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("pipe writer still blocked after Close: Close did not reach the pipe reader")
+	}
+}

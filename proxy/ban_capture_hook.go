@@ -337,7 +337,7 @@ func recordAndCheckBan(
 		pktResp.Headers = bancapture.SanitizeHeaders(resp.Header)
 		if resp.StatusCode >= 400 && resp.Body != nil {
 			peek, _ := io.ReadAll(io.LimitReader(resp.Body, bancapture.MaxCapturedErrorBodyBytes))
-			resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
+			resp.Body = newBanCapturePeekedBody(peek, resp.Body)
 			errPeek = peek
 			errStr, _, _ := bancapture.BoundBody(peek, bancapture.MaxCapturedErrorBodyBytes)
 			pktResp.ErrorBody = errStr
@@ -383,6 +383,23 @@ func recordAndCheckBan(
 	if banCode, banDetail, banned := bancapture.ClassifyAccountBan(pktResp.StatusCode, errPeek); banned {
 		triggerBanFreezeForAccount(mgr, account, nil, pktResp.StatusCode, banCode, banDetail, endpoint)
 	}
+}
+
+// banCapturePeekedBody replays the error bytes peeked for the capture ahead of
+// the rest of the original body and forwards Close to the original body, so a
+// caller's Close still releases the connection (HTTP) or the io.Pipe writer
+// goroutine (WebSocket) even when the error body was not read to the end.
+type banCapturePeekedBody struct {
+	io.Reader
+	orig io.ReadCloser
+}
+
+func newBanCapturePeekedBody(peek []byte, orig io.ReadCloser) *banCapturePeekedBody {
+	return &banCapturePeekedBody{Reader: io.MultiReader(bytes.NewReader(peek), orig), orig: orig}
+}
+
+func (b *banCapturePeekedBody) Close() error {
+	return b.orig.Close()
 }
 
 // NotifyBanCaptureFromUpstreamError is a belt-and-suspenders hook called from
