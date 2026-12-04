@@ -365,3 +365,264 @@ func TestBanCapturePeekedErrorBodyCloseReleasesPipeWriter(t *testing.T) {
 		t.Fatalf("pipe writer still blocked after Close: Close did not reach the pipe reader")
 	}
 }
+
+func banCaptureHeaderValues(entries []bancapture.HeaderEntry, key string) []string {
+	var out []string
+	for _, e := range entries {
+		if strings.EqualFold(e.Key, key) {
+			out = append(out, e.Value)
+		}
+	}
+	return out
+}
+
+func assertBanCaptureHeaderRedacted(t *testing.T, side string, entries []bancapture.HeaderEntry, key, secret, wantPrefix string) {
+	t.Helper()
+	values := banCaptureHeaderValues(entries, key)
+	if len(values) == 0 {
+		t.Fatalf("%s header %s missing from record", side, key)
+	}
+	for _, v := range values {
+		if strings.Contains(v, secret) || !strings.HasPrefix(v, wantPrefix) {
+			t.Fatalf("%s header %s = %q, want redacted value starting %q", side, key, v, wantPrefix)
+		}
+	}
+}
+
+// B4: HTTP attempt record — credentials redacted on every side, body, status
+// and error code kept.
+func TestBanCaptureHTTPRecordRedactsCredentialsAndKeepsPayload(t *testing.T) {
+	mgr := installBanCaptureTestManager(t, bancapture.DefaultSettings())
+	if armed := mgr.Arm(10, "b4_http"); !armed.Active {
+		t.Fatalf("arm failed")
+	}
+	const (
+		downstreamKey   = "sk-synthetic-downstream-0123456789abcdef"
+		downstreamXKey  = "sk-synthetic-xapikey-fedcba9876543210"
+		downstreamCook  = "session=synthetic-downstream-cookie-value"
+		upstreamToken   = "synthetic-upstream-access-token-abcdefghijklmnop"
+		upstreamCookie  = "__cf_bm=synthetic-upstream-cookie-value"
+		upstreamXKey    = "sk-synthetic-upstream-xapikey-0000000000"
+		responseCookie  = "oai-session=synthetic-set-cookie-value; Path=/; HttpOnly"
+		responseErrBody = `{"error":{"code":"usage_limit_reached","message":"synthetic limit"}}`
+	)
+	inBody := []byte(`{"model":"gpt-5-codex","input":"synthetic inbound"}`)
+	outBody := []byte(`{"model":"gpt-5-codex","input":"synthetic outbound","prompt_cache_key":"pck-1"}`)
+	c := newBanCaptureIngressContext(t, http.Header{
+		"Authorization": {"Bearer " + downstreamKey},
+		"X-Api-Key":     {downstreamXKey},
+		"Cookie":        {downstreamCook},
+		"User-Agent":    {"codex_cli_rs/0.118.0 (synthetic)"},
+	}, inBody)
+	req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/backend-api/codex/responses", nil)
+	req.Header.Set("Authorization", "Bearer "+upstreamToken)
+	req.Header.Set("Cookie", upstreamCookie)
+	req.Header.Set("X-Api-Key", upstreamXKey)
+	req.Header.Set("User-Agent", "codex_cli_rs/0.118.0 (upstream synthetic)")
+	req.Header.Set("Session_id", "sess-b4")
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Set-Cookie": {responseCookie}, "Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(responseErrBody)),
+	}
+	observeUpstreamHTTPBanCapture(c.Request.Context(), banCaptureTestAccount(801), req, [][]byte{outBody}, resp, nil, 5*time.Millisecond)
+	_ = resp.Body.Close()
+
+	lines := banCaptureArchiveLines(t, mgr, bancapture.ArchiveKindConditional)
+	if len(lines) != 1 {
+		t.Fatalf("archived lines = %d, want 1", len(lines))
+	}
+	for _, secret := range []string{downstreamKey, downstreamXKey, downstreamCook, upstreamToken, upstreamCookie, upstreamXKey, "synthetic-set-cookie-value"} {
+		if bytes.Contains(lines[0], []byte(secret)) {
+			t.Fatalf("serialized record leaks %q", secret)
+		}
+	}
+	rec := decodeBanCaptureLine(t, lines[0])
+	assertBanCaptureHeaderRedacted(t, "inbound", rec.Inbound.Headers, "Authorization", downstreamKey, "Bearer [REDACTED")
+	assertBanCaptureHeaderRedacted(t, "inbound", rec.Inbound.Headers, "X-Api-Key", downstreamXKey, "[REDACTED")
+	assertBanCaptureHeaderRedacted(t, "inbound", rec.Inbound.Headers, "Cookie", downstreamCook, "[REDACTED_COOKIE")
+	assertBanCaptureHeaderRedacted(t, "outbound", rec.Outbound.Headers, "Authorization", upstreamToken, "Bearer [REDACTED")
+	assertBanCaptureHeaderRedacted(t, "outbound", rec.Outbound.Headers, "Cookie", upstreamCookie, "[REDACTED_COOKIE")
+	assertBanCaptureHeaderRedacted(t, "outbound", rec.Outbound.Headers, "X-Api-Key", upstreamXKey, "[REDACTED")
+	assertBanCaptureHeaderRedacted(t, "response", rec.Response.Headers, "Set-Cookie", "synthetic-set-cookie-value", "[REDACTED_COOKIE")
+
+	if rec.Transport != "http" || rec.AccountID != 801 || rec.Endpoint != "/v1/responses" || rec.Model != "gpt-5-codex" || rec.SessionID != "sess-b4" {
+		t.Fatalf("unexpected record metadata: transport=%q account=%d endpoint=%q model=%q session=%q",
+			rec.Transport, rec.AccountID, rec.Endpoint, rec.Model, rec.SessionID)
+	}
+	if rec.Inbound.Body != string(inBody) || rec.Inbound.BodyBytes != len(inBody) {
+		t.Fatalf("inbound body = %q (%d), want %q", rec.Inbound.Body, rec.Inbound.BodyBytes, inBody)
+	}
+	if rec.Outbound.Body != string(outBody) || rec.Outbound.BodyBytes != len(outBody) || rec.Outbound.Method != http.MethodPost ||
+		rec.Outbound.URL != "https://upstream.example.invalid/backend-api/codex/responses" {
+		t.Fatalf("outbound side = %+v", rec.Outbound)
+	}
+	if rec.Response.StatusCode != http.StatusTooManyRequests || rec.Response.ErrorCode != "usage_limit_reached" || rec.Response.ErrorBody != responseErrBody {
+		t.Fatalf("response = status %d code %q body %q", rec.Response.StatusCode, rec.Response.ErrorCode, rec.Response.ErrorBody)
+	}
+	if strings.Contains(rec.DownstreamKeyHint, downstreamKey) || rec.DownstreamKeyHint == "" {
+		t.Fatalf("downstream key hint = %q", rec.DownstreamKeyHint)
+	}
+	if archives, _ := mgr.ListArchives(); len(archives) != 1 {
+		t.Fatalf("a 429 must not freeze a ban archive, archives=%+v", archives)
+	}
+}
+
+// B4: WebSocket attempt record carries the handshake headers and frame body
+// handed over by RecordCodexWebsocketOutboundCapture.
+func TestBanCaptureWebsocketRecordUsesCapturedHandshakeAndFrame(t *testing.T) {
+	mgr := installBanCaptureTestManager(t, bancapture.DefaultSettings())
+	if armed := mgr.Arm(10, "b4_ws"); !armed.Active {
+		t.Fatalf("arm failed")
+	}
+	const upstreamToken = "synthetic-ws-access-token-zyxwvutsrqponm"
+	frame := []byte(`{"type":"response.create","model":"gpt-5-codex","input":"synthetic frame","prompt_cache_key":"pck-ws"}`)
+	rawBody := []byte(`{"model":"gpt-5-codex","input":"synthetic raw"}`)
+	handshake := http.Header{
+		"Authorization":      {"Bearer " + upstreamToken},
+		"Chatgpt-Account-Id": {"ws-synthetic"},
+		"Openai-Beta":        {"responses_websockets=2026-02-06"},
+		"User-Agent":         {"codex_cli_rs/0.118.0 (ws synthetic)"},
+		"Session_id":         {"sess-ws-handshake"},
+	}
+	c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"codex_cli_rs/0.118.0 (synthetic)"}}, nil)
+	ctx := c.Request.Context()
+	wsCtx, wsState := withBanCaptureWSState(ctx)
+	RecordCodexWebsocketOutboundCapture(wsCtx, "wss://upstream.example.invalid/backend-api/codex/responses", handshake, frame)
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: http.NoBody}
+	observeUpstreamWSBanCapture(ctx, banCaptureTestAccount(802), wsState, "sess-ws", "sk-synthetic-ws-downstream", http.Header{"User-Agent": {"fallback"}}, rawBody, resp, nil, 2*time.Millisecond)
+
+	lines := banCaptureArchiveLines(t, mgr, bancapture.ArchiveKindConditional)
+	if len(lines) != 1 {
+		t.Fatalf("archived lines = %d, want 1", len(lines))
+	}
+	if bytes.Contains(lines[0], []byte(upstreamToken)) {
+		t.Fatalf("serialized WS record leaks the handshake token")
+	}
+	rec := decodeBanCaptureLine(t, lines[0])
+	if rec.Transport != "websocket" || rec.Outbound.Method != http.MethodGet || rec.Outbound.URL != "wss://upstream.example.invalid/backend-api/codex/responses" {
+		t.Fatalf("unexpected WS outbound side: transport=%q %+v", rec.Transport, rec.Outbound)
+	}
+	if rec.Outbound.Body != string(frame) || rec.Outbound.BodyBytes != len(frame) {
+		t.Fatalf("outbound body = %q, want the captured response.create frame", rec.Outbound.Body)
+	}
+	if got := banCaptureHeaderValues(rec.Outbound.Headers, "Openai-Beta"); len(got) != 1 || got[0] != "responses_websockets=2026-02-06" {
+		t.Fatalf("handshake header Openai-Beta = %v", got)
+	}
+	if got := banCaptureHeaderValues(rec.Outbound.Headers, "Session_id"); len(got) != 1 || got[0] != "sess-ws-handshake" {
+		t.Fatalf("handshake header Session_id = %v", got)
+	}
+	if rec.Outbound.UserAgent != "codex_cli_rs/0.118.0 (ws synthetic)" {
+		t.Fatalf("outbound UA = %q, want the handshake UA", rec.Outbound.UserAgent)
+	}
+	assertBanCaptureHeaderRedacted(t, "outbound", rec.Outbound.Headers, "Authorization", upstreamToken, "Bearer [REDACTED")
+	// Ingress body was not captured: the inbound side falls back to rawBody.
+	if rec.Inbound.Body != string(rawBody) || rec.SessionID != "sess-ws" || rec.Model != "gpt-5-codex" {
+		t.Fatalf("inbound=%q session=%q model=%q", rec.Inbound.Body, rec.SessionID, rec.Model)
+	}
+}
+
+func banCaptureBanArchives(t *testing.T, mgr *bancapture.Manager) []bancapture.ArchiveMeta {
+	t.Helper()
+	mgr.Flush()
+	archives, err := mgr.ListArchives()
+	if err != nil {
+		t.Fatalf("ListArchives: %v", err)
+	}
+	var out []bancapture.ArchiveMeta
+	for _, a := range archives {
+		if a.Kind == bancapture.ArchiveKindBanFreeze {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// B4: only confirmed account / workspace bans freeze an archive.
+func TestBanCaptureFreezesOnlyOnConfirmedBan(t *testing.T) {
+	cases := []struct {
+		name      string
+		transport string
+		status    int
+		body      string
+		wantCode  string // empty: must not freeze
+	}{
+		{"account_deactivated_401", "http", 401, `{"error":{"message":"Your OpenAI account has been deactivated","type":"invalid_request_error","code":"account_deactivated"}}`, "account_deactivated"},
+		{"deactivated_workspace_402", "http", 402, `{"detail":{"code":"deactivated_workspace","message":"synthetic workspace deactivated"}}`, "deactivated_workspace"},
+		{"deactivated_workspace_ws_handshake", "ws", 402, `{"detail":{"code":"deactivated_workspace"}}`, "deactivated_workspace"},
+		{"token_expired_401", "http", 401, `{"error":{"code":"token_expired","message":"Provided authentication token is expired."}}`, ""},
+		{"empty_401", "http", 401, ``, ""},
+		{"empty_401_ws", "ws", 401, ``, ""},
+		{"usage_limit_429", "http", 429, `{"error":{"code":"usage_limit_reached","message":"synthetic"}}`, ""},
+		{"rate_limit_429_ws", "ws", 429, `{"error":{"code":"rate_limit_exceeded","message":"synthetic"}}`, ""},
+		{"cyber_policy_400", "http", 400, `{"error":{"code":"cyber_policy","message":"synthetic policy refusal"}}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bancapture.DefaultSettings()
+			cfg.AutoArmOnBan = false
+			mgr := installBanCaptureTestManager(t, cfg)
+			account := banCaptureTestAccount(900)
+			c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"synthetic"}}, []byte(`{"model":"gpt-5-codex","input":"synthetic"}`))
+			resp := &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			if tc.transport == "http" {
+				req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/responses", nil)
+				observeUpstreamHTTPBanCapture(c.Request.Context(), account, req, [][]byte{[]byte(`{"model":"gpt-5-codex"}`)}, resp, nil, time.Millisecond)
+			} else {
+				ctx := c.Request.Context()
+				_, wsState := withBanCaptureWSState(ctx)
+				observeUpstreamWSBanCapture(ctx, account, wsState, "sess", "", http.Header{}, []byte(`{"model":"gpt-5-codex"}`), resp, nil, time.Millisecond)
+			}
+			_ = resp.Body.Close()
+
+			bans := banCaptureBanArchives(t, mgr)
+			if tc.wantCode == "" {
+				if len(bans) != 0 {
+					t.Fatalf("status %d %q must not freeze, got %+v", tc.status, tc.body, bans)
+				}
+				return
+			}
+			if len(bans) != 1 {
+				t.Fatalf("expected one ban archive, got %+v", bans)
+			}
+			if bans[0].BanCode != tc.wantCode || bans[0].AccountID != 900 || bans[0].RecordCount != 1 || bans[0].StatusCode != tc.status {
+				t.Fatalf("ban archive = %+v, want code %q status %d with the triggering record", bans[0], tc.wantCode, tc.status)
+			}
+		})
+	}
+}
+
+// B4: model output that merely mentions "deactivated" / "suspended" in a
+// normal streaming frame must not freeze; a real error frame does.
+func TestObserveCodexWebsocketErrorFrameIgnoresModelText(t *testing.T) {
+	cfg := bancapture.DefaultSettings()
+	cfg.AutoArmOnBan = false
+	mgr := installBanCaptureTestManager(t, cfg)
+	account := banCaptureTestAccount(950)
+	// Give the account rolling data so a wrongful freeze would leave an archive.
+	c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"synthetic"}}, []byte(`{"model":"gpt-5-codex","input":"synthetic"}`))
+	ctx := c.Request.Context()
+	req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/responses", nil)
+	ok := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
+	observeUpstreamHTTPBanCapture(ctx, account, req, [][]byte{[]byte(`{"model":"gpt-5-codex"}`)}, ok, nil, time.Millisecond)
+
+	modelFrames := []string{
+		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"If your account has been deactivated or suspended, contact support."}`,
+		`{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"The codes \"account_deactivated\" and \"deactivated_workspace\" mean the seat was suspended."}`,
+		`{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"content_index":0,"text":"Workspace has been deactivated; user has been suspended (example text)."}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"status\":\"deactivated\",\"reason\":\"suspended\"}"}`,
+		`{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Considering why an account has been suspended..."}`,
+	}
+	for _, frame := range modelFrames {
+		ObserveCodexWebsocketErrorFrame(ctx, account, []byte(frame))
+	}
+	if bans := banCaptureBanArchives(t, mgr); len(bans) != 0 {
+		t.Fatalf("model text frames froze a ban archive: %+v", bans)
+	}
+
+	ObserveCodexWebsocketErrorFrame(ctx, account, []byte(`{"type":"error","status":401,"error":{"type":"invalid_request_error","code":"account_deactivated","message":"synthetic deactivation"}}`))
+	bans := banCaptureBanArchives(t, mgr)
+	if len(bans) != 1 || bans[0].BanCode != "account_deactivated" || bans[0].Endpoint != "/v1/responses" {
+		t.Fatalf("a real error frame must freeze once, got %+v", bans)
+	}
+}
