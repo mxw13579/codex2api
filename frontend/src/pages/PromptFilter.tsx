@@ -3964,7 +3964,7 @@ function OverviewView({
                         value={expertSegmentCacheEntries}
                         min={64}
                         max={131072}
-                        placeholder="32768"
+                        placeholder="4096"
                         onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_entries', next)}
                       />
                     </Field>
@@ -3973,7 +3973,7 @@ function OverviewView({
                         value={expertSegmentCacheTtlSeconds}
                         min={10}
                         max={86400}
-                        placeholder="1800"
+                        placeholder="600"
                         onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_ttl_seconds', next)}
                       />
                     </Field>

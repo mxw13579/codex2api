@@ -94,26 +94,26 @@ type GuardPerformanceConfig struct {
 }
 
 const (
-	MinGuardMaxSegments              = 1
-	MaxGuardMaxSegments              = 256
-	MinGuardCurrentUserBytes         = 8 * 1024
-	MaxGuardCurrentUserBytes         = 1024 * 1024
-	MinGuardAuxiliaryBytes           = 0
-	MaxGuardAuxiliaryBytes           = 256 * 1024
-	MinGuardScanChunkBytes           = 1024
-	MaxGuardScanChunkBytes           = 64 * 1024
-	MinGuardScanOverlapBytes         = 64
-	MaxGuardScanOverlapBytes         = 8 * 1024
-	DefaultGuardScanChunkBytes       = 16 * 1024
-	DefaultGuardScanOverlapBytes     = 8 * 1024
-	RecommendedGuardMaxSegments             = 64
-	RecommendedGuardCurrentUserBytes        = 128 * 1024
-	RecommendedGuardAuxiliaryBytes          = 32 * 1024
-	RecommendedGuardScanChunkBytes          = 8 * 1024
-	RecommendedGuardScanOverlapBytes        = 512
-	RecommendedGuardSegmentCacheEntries     = 32768
-	RecommendedGuardSegmentCacheTTLSeconds  = 1800
-	MaxGuardSegmentCacheEntries             = 131072
+	MinGuardMaxSegments                    = 1
+	MaxGuardMaxSegments                    = 256
+	MinGuardCurrentUserBytes               = 8 * 1024
+	MaxGuardCurrentUserBytes               = 1024 * 1024
+	MinGuardAuxiliaryBytes                 = 0
+	MaxGuardAuxiliaryBytes                 = 256 * 1024
+	MinGuardScanChunkBytes                 = 1024
+	MaxGuardScanChunkBytes                 = 64 * 1024
+	MinGuardScanOverlapBytes               = 64
+	MaxGuardScanOverlapBytes               = 8 * 1024
+	DefaultGuardScanChunkBytes             = 16 * 1024
+	DefaultGuardScanOverlapBytes           = 8 * 1024
+	RecommendedGuardMaxSegments            = 64
+	RecommendedGuardCurrentUserBytes       = 128 * 1024
+	RecommendedGuardAuxiliaryBytes         = 32 * 1024
+	RecommendedGuardScanChunkBytes         = 8 * 1024
+	RecommendedGuardScanOverlapBytes       = 512
+	RecommendedGuardSegmentCacheEntries    = 32768
+	RecommendedGuardSegmentCacheTTLSeconds = 1800
+	MaxGuardSegmentCacheEntries            = 131072
 )
 
 type GuardLayerConfig struct {
@@ -182,14 +182,14 @@ type EnforcementConfig struct {
 	// UserCyberCooldownMinutes。
 	ConversationLockTriggerCount int `json:"conversation_lock_trigger_count,omitempty"`
 	// ConversationLockWindowMinutes 是触发次数的计数窗口；0 / 未设置视为 30。
-	ConversationLockWindowMinutes int  `json:"conversation_lock_window_minutes,omitempty"`
-	UserCyberCooldownMinutes      int  `json:"user_cyber_cooldown_minutes"`
+	ConversationLockWindowMinutes int `json:"conversation_lock_window_minutes,omitempty"`
+	UserCyberCooldownMinutes      int `json:"user_cyber_cooldown_minutes"`
 	// SessionOnlyEnforcement 开启后全局进入「仅处理会话」模式（面向下游聚合商场景）：
 	// 不写入也不检查跨会话的用户级冷却（user_cyber_cooldown），未携带会话指纹的请求
 	// 收到上游 CYB 时只冷却单条 prompt_fingerprint，且所有拦截/CYB 均不向 NewAPI 累计
 	// 用户级封号记分（X-Codex2API-Policy-Strike-Eligible 恒为 false）。默认关闭。
-	SessionOnlyEnforcement        bool `json:"session_only_enforcement,omitempty"`
-	CYBStrikeEnabled              bool `json:"cyb_strike_enabled"`
+	SessionOnlyEnforcement bool `json:"session_only_enforcement,omitempty"`
+	CYBStrikeEnabled       bool `json:"cyb_strike_enabled"`
 	// LocalSevereStrikeEnabled 决定本地判定的**最高置信度**严重违规
 	// (当前用户直接发出 + 敏感意图 + 终局 strict/category 命中)是否累计到
 	// NewAPI 用户身上,从而触发 NewAPI 侧的 CYB 累计与自动封号。
