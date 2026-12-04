@@ -297,6 +297,8 @@ func IsSensitiveEndpoint(path string) bool {
 		"/api/admin/system/update",
 		"/api/admin/proxies",
 		"/api/admin/prompt-filter/review/keys",
+		// 封号抓包归档的查看与下载返回客户请求原文（列表、状态不在此列）。
+		"/api/admin/ops/ban-captures/archives/",
 	}
 	for _, p := range sensitivePaths {
 		if strings.HasPrefix(path, p) {

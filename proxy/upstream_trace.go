@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
@@ -164,7 +165,9 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string, diagnosticBody ...[]byte) (*http.Response, error) {
 	requestID := cookieLogRequestID(req.Context()) // freeze before a later turn can reset the shared trace
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
+	reqStart := time.Now()
 	resp, err := client.Do(req)
+	reqDuration := time.Since(reqStart)
 	record(resp)
 	sentRequest := req
 	if resp != nil && resp.Request != nil {
@@ -174,6 +177,7 @@ func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *au
 			diagnosticBody = nil
 		}
 	}
+	observeUpstreamHTTPBanCapture(req.Context(), account, sentRequest, diagnosticBody, resp, err, reqDuration)
 	if trace := NewUpstreamCookieTrace(req.Context(), account, "http", "", sentRequest.Header, resp); trace != nil && resp != nil && resp.Body != nil {
 		resp.Body = &upstreamCookieBody{ReadCloser: resp.Body, trace: trace}
 	}

@@ -742,7 +742,10 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 			return nil, err
 		}
 		recordTrace := beginUpstreamTrace(ctx, account, traceProxy, true)
-		resp, err := WebsocketExecuteFunc(withCodexAlignedCacheKey(ctx, alignedCacheKey), account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers, poolRouteKey)
+		wsCaptureCtx, wsCaptureState := withBanCaptureWSState(withCodexAlignedCacheKey(ctx, alignedCacheKey))
+		wsStart := time.Now()
+		resp, err := WebsocketExecuteFunc(wsCaptureCtx, account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers, poolRouteKey)
+		observeUpstreamWSBanCapture(ctx, account, wsCaptureState, sessionID, apiKey, rawHeaders, rawBody, resp, err, time.Since(wsStart))
 		recordTrace(resp)
 		return resp, err
 	}

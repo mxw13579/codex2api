@@ -176,6 +176,12 @@ import type {
   KiroImportResponse,
   KiroDeviceLoginStart,
   KiroUsageSnapshot,
+  BanCaptureStatus,
+  BanCaptureSettings,
+  BanCaptureArmedState,
+  BanCaptureArchiveMeta,
+  BanCaptureRecordsPage,
+  BanCapturePacketRecord,
 } from './types'
 
 const BASE = '/api/admin'
@@ -1379,6 +1385,50 @@ export const api = {
     const search = buildOpsErrorSearchParams(params)
     return requestBlob(`/ops/errors/export?${search.toString()}`)
   },
+  getBanCaptureStatus: () => request<BanCaptureStatus>('/ops/ban-captures/status'),
+  updateBanCaptureSettings: (settings: BanCaptureSettings) =>
+    request<BanCaptureStatus>('/ops/ban-captures/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  armBanCapture: (params: { minutes?: number; reason?: string } = {}) =>
+    request<{ armed: BanCaptureArmedState; status: BanCaptureStatus }>('/ops/ban-captures/arm', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  disarmBanCapture: () =>
+    request<{ armed: BanCaptureArmedState; status: BanCaptureStatus }>('/ops/ban-captures/disarm', {
+      method: 'POST',
+    }),
+  listBanCaptureArchives: (params: { kind?: string; q?: string } = {}) => {
+    const sp = new URLSearchParams()
+    if (params.kind && params.kind !== 'all') sp.set('kind', params.kind)
+    if (params.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    return request<{ archives: BanCaptureArchiveMeta[]; total: number }>(`/ops/ban-captures/archives${qs ? `?${qs}` : ''}`)
+  },
+  getBanCaptureArchiveRecords: (id: string, params: { page?: number; pageSize?: number; previewBytes?: number } = {}) => {
+    const sp = new URLSearchParams()
+    if (params.page) sp.set('page', String(params.page))
+    if (params.pageSize) sp.set('page_size', String(params.pageSize))
+    if (params.previewBytes) sp.set('preview_bytes', String(params.previewBytes))
+    const qs = sp.toString()
+    return request<BanCaptureRecordsPage>(`/ops/ban-captures/archives/${encodeURIComponent(id)}/records${qs ? `?${qs}` : ''}`)
+  },
+  getBanCaptureArchiveRecord: (id: string, index: number) =>
+    request<{ archive_id: string; index: number; record: BanCapturePacketRecord }>(
+      `/ops/ban-captures/archives/${encodeURIComponent(id)}/records?index=${index}`,
+    ),
+  downloadBanCaptureArchive: (id: string, format: 'jsonl' | 'zst' = 'jsonl') =>
+    requestBlob(`/ops/ban-captures/archives/${encodeURIComponent(id)}/download?format=${format}`),
+  deleteBanCaptureArchive: (id: string) =>
+    request<{ deleted: string; status: BanCaptureStatus }>(`/ops/ban-captures/archives/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  pruneBanCaptureArchives: () =>
+    request<{ pruned: number; status: BanCaptureStatus }>('/ops/ban-captures/archives/prune', {
+      method: 'POST',
+    }),
   // 区间统计卡片可携带与 /usage/logs 同一套维度筛选(账号/密钥/模型/端点/搜索等),
   // 后端会忽略状态类参数;累计字段始终全局。
   getUsageStats: (params: Partial<Omit<UsageLogQueryParams, 'start' | 'end'>> & {

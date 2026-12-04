@@ -1946,6 +1946,7 @@ func readRawRequestBody(c *gin.Context) ([]byte, error) {
 		return nil, err
 	}
 	setRawRequestBody(c, body)
+	setBanCaptureInboundBody(c, body)
 	return body, nil
 }
 
@@ -3509,6 +3510,7 @@ func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFu
 		attachUserAgentAudit(c)
 		attachWsAcquireAudit(c)
 		attachUpstreamTrace(c, h.store)
+		attachBanCaptureIngress(c)
 		// 如果没有配置任何密钥
 		hasKeys, presenceErr := h.hasAnyKeysWithError()
 		if presenceErr != nil {
@@ -9927,6 +9929,7 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 		}
 		return decision
 	case http.StatusUnauthorized:
+		NotifyBanCaptureFromUpstreamError(account, statusCode, body, "")
 		// 原子标志瞬间置位，阻止其他并发请求再选到该账号
 		atomic.StoreInt32(&account.Disabled, 1)
 
@@ -9950,6 +9953,7 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 			h.store.MarkCooldownWithError(account, 5*time.Minute, "unauthorized", upstreamAccountErrorMessage(statusCode, body))
 		}
 	case http.StatusPaymentRequired, http.StatusForbidden:
+		NotifyBanCaptureFromUpstreamError(account, statusCode, body, "")
 		if statusCode == http.StatusForbidden && IsAgentRuntimeDeletedError(body) {
 			atomic.StoreInt32(&account.Disabled, 1)
 			errorMsg := upstreamAccountErrorMessage(statusCode, body)

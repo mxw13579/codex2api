@@ -13,6 +13,7 @@ import Dashboard from './pages/Dashboard'
 const Accounts = lazy(() => import('./pages/Accounts'))
 const Operations = lazy(() => import('./pages/Operations'))
 const OperationsErrors = lazy(() => import('./pages/OperationsErrors'))
+const BanCaptures = lazy(() => import('./pages/BanCaptures'))
 const RuntimeStatus = lazy(() => import('./pages/RuntimeStatus'))
 const Proxies = lazy(() => import('./pages/Proxies'))
 const SchedulerBoard = lazy(() => import('./pages/SchedulerBoard'))
@@ -84,6 +85,7 @@ function AdminApp() {
             <Route path="/ops/runtime" element={<RuntimeStatus />} />
             <Route path="/ops/errors" element={<OperationsErrors />} />
             <Route path="/ops/scheduler" element={<SchedulerBoard />} />
+            <Route path="/ops/captures" element={<BanCaptures />} />
             <Route path="/usage" element={<Usage />} />
             <Route path="/channel-monitor" element={<ChannelMonitor />} />
             <Route path="/model-pricing" element={<ModelPricing />} />

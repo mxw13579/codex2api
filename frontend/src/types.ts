@@ -4832,3 +4832,131 @@ export interface PromptRequestTaskDetail extends PromptRequestTask {
   skills: PromptRequestContextSection[]
   final?: { text: string; status: PromptRequestTaskStatus; source: PromptRequestTaskSource; truncated?: boolean; redacted?: boolean }
 }
+
+export interface BanCaptureFilter {
+  endpoints?: string[]
+  transport?: 'all' | 'websocket' | 'http' | string
+  body_keywords?: string[]
+  ua_keywords?: string[]
+  account_ids?: number[]
+  session_keywords?: string[]
+}
+
+export interface BanCaptureSettings {
+  enabled: boolean
+  rolling_window_minutes: number
+  per_account_max_mb: number
+  global_rolling_max_gb: number
+  archive_retention_days: number
+  auto_arm_on_ban: boolean
+  armed_window_minutes: number
+  armed_max_records: number
+  armed_max_mb: number
+  filter: BanCaptureFilter
+}
+
+export interface BanCaptureArmedState {
+  active: boolean
+  armed_at?: string
+  armed_until?: string
+  remaining_sec: number
+  reason?: string
+  archive_id?: string
+  captured_count: number
+  captured_raw_mb: number
+  auto_triggered: boolean
+}
+
+export interface BanCaptureRuntimeStats {
+  storage_dir: string
+  tracked_accounts: number
+  rolling_records: number
+  rolling_raw_bytes: number
+  rolling_disk_bytes: number
+  archive_count: number
+  ban_archive_count: number
+  conditional_archive_count: number
+  archive_disk_bytes: number
+  archive_raw_bytes: number
+  dropped_records: number
+  total_recorded: number
+  total_ban_freezes: number
+}
+
+export interface BanCaptureStatus {
+  settings: BanCaptureSettings
+  armed: BanCaptureArmedState
+  stats: BanCaptureRuntimeStats
+}
+
+export interface BanCaptureArchiveMeta {
+  id: string
+  kind: 'ban_freeze' | 'conditional' | string
+  account_id?: number
+  account_email?: string
+  plan_type?: string
+  workspace_id?: string
+  linked_account_ids?: number[]
+  ban_code?: string
+  ban_message?: string
+  status_code?: number
+  endpoint?: string
+  record_count: number
+  raw_bytes: number
+  compressed_bytes: number
+  created_at: string
+  updated_at: string
+  expires_at: string
+  trigger_reason?: string
+}
+
+export interface BanCaptureHeaderEntry {
+  key: string
+  value: string
+}
+
+export interface BanCapturePacketSide {
+  method?: string
+  url?: string
+  user_agent?: string
+  headers?: BanCaptureHeaderEntry[]
+  body?: string
+  body_bytes: number
+  body_truncated?: boolean
+  content_encoding?: string
+}
+
+export interface BanCapturePacketResponse {
+  status_code: number
+  headers?: BanCaptureHeaderEntry[]
+  error_code?: string
+  error_body?: string
+}
+
+export interface BanCapturePacketRecord {
+  id: string
+  captured_at: string
+  duration_ms: number
+  account_id: number
+  account_email?: string
+  plan_type?: string
+  workspace_id?: string
+  endpoint?: string
+  model?: string
+  transport?: string
+  session_id?: string
+  downstream_key_hint?: string
+  client_ip?: string
+  inbound: BanCapturePacketSide
+  outbound: BanCapturePacketSide
+  response: BanCapturePacketResponse
+}
+
+export interface BanCaptureRecordsPage {
+  archive_id: string
+  total: number
+  page: number
+  page_size: number
+  records: BanCapturePacketRecord[]
+}
+

@@ -200,6 +200,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	proxy.RecordUpstreamUserAgent(ctx, headers.Get("User-Agent"))
 
 	egress.ApplyHeaders(headers)
+	proxy.RecordCodexWebsocketOutboundCapture(ctx, wsURL, headers, wsBody)
 
 	// 获取或创建连接。无显式会话的请求（stateless 连接 ID）在确定性 cache key
 	// 的槽位池内复用连接，避免持续高 RPM 下逐请求握手触发上游限流。
@@ -948,6 +949,11 @@ func websocketResponseToHTTP(ctx context.Context, wsResp *WsResponse, statusCode
 		err := wsResp.ReadStream(func(data []byte) bool {
 			// 上游回带的 turn state 只在帧里（握手头是建连时的旧快照），逐帧观测记进追踪。
 			proxy.ObserveCodexTurnStateFrame(ctx, data)
+			if bytes.Contains(data, []byte("deactivated")) || bytes.Contains(data, []byte("suspended")) || bytes.Contains(data, []byte("response.failed")) {
+				if wsResp != nil && wsResp.conn != nil {
+					proxy.ObserveCodexWebsocketErrorFrame(ctx, wsResp.conn.account, data)
+				}
+			}
 			// SSE 的 data: 负载以换行为界，含换行的帧（如 pretty-printed JSON）
 			// 必须先压缩成单行，否则下游解析器只能读到第一行。
 			if bytes.IndexByte(data, '\n') >= 0 {
