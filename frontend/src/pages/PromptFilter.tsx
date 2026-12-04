@@ -226,6 +226,7 @@ type AdvancedProtectionConfig = {
     local_severe_strike_enabled: boolean
     authorized_pentest_allowed: boolean
     // Optional (backend omitempty): undefined means "not written, use backend default".
+    session_only_enforcement?: boolean
     conversation_lock_trigger_count?: number
     conversation_lock_window_minutes?: number
     conversation_lock_ttl_minutes?: number
@@ -452,6 +453,7 @@ function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectio
       authorized_pentest_allowed: typeof enforcement.authorized_pentest_allowed === 'boolean'
         ? enforcement.authorized_pentest_allowed
         : defaultAdvancedProtection.enforcement.authorized_pentest_allowed,
+      session_only_enforcement: enforcement.session_only_enforcement === true ? true : undefined,
       conversation_lock_trigger_count: readOptionalPositiveInteger(enforcement.conversation_lock_trigger_count),
       conversation_lock_window_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_window_minutes),
       conversation_lock_ttl_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_ttl_minutes),
@@ -1016,6 +1018,9 @@ function AdvancedProtectionEditor({
   ) => {
     applyPatches([{ path: ['enforcement', key], value: optionalOverrideValue(next) }])
   }
+  const updateSessionOnlyEnforcement = (next: boolean) => {
+    applyPatches([{ path: ['enforcement', 'session_only_enforcement'], value: optionalOverrideValue(next ? true : undefined) }])
+  }
 
   if (!document.ok) {
     return (
@@ -1322,6 +1327,7 @@ function AdvancedProtectionEditor({
               />
             </CompactField>
             <SwitchField label={t('promptFilter.conversationLockEnabled')} hint={t('promptFilter.help.conversationLockEnabled')} checked={config.enforcement.conversation_lock_enabled} onCheckedChange={(next) => update('enforcement', { conversation_lock_enabled: next })} />
+            <SwitchField label={t('promptFilter.sessionOnlyEnforcement')} hint={t('promptFilter.help.sessionOnlyEnforcement')} checked={config.enforcement.session_only_enforcement === true} onCheckedChange={updateSessionOnlyEnforcement} />
             {config.enforcement.conversation_lock_enabled ? <div className="space-y-2">
               <div className="grid gap-3 sm:grid-cols-2">
                 <CompactField label={t('promptFilter.conversationLockTTL')} hint={t('promptFilter.help.conversationLockTTL')}><DraftNumberInput min={1} max={720} value={config.enforcement.conversation_lock_ttl_hours} onValueChange={(next) => update('enforcement', { conversation_lock_ttl_hours: next })} /></CompactField>
@@ -1356,8 +1362,8 @@ function AdvancedProtectionEditor({
               </div>
               <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.conversationLockOptionalHint')}</p>
             </div> : null}
-            <SwitchField label={t('promptFilter.cybStrikeEnabled')} hint={t('promptFilter.help.cybStrikeEnabled')} checked={config.enforcement.cyb_strike_enabled} onCheckedChange={(next) => update('enforcement', { cyb_strike_enabled: next })} />
-            <SwitchField label={t('promptFilter.localSevereStrikeEnabled')} hint={t('promptFilter.help.localSevereStrikeEnabled')} checked={config.enforcement.local_severe_strike_enabled} onCheckedChange={(next) => update('enforcement', { local_severe_strike_enabled: next })} />
+            <SwitchField label={t('promptFilter.cybStrikeEnabled')} hint={t('promptFilter.help.cybStrikeEnabled')} checked={config.enforcement.cyb_strike_enabled} disabled={config.enforcement.session_only_enforcement === true} onCheckedChange={(next) => update('enforcement', { cyb_strike_enabled: next })} />
+            <SwitchField label={t('promptFilter.localSevereStrikeEnabled')} hint={t('promptFilter.help.localSevereStrikeEnabled')} checked={config.enforcement.local_severe_strike_enabled} disabled={config.enforcement.session_only_enforcement === true} onCheckedChange={(next) => update('enforcement', { local_severe_strike_enabled: next })} />
             <SwitchField label={t('promptFilter.authorizedPentestAllowed')} hint={t('promptFilter.help.authorizedPentestAllowed')} checked={config.enforcement.authorized_pentest_allowed} onCheckedChange={(next) => update('enforcement', { authorized_pentest_allowed: next })} />
           </div>
         </details>
@@ -1651,11 +1657,13 @@ function SwitchField({
   label,
   hint,
   checked,
+  disabled,
   onCheckedChange,
 }: {
   label: string
   hint?: string
   checked: boolean
+  disabled?: boolean
   onCheckedChange: (checked: boolean) => void
 }) {
   return (
@@ -1664,8 +1672,8 @@ function SwitchField({
         <span className="truncate">{label}</span>
         <FieldHint label={label} hint={hint} />
       </span>
-      <div className="flex h-9 items-center rounded-md border border-foreground/15 bg-transparent px-3 dark:border-foreground/20 dark:bg-input/30">
-        <Switch checked={checked} onCheckedChange={onCheckedChange} />
+      <div className={cn('flex h-9 items-center rounded-md border border-foreground/15 bg-transparent px-3 dark:border-foreground/20 dark:bg-input/30', disabled && 'opacity-50')}>
+        <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
       </div>
     </div>
   )
@@ -3175,8 +3183,9 @@ function OverviewView({
           prompt_filter_review_fail_closed: value === 'fail_closed',
         })
   }
-  const updateEnforcementSetting = (key: 'conversation_lock_enabled' | 'user_cyber_cooldown_minutes', value: boolean | number) => {
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['enforcement', key], value }])
+  const updateEnforcementSetting = (key: 'conversation_lock_enabled' | 'user_cyber_cooldown_minutes' | 'session_only_enforcement', value: boolean | number) => {
+    const patchValue = key === 'session_only_enforcement' && value === false ? null : value
+    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['enforcement', key], value: patchValue }])
     if (!patched.ok) {
       showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
       return
@@ -3629,6 +3638,13 @@ function OverviewView({
                   <Select
                     value={advancedProtection.enforcement.conversation_lock_enabled ? 'true' : 'false'}
                     onValueChange={(value) => updateEnforcementSetting('conversation_lock_enabled', value === 'true')}
+                    options={booleanOptions}
+                  />
+                </Field>
+                <Field label={t('promptFilter.sessionOnlyEnforcement')} hint={t('promptFilter.help.sessionOnlyEnforcement')}>
+                  <Select
+                    value={advancedProtection.enforcement.session_only_enforcement ? 'true' : 'false'}
+                    onValueChange={(value) => updateEnforcementSetting('session_only_enforcement', value === 'true')}
                     options={booleanOptions}
                   />
                 </Field>

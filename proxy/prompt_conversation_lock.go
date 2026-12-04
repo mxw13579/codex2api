@@ -990,7 +990,7 @@ func (r *promptConversationLockRuntime) activate(ctx context.Context, tc cache.T
 	r.putLocked(input.LockKey, entry)
 	var userEntry *promptConversationLockEntry
 	userKey := ""
-	if promptConversationLockIndexesUser(&item) {
+	if !policy.SessionOnly && promptConversationLockIndexesUser(&item) {
 		userKey = promptUserCooldownLockKey(item.Platform, item.NewAPIUserID)
 		userEntry = &promptConversationLockEntry{item: item, ttl: policy.UserCooldown, sharedDirty: true}
 		r.users[userKey] = userEntry
@@ -1293,7 +1293,7 @@ func (r *promptConversationLockRuntime) refresh(ctx context.Context, tc cache.To
 			r.putLocked(row.LockKey, entry)
 			writes = append(writes, sharedWrite{key: row.LockKey, entry: entry, item: *row, ttl: ttl})
 		}
-		if !promptConversationLockIndexesUser(row) || promptConversationLockExpiredAt(row, policy.UserCooldown, started) {
+		if policy.SessionOnly || !promptConversationLockIndexesUser(row) || promptConversationLockExpiredAt(row, policy.UserCooldown, started) {
 			continue
 		}
 		userKey := promptUserCooldownLockKey(row.Platform, row.NewAPIUserID)
@@ -1551,6 +1551,19 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 			return nil, false
 		}
 		conversationIdentity, hasConversationIdentity := verifiedPromptConversationLockIdentity(c, policyContext)
+		if policy.SessionOnly {
+			if !hasConversationIdentity {
+				// Global session-only mode never applies user-wide cooldowns;
+				// sessionless requests fall through to per-prompt fingerprint
+				// cooldown checked after local evaluation.
+				return nil, false
+			}
+			values, sharedOK := runtime.readShared(ctx, h.cache, []string{conversationIdentity.LockKey})
+			if item := runtime.lockFor(ctx, h.cache, conversationIdentity.LockKey, policy.TTL, values, sharedOK); item != nil {
+				return promptCyberRestrictionLock(item, true), true
+			}
+			return nil, false
+		}
 		keys := make([]string, 0, 2)
 		if hasConversationIdentity {
 			keys = append(keys, conversationIdentity.LockKey)
@@ -1605,10 +1618,11 @@ func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilt
 		return nil, false
 	}
 	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
-	if policy.TriggerCount <= 1 {
+	if policy.TriggerCount <= 1 && !policy.SessionOnly {
 		return nil, false
 	}
 	var identity promptConversationLockIdentity
+	exactConversation := false
 	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody); verified {
 		userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
 		if !ok {
@@ -1617,10 +1631,15 @@ func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilt
 		identity = userIdentity
 		if conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext); ok {
 			identity = conversationIdentity
+			exactConversation = true
 		}
 	} else if fallback, ok := promptConversationLockFallbackIdentity(c); ok {
 		identity = fallback
+		exactConversation = true
 	} else {
+		return nil, false
+	}
+	if policy.TriggerCount <= 1 && exactConversation {
 		return nil, false
 	}
 	if item := h.activeConversationFingerprintCooldown(c, h.promptConversationLocks(), identity, policy, signedBody, endpoint, model); item != nil {
@@ -1661,6 +1680,12 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	}
 	runtime := h.promptConversationLocks()
 	ctx := context.WithoutCancel(c.Request.Context())
+	if policy.SessionOnly && !exactConversation {
+		// Global session-only mode never locks a shared NewAPI user when no
+		// session fingerprint is present; cool only the offending prompt fingerprint.
+		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, metadata.DecisionID, metadata.RequestID)
+		return false
+	}
 	if policy.TriggerCount > 1 &&
 		runtime.recordConversationHit(ctx, h.cache, identity.LockKey, metadata.DecisionID, policy) < policy.TriggerCount {
 		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, metadata.DecisionID, metadata.RequestID)

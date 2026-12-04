@@ -968,3 +968,80 @@ func TestConversationLockTriggerCountAppliesToVerifiedUserWithoutSession(t *test
 		t.Fatalf("after 2nd CYB code = %q, want %q", code, promptUserCyberCooldownReasonCode)
 	}
 }
+
+func TestSessionOnlyEnforcementLocksConversationWithoutCoolingSharedUser(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, _ := newPromptConversationLockTestHandler(t)
+	setPromptLockConfig(handler, func(cfg *promptfilter.Config) {
+		cfg.Advanced.Enforcement.SessionOnlyEnforcement = true
+		cfg.Advanced.Enforcement.CYBStrikeEnabled = true
+		cfg.Advanced.Enforcement.LocalSevereStrikeEnabled = true
+	})
+	risky := promptRequestBody(t, "synthetic session-only risky prompt")
+	benign := promptRequestBody(t, "please summarize the synthetic architecture doc")
+
+	// Upstream CYB on SessionA locks SessionA, suppresses user strike accrual,
+	// and must NEVER cool down SessionB under the same shared NewAPIUserID.
+	metadata := promptLockSignedCYB(t, handler, "so-cyb-a", promptLockSessionA, risky)
+	if !metadata.ConversationLocked {
+		t.Fatal("SessionA was not locked after upstream CYB in session-only mode")
+	}
+	if metadata.StrikeEligible {
+		t.Fatal("upstream CYB remained StrikeEligible in session-only mode")
+	}
+
+	repeatA, recorderA := promptLockSigned(t, "so-repeat-a", promptLockSessionA, benign)
+	if code := promptLockInspect(t, handler, repeatA, recorderA, benign); code != promptConversationLockedReasonCode {
+		t.Fatalf("SessionA repeat code = %q, want %q", code, promptConversationLockedReasonCode)
+	}
+	otherB, recorderB := promptLockSigned(t, "so-other-b", promptLockSessionB, benign)
+	if code := promptLockInspect(t, handler, otherB, recorderB, benign); code != "" {
+		t.Fatalf("SessionB sharing downstream NewAPIUserID was unexpectedly blocked: %q", code)
+	}
+
+	// Local severe block in session-only mode must also suppress StrikeEligible.
+	cfg := handler.store.GetPromptFilterConfig()
+	localSevere := promptfilter.Decision{
+		Action: promptfilter.ActionBlock, ReasonCode: "terminal_policy_match",
+		PrimaryOrigin: promptfilter.OriginCurrentUser, StrikeEligible: true, Terminal: true,
+	}
+	if strikeEligibleForDecision(localSevere, cfg) {
+		t.Fatal("local severe block remained StrikeEligible in session-only mode")
+	}
+}
+
+func TestSessionOnlyEnforcementCoolsOnlyPromptFingerprintWhenSessionMissing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, triggerCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("trigger_%d", triggerCount), func(t *testing.T) {
+			handler, _ := newPromptConversationLockTestHandler(t)
+			setPromptLockConfig(handler, func(cfg *promptfilter.Config) {
+				cfg.Advanced.Enforcement.SessionOnlyEnforcement = true
+				cfg.Advanced.Enforcement.ConversationLockTriggerCount = triggerCount
+			})
+			first := promptRequestBody(t, "synthetic sessionless aggregator prompt one")
+			second := promptRequestBody(t, "synthetic sessionless aggregator prompt two")
+			benign := promptRequestBody(t, "please format this Go struct definition")
+
+			// Multiple distinct sessionless CYBs under the same downstream
+			// aggregator user cool only those exact prompt fingerprints and
+			// never escalate to user_cyber_cooldown.
+			for index, body := range [][]byte{first, second} {
+				meta := promptLockSignedCYB(t, handler, fmt.Sprintf("so-nosess-%d-%d", triggerCount, index), "", body)
+				if meta.ConversationLocked || meta.StrikeEligible {
+					t.Fatalf("hit %d unexpectedly locked=%t strike=%t", index, meta.ConversationLocked, meta.StrikeEligible)
+				}
+			}
+			for index, body := range [][]byte{first, second} {
+				replay, rec := promptLockSigned(t, fmt.Sprintf("so-nosess-replay-%d-%d", triggerCount, index), "", body)
+				if code := promptLockInspect(t, handler, replay, rec, body); code != promptFingerprintReplayReasonCode {
+					t.Fatalf("replay %d code = %q, want %q", index, code, promptFingerprintReplayReasonCode)
+				}
+			}
+			benignCtx, benignRec := promptLockSigned(t, fmt.Sprintf("so-nosess-benign-%d", triggerCount), "", benign)
+			if code := promptLockInspect(t, handler, benignCtx, benignRec, benign); code != "" {
+				t.Fatalf("benign sessionless request under shared aggregator user was blocked: %q", code)
+			}
+		})
+	}
+}

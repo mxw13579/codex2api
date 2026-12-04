@@ -184,6 +184,11 @@ type EnforcementConfig struct {
 	// ConversationLockWindowMinutes 是触发次数的计数窗口；0 / 未设置视为 30。
 	ConversationLockWindowMinutes int  `json:"conversation_lock_window_minutes,omitempty"`
 	UserCyberCooldownMinutes      int  `json:"user_cyber_cooldown_minutes"`
+	// SessionOnlyEnforcement 开启后全局进入「仅处理会话」模式（面向下游聚合商场景）：
+	// 不写入也不检查跨会话的用户级冷却（user_cyber_cooldown），未携带会话指纹的请求
+	// 收到上游 CYB 时只冷却单条 prompt_fingerprint，且所有拦截/CYB 均不向 NewAPI 累计
+	// 用户级封号记分（X-Codex2API-Policy-Strike-Eligible 恒为 false）。默认关闭。
+	SessionOnlyEnforcement        bool `json:"session_only_enforcement,omitempty"`
 	CYBStrikeEnabled              bool `json:"cyb_strike_enabled"`
 	// LocalSevereStrikeEnabled 决定本地判定的**最高置信度**严重违规
 	// (当前用户直接发出 + 敏感意图 + 终局 strict/category 命中)是否累计到
@@ -231,6 +236,7 @@ type ConversationLockPolicy struct {
 	UserCooldown time.Duration
 	TriggerCount int
 	Window       time.Duration
+	SessionOnly  bool
 }
 
 // ConversationLockPolicy applies the same rules as NormalizeAdvancedConfig to
@@ -258,6 +264,7 @@ func (e EnforcementConfig) ConversationLockPolicy() ConversationLockPolicy {
 		UserCooldown: time.Duration(e.UserCyberCooldownMinutes) * time.Minute,
 		TriggerCount: triggerCount,
 		Window:       time.Duration(window) * time.Minute,
+		SessionOnly:  e.SessionOnlyEnforcement,
 	}
 }
 

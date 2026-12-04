@@ -78,13 +78,13 @@ func (h *Handler) ListPromptRiskProfiles(c *gin.Context) {
 	// 5 秒会在 SQLite 正常计算完成前主动取消，表现为稳定的 500。
 	ctx, cancel := context.WithTimeout(c.Request.Context(), promptRiskProfileListTimeout)
 	defer cancel()
-	lockTTL, userCooldownTTL := h.promptConversationRestrictionTTLs()
+	lockTTL, userCooldownTTL, sessionOnly := h.promptConversationRestrictionPolicy()
 	profiles, total, err := h.db.ListPromptRiskProfiles(ctx, database.PromptRiskProfileQuery{
 		Page: page, PageSize: pageSize, SubjectType: c.Query("subject_type"), Platform: c.Query("platform"),
 		RiskLevel: c.Query("risk_level"), APIKeyID: apiKeyID, AccountID: accountID, MinScore: minScore, Query: c.Query("q"),
 		UpstreamCYOnly: c.Query("cy_only") == "true", ActivityState: activityState,
 		PrioritizeActiveLocks: true, ActiveLocksOnly: c.Query("locked_only") == "true",
-		ConversationLockTTL: lockTTL, UserCyberCooldownTTL: userCooldownTTL,
+		ConversationLockTTL: lockTTL, UserCyberCooldownTTL: userCooldownTTL, DisableUserCooldown: sessionOnly,
 	})
 	if err != nil {
 		writeInternalError(c, err)
@@ -114,10 +114,10 @@ func (h *Handler) GetPromptRiskProfile(c *gin.Context) {
 	trustEventPageSize := positiveQueryInt(c, "trust_event_page_size", 20)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
-	lockTTL, userCooldownTTL := h.promptConversationRestrictionTTLs()
+	lockTTL, userCooldownTTL, sessionOnly := h.promptConversationRestrictionPolicy()
 	profiles, _, err := h.db.ListPromptRiskProfiles(ctx, database.PromptRiskProfileQuery{
 		Page: 1, PageSize: 1, SubjectType: subjectType, SubjectKey: subjectKey,
-		PrioritizeActiveLocks: true, ConversationLockTTL: lockTTL, UserCyberCooldownTTL: userCooldownTTL,
+		PrioritizeActiveLocks: true, ConversationLockTTL: lockTTL, UserCyberCooldownTTL: userCooldownTTL, DisableUserCooldown: sessionOnly,
 	})
 	if err != nil {
 		writeInternalError(c, err)
@@ -240,7 +240,7 @@ func (h *Handler) attachPromptConversationLocks(ctx context.Context, profiles []
 	if h == nil || h.db == nil {
 		return
 	}
-	lockTTL, userCooldownTTL := h.promptConversationRestrictionTTLs()
+	lockTTL, userCooldownTTL, sessionOnly := h.promptConversationRestrictionPolicy()
 	for _, profile := range profiles {
 		if profile == nil {
 			continue
@@ -267,6 +267,9 @@ func (h *Handler) attachPromptConversationLocks(ctx context.Context, profiles []
 				profile.ConversationLock = item
 			}
 		case database.PromptRiskSubjectNewAPIUser:
+			if sessionOnly {
+				continue
+			}
 			if strings.TrimSpace(profile.Platform) == "" || strings.TrimSpace(profile.NewAPIUserID) == "" {
 				continue
 			}
@@ -281,13 +284,13 @@ func (h *Handler) attachPromptConversationLocks(ctx context.Context, profiles []
 	}
 }
 
-func (h *Handler) promptConversationRestrictionTTLs() (time.Duration, time.Duration) {
+func (h *Handler) promptConversationRestrictionPolicy() (time.Duration, time.Duration, bool) {
 	advanced := promptfilter.DefaultAdvancedConfig()
 	if h != nil && h.store != nil {
 		advanced = promptfilter.NormalizeAdvancedConfig(h.store.GetPromptFilterConfig().Advanced)
 	}
 	policy := advanced.Enforcement.ConversationLockPolicy()
-	return policy.TTL, policy.UserCooldown
+	return policy.TTL, policy.UserCooldown, policy.SessionOnly
 }
 
 func decoratePromptConversationRestriction(item *database.PromptConversationLock, scope string, ttl time.Duration) {

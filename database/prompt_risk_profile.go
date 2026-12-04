@@ -139,6 +139,7 @@ type PromptRiskProfileQuery struct {
 	ActiveLocksOnly       bool
 	ConversationLockTTL   time.Duration
 	UserCyberCooldownTTL  time.Duration
+	DisableUserCooldown   bool
 }
 
 type PromptRiskEventQuery struct {
@@ -1063,7 +1064,7 @@ type promptRiskActiveRestriction struct {
 // originating audit event has already been cleared. The query is intentionally
 // read-only: stale rows remain historical evidence and are excluded by the
 // configured TTL instead of being updated while the admin list is loading.
-func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversationTTL, userCooldownTTL time.Duration) (map[string]promptRiskActiveRestriction, error) {
+func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversationTTL, userCooldownTTL time.Duration, disableUserCooldown bool) (map[string]promptRiskActiveRestriction, error) {
 	result := make(map[string]promptRiskActiveRestriction)
 	if db == nil {
 		return result, nil
@@ -1126,7 +1127,7 @@ func (db *DB) promptRiskActiveRestrictionSubjects(ctx context.Context, conversat
 		// Only a real upstream CYB expands to user scope. Local deterministic
 		// blocks remain attached to the exact session to avoid implicating every
 		// conversation of a shared user.
-		if identityKind == PromptConversationLockIdentityNewAPI && reasonCode == "upstream_cyber_policy" &&
+		if !disableUserCooldown && identityKind == PromptConversationLockIdentityNewAPI && reasonCode == "upstream_cyber_policy" &&
 			(userCooldownTTL <= 0 || lockedAt.After(now.Add(-userCooldownTTL))) {
 			if subjectKey := PromptRiskNewAPIUserSubjectKey(platform, userID); subjectKey != "" {
 				key := PromptRiskSubjectNewAPIUser + "\x00" + subjectKey
@@ -1339,7 +1340,7 @@ func (db *DB) ListPromptRiskProfiles(ctx context.Context, query PromptRiskProfil
 	activeRestrictions := map[string]promptRiskActiveRestriction{}
 	pendingActiveProfiles := make([]promptRiskAggregate, 0)
 	if query.PrioritizeActiveLocks || query.ActiveLocksOnly {
-		activeRestrictions, err = db.promptRiskActiveRestrictionSubjects(ctx, query.ConversationLockTTL, query.UserCyberCooldownTTL)
+		activeRestrictions, err = db.promptRiskActiveRestrictionSubjects(ctx, query.ConversationLockTTL, query.UserCyberCooldownTTL, query.DisableUserCooldown)
 		if err != nil {
 			return nil, 0, err
 		}
