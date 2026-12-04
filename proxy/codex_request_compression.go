@@ -57,7 +57,12 @@ var (
 // SpeedDefault 对应 zstd 级别 3，与真实客户端 encode_all(body, 3) 一致。
 func codexRequestZstdEncoder() *zstd.Encoder {
 	codexZstdEncoderOnce.Do(func() {
-		encoder, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		// 显式限制并发度：默认等于 GOMAXPROCS（线上 96），EncodeAll 会轮流用遍整个池，
+		// 每个编码器压过大请求后常驻约 16 MB 历史缓冲。并发度不影响输出字节。
+		encoder, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(8),
+		)
 		if err != nil {
 			// 参数是常量，构造失败不可达；留 nil 让调用方降级到明文而不是 panic。
 			return
