@@ -103,6 +103,25 @@ export function resolvePromptGuardEffectiveState(input: {
   }
 }
 
+/**
+ * Auxiliary layers that may be explicitly set to warn/enforce. Mirrors
+ * security/promptfilter/profile.go guardAuxiliaryOriginEnforceable.
+ */
+export const promptGuardEnforceableAuxiliaryLayers: readonly string[] = ['tool_arguments', 'tool_output', 'system', 'developer', 'instructions']
+
+export function promptGuardLayerIsEnforceableAuxiliary(layer: string): boolean {
+  return promptGuardEnforceableAuxiliaryLayers.includes(layer)
+}
+
+/**
+ * Whether a layer's threshold / strict_only overrides can take effect: the
+ * current user and the enforceable auxiliary layers. Audit-only layers never
+ * warn or block, so the editor does not offer overrides for them.
+ */
+export function promptGuardLayerAcceptsEnforcementOverrides(layer: string): boolean {
+  return layer === 'current_user' || promptGuardLayerIsEnforceableAuxiliary(layer)
+}
+
 /** Returns a positive integer override, or undefined when unset/invalid. */
 export function readOptionalPositiveInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined

@@ -1826,7 +1826,7 @@
       "layersTitle": "請求來源層",
       "layersDescription": "目前使用者 Prompt 是同步攔截與處罰證據；輔助來源預設只做影子稽核。唯一例外是同一段工具輸出中出現高可信複合操作指令時，可依全域模式警告或攔截目前請求，但永不計入使用者處罰、封鎖或終局證據。",
       "layerThreshold": "閾值",
-      "layerThresholdHint": "該層觸發警告或攔截所需的分數。留空使用預設值且不寫入設定：目前使用者層沿用全域閾值；其他輔助層為 max(全域閾值, 100)；System / Developer 層為 150。",
+      "layerThresholdHint": "該層觸發警告或攔截所需的分數。留空使用預設值且不寫入設定：目前使用者層沿用全域閾值；工具參數、工具輸出層取全域閾值與 100 中較大者；System、Developer、Instructions 層取全域閾值與 150 中較大者。",
       "layerThresholdPlaceholder": "預設",
       "layerStrictOnly": "僅 Strict 規則",
       "layerStrictOnlyHint": "是否只統計 Strict 規則。選擇「預設」時不寫入設定：輔助層預設只統計 Strict 規則，目前使用者層預設統計全部規則。",
@@ -1835,6 +1835,7 @@
         "true": "是",
         "false": "否"
       },
+      "auditOnlyLayerHint": "該層只做影子稽核，不會警告或攔截，因此不提供閾值與僅 Strict 規則設定。",
       "auxiliaryEnforceHint": "該層內容通常來自應用程式或工具，不一定是使用者本人輸入。輔助層只統計 Strict 規則、預設閾值較高，命中後只攔截或警告目前請求，不計入使用者處罰。",
       "performance": {
         "title": "審核效能與首字延遲",

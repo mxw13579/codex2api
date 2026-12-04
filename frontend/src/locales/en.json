@@ -3663,7 +3663,7 @@
       "layersTitle": "Request Source Layers",
       "layersDescription": "The current user prompt is synchronous enforcement and penalty evidence. Auxiliary sources default to Shadow audit. The only exception is a high-confidence composite operational instruction in one tool-output segment: it may warn or block the current request according to the global mode, but never counts as terminal, strike, or ban evidence.",
       "layerThreshold": "Threshold",
-      "layerThresholdHint": "Score this layer needs to warn or block. Leave empty to use the default without writing the field: the current user layer uses the global threshold, other auxiliary layers use max(global threshold, 100), and System / Developer use 150.",
+      "layerThresholdHint": "Score this layer needs to warn or block. Leave empty to use the default without writing the field: the current user layer uses the global threshold, the tool argument and tool output layers use the larger of the global threshold and 100, and the System, Developer and Instructions layers use the larger of the global threshold and 150.",
       "layerThresholdPlaceholder": "Default",
       "layerStrictOnly": "Strict rules only",
       "layerStrictOnlyHint": "Whether only Strict rules count. \"Default\" leaves the field unset: auxiliary layers count Strict rules only, and the current user layer counts all rules.",
@@ -3672,6 +3672,7 @@
         "true": "Yes",
         "false": "No"
       },
+      "auditOnlyLayerHint": "This layer is audit-only (Shadow) and never warns or blocks, so it has no threshold or Strict-only setting.",
       "auxiliaryEnforceHint": "Content in this layer usually comes from the application or tools, not necessarily the user. Auxiliary layers count Strict rules only, use a higher default threshold, and only block or warn the current request without adding user penalties.",
       "performance": {
         "title": "Guard Performance and First-token Latency",

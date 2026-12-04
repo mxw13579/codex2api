@@ -8,9 +8,8 @@ import (
 	"sync"
 )
 
-// Official client template recognition for explicitly enforced system and
-// developer layers (instructions is recognized too, although it is never an
-// enforcing layer).
+// Official client template recognition for explicitly enforced system,
+// developer and instructions layers.
 //
 // Codex CLI/Desktop and Claude Code send large fixed prompt templates in these
 // layers: base instructions ("You are Codex, ..."), <permissions instructions>
@@ -90,9 +89,9 @@ func officialTemplateOrigin(origin SegmentOrigin) bool {
 }
 
 // auxiliaryEnforcementScanText returns the text an aggregated segment is scored
-// on. Only an explicitly enforcing system/developer segment is reduced to its
-// non-template residue; skip reports that nothing but official template text
-// remained.
+// on. Only an explicitly enforcing system/developer/instructions segment is
+// reduced to its non-template residue; skip reports that nothing but official
+// template text remained.
 func auxiliaryEnforcementScanText(aggregate aggregatedGuardSegment, layerMode string) (text string, enforcing bool, skip bool) {
 	text = aggregate.Text
 	enforcing = guardAuxiliaryOriginEnforceable(aggregate.Origin) && (layerMode == GuardModeEnforce || layerMode == GuardModeWarn)

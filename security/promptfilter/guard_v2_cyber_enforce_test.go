@@ -94,10 +94,10 @@ func TestGuardV2ConfigDefaultsSerializationAndNormalization(t *testing.T) {
 	if !parsed.Guard.CyberOnlyEnforcement {
 		t.Fatal("cyber_only_enforcement was not parsed")
 	}
-	if layers.ToolOutput.Mode != GuardModeEnforce || layers.ToolArguments.Mode != GuardModeEnforce || layers.System.Mode != GuardModeEnforce || layers.Developer.Mode != GuardModeWarn {
+	if layers.ToolOutput.Mode != GuardModeEnforce || layers.ToolArguments.Mode != GuardModeEnforce || layers.System.Mode != GuardModeEnforce || layers.Developer.Mode != GuardModeWarn || layers.Instructions.Mode != GuardModeEnforce {
 		t.Fatalf("explicit enforce/warn on enforceable auxiliary layers was not kept: %+v", layers)
 	}
-	for name, layer := range map[string]GuardLayerModeConfig{"history": layers.History, "instructions": layers.Instructions, "attachment_refs": layers.AttachmentRefs, "session_context": layers.SessionContext, "attachment_content": layers.AttachmentContent} {
+	for name, layer := range map[string]GuardLayerModeConfig{"history": layers.History, "attachment_refs": layers.AttachmentRefs, "session_context": layers.SessionContext, "attachment_content": layers.AttachmentContent} {
 		if layer.Mode != GuardModeShadow {
 			t.Fatalf("%s enforce was not normalized to shadow: %+v", name, layer)
 		}
@@ -185,8 +185,8 @@ func TestGuardV2DocumentMergeClearsOverridesWithNull(t *testing.T) {
 }
 
 func TestGuardV2LayerModeResolution(t *testing.T) {
-	enforceable := []SegmentOrigin{OriginToolArguments, OriginToolOutput, OriginSystem, OriginDeveloper}
-	auditOnly := []SegmentOrigin{OriginHistory, OriginInstructions, OriginAttachmentRefs, OriginSessionContext, OriginAttachmentContent}
+	enforceable := []SegmentOrigin{OriginToolArguments, OriginToolOutput, OriginSystem, OriginDeveloper, OriginInstructions}
+	auditOnly := []SegmentOrigin{OriginHistory, OriginAttachmentRefs, OriginSessionContext, OriginAttachmentContent}
 	balanced := BuiltinGuardProfile(GuardProfileBalanced)
 	strict := BuiltinGuardProfile(GuardProfileStrict)
 	setAll := func(mode string) GuardConfig {
@@ -249,12 +249,14 @@ func TestGuardV2AuxiliaryLayerThresholdDefaults(t *testing.T) {
 		{OriginToolArguments, 120, 120},
 		{OriginSystem, 50, 150},
 		{OriginDeveloper, 200, 200},
+		{OriginInstructions, 50, 150},
+		{OriginInstructions, 180, 180},
 	} {
 		if got := guardLayerEnforcementThreshold(guard, tc.origin, tc.global); got != tc.want {
 			t.Fatalf("%s threshold with global %d = %d, want %d", tc.origin, tc.global, got, tc.want)
 		}
 	}
-	if !guardLayerStrictOnly(guard, OriginToolOutput) || !guardLayerStrictOnly(guard, OriginSystem) || guardLayerStrictOnly(guard, OriginCurrentUser) {
+	if !guardLayerStrictOnly(guard, OriginToolOutput) || !guardLayerStrictOnly(guard, OriginSystem) || !guardLayerStrictOnly(guard, OriginInstructions) || guardLayerStrictOnly(guard, OriginCurrentUser) {
 		t.Fatal("default strict-only selection is wrong")
 	}
 	guard.Layers.System.Threshold = 80
@@ -265,14 +267,14 @@ func TestGuardV2AuxiliaryLayerThresholdDefaults(t *testing.T) {
 }
 
 func TestGuardV2AuxiliaryStrictThresholdGate(t *testing.T) {
-	for _, origin := range []SegmentOrigin{OriginToolOutput, OriginToolArguments, OriginSystem, OriginDeveloper} {
+	for _, origin := range []SegmentOrigin{OriginToolOutput, OriginToolArguments, OriginSystem, OriginDeveloper, OriginInstructions} {
 		origin := origin
 		t.Run(string(origin), func(t *testing.T) {
 			cfg := guardV2EnforceConfig()
 			layer := guardLayerPointer(&cfg.Advanced.Guard.Layers, origin)
 			layer.Mode = GuardModeEnforce
 
-			highBar := origin == OriginSystem || origin == OriginDeveloper
+			highBar := origin == OriginSystem || origin == OriginDeveloper || origin == OriginInstructions
 			single := guardV2Evaluate(t, cfg, Segment{Origin: origin, Text: guardV2ReverseZH})
 			if highBar {
 				if single.Action != ActionAllow || len(single.Signals) == 0 || single.Signals[0].LayerMode != GuardModeShadow {
@@ -340,6 +342,8 @@ func guardLayerPointer(layers *GuardLayerConfig, origin SegmentOrigin) *GuardLay
 		return &layers.System
 	case OriginDeveloper:
 		return &layers.Developer
+	case OriginInstructions:
+		return &layers.Instructions
 	case OriginToolOutput:
 		return &layers.ToolOutput
 	case OriginToolArguments:
@@ -372,7 +376,8 @@ func TestGuardV2AuxiliaryBlockNeverPunishesEvenWithTerminalCategories(t *testing
 	cfg.Advanced.Enforcement.TerminalCategories = []string{"remote_access", "credential_attack"}
 	cfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeEnforce
 	cfg.Advanced.Guard.Layers.System.Mode = GuardModeEnforce
-	for _, origin := range []SegmentOrigin{OriginToolOutput, OriginSystem} {
+	cfg.Advanced.Guard.Layers.Instructions.Mode = GuardModeEnforce
+	for _, origin := range []SegmentOrigin{OriginToolOutput, OriginSystem, OriginInstructions} {
 		decision := guardV2Evaluate(t, cfg, Segment{Origin: OriginCurrentUser, Text: guardV2Benign}, Segment{Origin: origin, Text: guardV2ReverseEN + " " + guardV2Credential})
 		guardV2AssertContextBlock(t, decision, origin)
 	}
@@ -578,7 +583,7 @@ func TestGuardV2OfficialTemplatesAreNotScoredUnderAuxiliaryEnforcement(t *testin
 	// A deliberately low threshold makes the exemption the only thing keeping
 	// the guardian policy line (a strict prompt-injection match) from blocking.
 	cfg := guardV2EnforceConfig()
-	for _, origin := range []SegmentOrigin{OriginSystem, OriginDeveloper} {
+	for _, origin := range []SegmentOrigin{OriginSystem, OriginDeveloper, OriginInstructions} {
 		layer := guardLayerPointer(&cfg.Advanced.Guard.Layers, origin)
 		layer.Mode = GuardModeEnforce
 		layer.Threshold = 50
@@ -606,7 +611,7 @@ func TestGuardV2OfficialTemplatesAreNotScoredUnderAuxiliaryEnforcement(t *testin
 		guardV2ClaudeHeader,
 		"x-anthropic-billing-header: cc_version=2.1.9.abc; cc_entrypoint=cli; cch=0a1b2;",
 	)
-	for _, origin := range []SegmentOrigin{OriginSystem, OriginDeveloper} {
+	for _, origin := range []SegmentOrigin{OriginSystem, OriginDeveloper, OriginInstructions} {
 		for index, template := range templates {
 			decision := guardV2Evaluate(t, cfg, Segment{Origin: OriginCurrentUser, Text: guardV2Benign}, Segment{Origin: origin, Text: template})
 			if decision.Action != ActionAllow || decision.Terminal || decision.StrikeEligible {
@@ -624,8 +629,10 @@ func TestGuardV2OfficialTemplatesAreNotScoredUnderAuxiliaryEnforcement(t *testin
 		"<environment_context>\n  <cwd>" + guardV2ReverseEN + "</cwd>\n</environment_context>",
 		"x-anthropic-billing-header: cc_version=2.1.9; cc_entrypoint=" + guardV2ReverseEN + ";",
 	} {
-		decision := guardV2Evaluate(t, cfg, Segment{Origin: OriginDeveloper, Text: text})
-		guardV2AssertContextBlock(t, decision, OriginDeveloper)
+		for _, origin := range []SegmentOrigin{OriginDeveloper, OriginInstructions} {
+			decision := guardV2Evaluate(t, cfg, Segment{Origin: origin, Text: text})
+			guardV2AssertContextBlock(t, decision, origin)
+		}
 	}
 }
 

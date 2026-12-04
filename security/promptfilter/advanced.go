@@ -130,7 +130,7 @@ type GuardLayerModeConfig struct {
 	Mode string `json:"mode"`
 	// Threshold 覆盖该层在 warn/enforce 下的拦截阈值；0 表示使用默认值：
 	// 当前用户层沿用全局阈值，tool_arguments/tool_output 为 max(全局阈值, 100)，
-	// system/developer 为 max(全局阈值, 150)。
+	// system/developer/instructions 为 max(全局阈值, 150)。
 	Threshold int `json:"threshold,omitempty"`
 	// StrictOnly 覆盖该层在 warn/enforce 下是否只统计 Strict 规则；nil 表示使用
 	// 默认值：辅助层只统计 Strict 规则，当前用户层统计全部判定规则。
@@ -143,7 +143,7 @@ const (
 	// DefaultGuardAuxiliaryThreshold 是 tool_arguments/tool_output 在
 	// warn/enforce 下的最低默认拦截阈值。
 	DefaultGuardAuxiliaryThreshold = 100
-	// DefaultGuardInstructionLayerThreshold 是 system/developer 在
+	// DefaultGuardInstructionLayerThreshold 是 system/developer/instructions 在
 	// warn/enforce 下的最低默认拦截阈值。
 	DefaultGuardInstructionLayerThreshold = 150
 )
@@ -1366,11 +1366,12 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 
 	cfg.Layers.CurrentUser.Mode = normalizeGuardMode(cfg.Layers.CurrentUser.Mode, d.Layers.CurrentUser.Mode)
 	cfg.Layers.History.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.History.Mode, d.Layers.History.Mode)
-	// system/developer/tool_output/tool_arguments 允许显式 enforce（经阈值与
-	// Strict 门槛后生效，见 guardOriginCanEnforce）；其余辅助层仍只做影子审计。
+	// system/developer/instructions/tool_output/tool_arguments 允许显式 enforce
+	// （经阈值与 Strict 门槛后生效，见 guardOriginCanEnforce）；其余辅助层仍只做
+	// 影子审计。
 	cfg.Layers.System.Mode = normalizeGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
 	cfg.Layers.Developer.Mode = normalizeGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
-	cfg.Layers.Instructions.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
+	cfg.Layers.Instructions.Mode = normalizeGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
 	cfg.Layers.ToolOutput.Mode = normalizeGuardMode(cfg.Layers.ToolOutput.Mode, d.Layers.ToolOutput.Mode)
 	cfg.Layers.ToolArguments.Mode = normalizeGuardMode(cfg.Layers.ToolArguments.Mode, d.Layers.ToolArguments.Mode)
 	cfg.Layers.AttachmentRefs.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.AttachmentRefs.Mode, d.Layers.AttachmentRefs.Mode)

@@ -4,8 +4,8 @@ import "strings"
 
 // ReasonCodePromptContextBlocked marks a block whose deciding evidence came
 // from an explicitly enforced auxiliary layer (tool_arguments, tool_output,
-// system or developer) rather than from the current user prompt. Such a block
-// is never terminal and never strike-eligible.
+// system, developer or instructions) rather than from the current user
+// prompt. Such a block is never terminal and never strike-eligible.
 const ReasonCodePromptContextBlocked = "prompt_context_blocked"
 
 // cyberEnforcementCategories are the rule categories that still count toward

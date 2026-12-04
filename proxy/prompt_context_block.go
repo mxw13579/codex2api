@@ -12,10 +12,10 @@ const (
 
 // promptLocalBlockErrorCode returns the client-visible error code for a local
 // prompt-filter block. A block decided by an explicitly enforced auxiliary
-// layer (tool arguments/output, system or developer context) reports
-// prompt_context_blocked so clients can tell it apart from a block of their own
-// prompt; every other local block keeps prompt_blocked. Both use the same
-// invalid_request_error envelope and HTTP 400.
+// layer (tool arguments/output, system, developer or instructions context)
+// reports prompt_context_blocked so clients can tell it apart from a block of
+// their own prompt; every other local block keeps prompt_blocked. Both use the
+// same invalid_request_error envelope and HTTP 400.
 func promptLocalBlockErrorCode(decision promptfilter.Decision) api.ErrorCode {
 	if promptContextBlockDecision(decision) {
 		return promptContextBlockedErrorCode

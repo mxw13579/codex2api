@@ -17,7 +17,7 @@ import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { formatBeijingTime, formatRelativeTime } from '../utils/time'
 import { getErrorMessage } from '../utils/error'
 import { getPromptFilterScoreBand, normalizePromptFilterScore } from '../lib/promptFilterScore'
-import { optionalOverrideValue, readOptionalPositiveInteger, readPromptGuardStrictOnly, resolvePromptGuardEffectiveState, strictOnlySettingValue } from '../lib/promptGuardSettings'
+import { optionalOverrideValue, promptGuardLayerAcceptsEnforcementOverrides, promptGuardLayerIsEnforceableAuxiliary, readOptionalPositiveInteger, readPromptGuardStrictOnly, resolvePromptGuardEffectiveState, strictOnlySettingValue } from '../lib/promptGuardSettings'
 import type { PromptGuardEffectiveState, PromptGuardStrictOnlySetting } from '../lib/promptGuardSettings'
 import { parseDraftNumber } from '../lib/numberInputDraft'
 import { parseAdvancedConfigDocument, patchAdvancedConfigDocument, readAdvancedConfigPath } from '../types'
@@ -271,10 +271,10 @@ type AdvancedProtectionConfig = {
 
 const promptGuardModes: PromptGuardMode[] = ['inherit', 'off', 'shadow', 'warn', 'enforce']
 const promptGuardAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow']
-// Auxiliary layers that may be explicitly set to warn/enforce. They count strict
-// rules only, use a higher default threshold and never create user strikes.
+// Auxiliary layers that may be explicitly set to warn/enforce (see
+// promptGuardLayerIsEnforceableAuxiliary). They count strict rules only, use a
+// higher default threshold and never create user strikes.
 const promptGuardEnforceableAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow', 'warn', 'enforce']
-const promptGuardEnforceableAuxiliaryLayers: PromptGuardLayer[] = ['tool_arguments', 'tool_output', 'system', 'developer']
 const promptGuardStrictOnlySettings: PromptGuardStrictOnlySetting[] = ['default', 'true', 'false']
 const promptGuardLayerThresholdMax = 1000
 const promptGuardProfiles: PromptGuardProfile[] = ['balanced', 'strict', 'research']
@@ -1188,7 +1188,8 @@ function AdvancedProtectionEditor({
             </div>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {promptGuardLayers.map((layer) => {
-                const enforceableAuxiliary = promptGuardEnforceableAuxiliaryLayers.includes(layer)
+                const enforceableAuxiliary = promptGuardLayerIsEnforceableAuxiliary(layer)
+                const showEnforcementOverrides = promptGuardLayerAcceptsEnforcementOverrides(layer)
                 const layerModeOptions = layer === 'current_user'
                   ? guardModeOptions
                   : enforceableAuxiliary ? guardEnforceableAuxiliaryModeOptions : guardAuxiliaryModeOptions
@@ -1218,24 +1219,28 @@ function AdvancedProtectionEditor({
                         <span>{t('promptFilter.guard.auxiliaryEnforceHint')}</span>
                       </p>
                     ) : null}
-                    <div className="grid grid-cols-2 gap-2">
-                      <CompactField label={t('promptFilter.guard.layerThreshold')} hint={t('promptFilter.guard.layerThresholdHint')}>
-                        <OptionalNumberInput
-                          value={layerConfig.threshold}
-                          min={1}
-                          max={promptGuardLayerThresholdMax}
-                          placeholder={t('promptFilter.guard.layerThresholdPlaceholder')}
-                          onValueChange={(next) => updateGuardLayerOverride(layer, 'threshold', next)}
-                        />
-                      </CompactField>
-                      <CompactField label={t('promptFilter.guard.layerStrictOnly')} hint={t('promptFilter.guard.layerStrictOnlyHint')}>
-                        <Select
-                          value={readPromptGuardStrictOnly(layerConfig.strict_only)}
-                          onValueChange={(next) => updateGuardLayerOverride(layer, 'strict_only', strictOnlySettingValue(next as PromptGuardStrictOnlySetting))}
-                          options={guardStrictOnlyOptions}
-                        />
-                      </CompactField>
-                    </div>
+                    {showEnforcementOverrides ? (
+                      <div className="grid grid-cols-2 gap-2">
+                        <CompactField label={t('promptFilter.guard.layerThreshold')} hint={t('promptFilter.guard.layerThresholdHint')}>
+                          <OptionalNumberInput
+                            value={layerConfig.threshold}
+                            min={1}
+                            max={promptGuardLayerThresholdMax}
+                            placeholder={t('promptFilter.guard.layerThresholdPlaceholder')}
+                            onValueChange={(next) => updateGuardLayerOverride(layer, 'threshold', next)}
+                          />
+                        </CompactField>
+                        <CompactField label={t('promptFilter.guard.layerStrictOnly')} hint={t('promptFilter.guard.layerStrictOnlyHint')}>
+                          <Select
+                            value={readPromptGuardStrictOnly(layerConfig.strict_only)}
+                            onValueChange={(next) => updateGuardLayerOverride(layer, 'strict_only', strictOnlySettingValue(next as PromptGuardStrictOnlySetting))}
+                            options={guardStrictOnlyOptions}
+                          />
+                        </CompactField>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] leading-[1.45] text-muted-foreground">{t('promptFilter.guard.auditOnlyLayerHint')}</p>
+                    )}
                   </div>
                 )
               })}

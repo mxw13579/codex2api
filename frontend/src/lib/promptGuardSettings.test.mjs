@@ -7,6 +7,8 @@ import {
   normalizePromptFilterOuterMode,
   normalizePromptGuardGlobalMode,
   optionalOverrideValue,
+  promptGuardLayerAcceptsEnforcementOverrides,
+  promptGuardLayerIsEnforceableAuxiliary,
   readOptionalPositiveInteger,
   readPromptGuardStrictOnly,
   resolvePromptGuardEffectiveState,
@@ -97,6 +99,22 @@ test('clearing an override sends null so the merged document drops the key', () 
   assert.equal(saved.enforcement.conversation_lock_ttl_hours, 168)
 })
 
+test('enforceable layers and override inputs match the backend', () => {
+  // security/promptfilter/profile.go guardAuxiliaryOriginEnforceable
+  for (const layer of ['tool_arguments', 'tool_output', 'system', 'developer', 'instructions']) {
+    assert.equal(promptGuardLayerIsEnforceableAuxiliary(layer), true, layer)
+    assert.equal(promptGuardLayerAcceptsEnforcementOverrides(layer), true, layer)
+  }
+  assert.equal(promptGuardLayerIsEnforceableAuxiliary('current_user'), false)
+  assert.equal(promptGuardLayerAcceptsEnforcementOverrides('current_user'), true)
+  // Audit-only layers never warn or block: no warn/enforce option, no threshold
+  // or strict_only input.
+  for (const layer of ['history', 'attachment_refs', 'session_context', 'attachment_content']) {
+    assert.equal(promptGuardLayerIsEnforceableAuxiliary(layer), false, layer)
+    assert.equal(promptGuardLayerAcceptsEnforcementOverrides(layer), false, layer)
+  }
+})
+
 test('Prompt Filter editor exposes v2 guard and conversation lock controls without default writes', () => {
   const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
   for (const fragment of [
@@ -131,7 +149,7 @@ test('v2 guard copy exists in every locale', () => {
   for (const name of ['zh', 'en', 'zh-TW']) {
     const locale = JSON.parse(readFileSync(new URL(`../locales/${name}.json`, import.meta.url), 'utf8'))
     const guard = locale.promptFilter.guard
-    for (const key of ['cyberOnlyEnforcement', 'cyberOnlyEnforcementHint', 'layerThreshold', 'layerThresholdHint', 'layerStrictOnly', 'layerStrictOnlyHint', 'auxiliaryEnforceHint']) {
+    for (const key of ['cyberOnlyEnforcement', 'cyberOnlyEnforcementHint', 'layerThreshold', 'layerThresholdHint', 'layerStrictOnly', 'layerStrictOnlyHint', 'auxiliaryEnforceHint', 'auditOnlyLayerHint']) {
       assert.equal(typeof guard[key], 'string', `${name}: promptFilter.guard.${key}`)
     }
     for (const option of ['default', 'true', 'false']) {

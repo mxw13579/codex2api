@@ -3659,7 +3659,7 @@
       "layersTitle": "请求来源层",
       "layersDescription": "当前用户 Prompt 是同步拦截和处罚证据；辅助来源默认只做影子审计。唯一例外是同一段工具输出中出现高置信复合操作指令时，可按全局模式警告或拦截当前请求，但永不计入用户处罚、封禁或终局证据。",
       "layerThreshold": "阈值",
-      "layerThresholdHint": "该层触发警告或拦截所需的分数。留空使用默认值且不写入配置：当前用户层沿用全局阈值；其他辅助层为 max(全局阈值, 100)；System / Developer 层为 150。",
+      "layerThresholdHint": "该层触发警告或拦截所需的分数。留空使用默认值且不写入配置：当前用户层沿用全局阈值；工具参数、工具输出层取全局阈值与 100 中较大者；System、Developer、Instructions 层取全局阈值与 150 中较大者。",
       "layerThresholdPlaceholder": "默认",
       "layerStrictOnly": "仅 Strict 规则",
       "layerStrictOnlyHint": "是否只统计 Strict 规则。选择「默认」时不写入配置：辅助层默认只统计 Strict 规则，当前用户层默认统计全部规则。",
@@ -3668,6 +3668,7 @@
         "true": "是",
         "false": "否"
       },
+      "auditOnlyLayerHint": "该层只做影子审计，不会警告或拦截，因此不提供阈值和仅 Strict 规则设置。",
       "auxiliaryEnforceHint": "该层内容通常来自应用或工具，不一定是用户本人输入。辅助层只统计 Strict 规则、默认阈值较高，命中后只拦截或警告当前请求，不计入用户处罚。",
       "performance": {
         "title": "审核性能与首字延迟",

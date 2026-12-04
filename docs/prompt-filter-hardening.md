@@ -111,3 +111,19 @@ Composite custom rules retain compatibility with the original `pattern` field:
   "exclude_patterns": ["(?i)awareness training only"]
 }
 ```
+
+## Guard source layers (prompt guard v2)
+
+`guard.layers` sets a mode per request source layer. The current user prompt (`current_user`) is the only layer that produces terminal and strike evidence.
+
+Five auxiliary layers may be explicitly set to `warn` or `enforce`: `tool_arguments`, `tool_output`, `system`, `developer` and `instructions` (the top-level `instructions` of `/v1/responses`). On these layers:
+
+- warn/enforce takes effect only when the layer itself is explicitly configured as `warn` or `enforce`; `inherit` and profile-supplied modes stay audit-only (off or shadow), and the global `guard.mode` still caps the result (global shadow never blocks);
+- only rules with `strict: true` that are not `signal_only` count, unless the layer sets `strict_only: false`;
+- the default block threshold is the larger of the global threshold and 100 for `tool_arguments` / `tool_output`, and the larger of the global threshold and 150 for `system` / `developer` / `instructions`; a layer `threshold` overrides it;
+- recognized official Codex CLI / Desktop and Claude Code template text is removed before scoring on `system`, `developer` and `instructions` (interpolated values such as cwd, dates and tag attribute values stay scored);
+- a block returns HTTP 400 with error code `prompt_context_blocked`, is never terminal or strike-eligible, and never writes a conversation lock, user cooldown or fingerprint cooldown.
+
+`history`, `attachment_refs`, `session_context` and `attachment_content` remain audit-only: `enforce` is stored as `shadow`, and `threshold` / `strict_only` have no effect there.
+
+Upgrade note: up to 1.0.31 every auxiliary layer resolved explicit `warn` / `enforce` to `shadow`, and an explicit `enforce` on `instructions` was normalized to `shadow` when the configuration was loaded. After the upgrade an explicit `warn` or `enforce` on the five layers above takes effect. Review stored configurations before upgrading; layers set to `shadow`, `off` or `inherit` behave as before.
