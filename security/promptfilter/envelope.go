@@ -256,10 +256,17 @@ func resolveEnvelopeSkippedOffOrigins(
 			globalMode = override
 		}
 	}
+	// The attachment parser reads the attachment_refs segments to fetch the
+	// attachment content it scans, so they are extracted whenever the parser is
+	// enabled, even when that layer itself is off.
+	keepAttachmentRefs := cfg.Advanced.Attachment.Enabled
 	var skipped GuardOriginSet
 	if globalMode == GuardModeOff {
 		// Legacy fallback only inspects current_user and continuation-linked history.
 		for _, origin := range envelopeSkippableAuxiliaryOrigins {
+			if origin == OriginAttachmentRefs && keepAttachmentRefs {
+				continue
+			}
 			skipped = skipped.With(origin)
 		}
 		return skipped
@@ -278,6 +285,9 @@ func resolveEnvelopeSkippedOffOrigins(
 		}
 	}
 	for _, origin := range envelopeSkippableAuxiliaryOrigins {
+		if origin == OriginAttachmentRefs && keepAttachmentRefs {
+			continue
+		}
 		if resolveGuardLayerMode(guard, profile, origin, globalMode) == GuardModeOff {
 			skipped = skipped.With(origin)
 		}

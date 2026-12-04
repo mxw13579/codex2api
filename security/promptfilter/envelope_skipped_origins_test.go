@@ -122,3 +122,59 @@ func TestEnvelopeSkippedOffOriginsRecordsOnlyPresentEvidenceLayers(t *testing.T)
 		})
 	}
 }
+
+// The attachment parser fetches attachment content from the attachment_refs
+// segments. With the parser enabled those references are extracted even when
+// the attachment_refs layer is off; with the parser disabled they are skipped.
+func TestEnvelopeKeepsAttachmentRefsWhenAttachmentParserEnabled(t *testing.T) {
+	layerConfig := func(globalMode string, parser bool) Config {
+		cfg := RecommendedConfig()
+		cfg.Enabled = true
+		cfg.Mode = ModeMonitor
+		cfg.Advanced.Guard.Mode = globalMode
+		cfg.Advanced.Guard.Layers.CurrentUser.Mode = GuardModeEnforce
+		cfg.Advanced.Guard.Layers.AttachmentRefs.Mode = GuardModeOff
+		cfg.Advanced.Guard.Layers.AttachmentContent.Mode = GuardModeShadow
+		cfg.Advanced.Attachment.Enabled = parser
+		cfg.Advanced.Attachment.BaseURL = "http://attachment-parser.invalid"
+		return NormalizeConfig(cfg)
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": "gpt-5.5",
+		"input": []any{
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "Please describe the attached synthetic diagram."},
+				map[string]any{"type": "input_file", "file_id": "file-synthetic-1"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name       string
+		cfg        Config
+		wantRefs   bool
+		wantMarked bool
+	}{
+		{"parser_enabled", layerConfig(GuardModeEnforce, true), true, false},
+		{"parser_disabled", layerConfig(GuardModeEnforce, false), false, true},
+		{"parser_enabled_global_off", layerConfig(GuardModeOff, true), true, false},
+		{"parser_disabled_global_off", layerConfig(GuardModeOff, false), false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			envelope := BuildEnvelopeWithModelsAndConfig(body, "/v1/responses", "gpt-5.5", "gpt-5.5", TransportHTTP, tc.cfg)
+			refs := envelope.SegmentsForOrigin(OriginAttachmentRefs)
+			if got := len(refs) == 1 && refs[0].Text == "file-synthetic-1"; got != tc.wantRefs {
+				t.Fatalf("attachment_refs segments = %+v, want extracted=%t", refs, tc.wantRefs)
+			}
+			if got := envelope.SkippedOffOrigins.Has(OriginAttachmentRefs); got != tc.wantMarked {
+				t.Fatalf("SkippedOffOrigins.Has(attachment_refs) = %t, want %t", got, tc.wantMarked)
+			}
+			if len(envelope.SegmentsForOrigin(OriginCurrentUser)) != 1 {
+				t.Fatalf("current_user segments = %+v, want 1", envelope.SegmentsForOrigin(OriginCurrentUser))
+			}
+		})
+	}
+}
