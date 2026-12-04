@@ -205,11 +205,16 @@ func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody
 func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter.Config, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
 	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
 	envelopeStartedAt := time.Now()
-	envelope := promptfilter.BuildEnvelopeWithModelsAndConfig(
+	envelope := promptfilter.BuildEnvelopeWithGuardContext(
 		rawBody,
 		endpoint,
 		requestedModel,
 		effectiveModel,
+		providerOverride,
+		providerOverrideSet,
+		trustedProfile,
+		profileOverride,
+		modeOverride,
 		transport,
 		cfg,
 	)

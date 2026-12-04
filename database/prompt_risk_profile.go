@@ -30,8 +30,9 @@ const (
 	PromptRiskLevelHigh     = "high"
 	PromptRiskLevelCritical = "critical"
 
-	promptRiskSourceLog      = "prompt_filter_log"
-	promptRiskSourceIncident = "prompt_policy_incident"
+	promptRiskSourceLog               = "prompt_filter_log"
+	promptRiskSourceLogBackfillCursor = "prompt_filter_log_cursor"
+	promptRiskSourceIncident          = "prompt_policy_incident"
 
 	promptRiskEventReviewCleared        = "review_cleared"
 	promptRiskEventLocalBlock           = "local_block"
@@ -737,12 +738,50 @@ const (
 	promptRiskBackfillBatchPause = 10 * time.Millisecond
 )
 
+func (db *DB) readPromptRiskLogBackfillCursor(ctx context.Context) (int64, error) {
+	var raw string
+	err := db.conn.QueryRowContext(ctx, `SELECT source_id FROM prompt_risk_event_sources WHERE source_type=$1 ORDER BY processed_at DESC LIMIT 1`, promptRiskSourceLogBackfillCursor).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	parsed, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil || parsed < 0 {
+		return 0, nil
+	}
+	return parsed, nil
+}
+
+func (db *DB) writePromptRiskLogBackfillCursor(ctx context.Context, cursor int64) error {
+	if cursor <= 0 {
+		return nil
+	}
+	return db.withSQLiteWriteLock(ctx, func() error {
+		tx, err := db.conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLogBackfillCursor); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO prompt_risk_event_sources(source_type, source_id) VALUES ($1,$2)`, promptRiskSourceLogBackfillCursor, strconv.FormatInt(cursor, 10)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
 // backfillPromptRiskLogs records risk signals for recent logs that have no
 // prompt_risk_event_sources entry. Logs without a risk signal never receive
-// one, so the scan walks the id range once with a keyset cursor instead of
-// re-querying the same unmarked rows. SQL pre-filters only mirror the early
-// rejections of promptRiskSignalForLog (non-local source, async shadow reason,
-// auxiliary origin); promptRiskSignalForLog stays the authoritative check.
+// one, so the scan walks the id range once with a keyset cursor and persists a
+// watermark row (source_type="prompt_filter_log_cursor") for rows older than
+// one minute so container restarts do not re-scan the full 30-day table.
+// SQL pre-filters only mirror the early rejections of promptRiskSignalForLog
+// (non-local source, async shadow reason, auxiliary origin);
+// promptRiskSignalForLog stays the authoritative check.
 func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) error {
 	var firstID sql.NullInt64
 	if err := db.conn.QueryRowContext(ctx, `SELECT MIN(id) FROM prompt_filter_logs WHERE created_at >= $1`, cutoff).Scan(&firstID); err != nil {
@@ -751,7 +790,16 @@ func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) erro
 	if !firstID.Valid {
 		return nil
 	}
+	savedCursor, err := db.readPromptRiskLogBackfillCursor(ctx)
+	if err != nil {
+		return err
+	}
 	cursor := firstID.Int64 - 1
+	if savedCursor > cursor {
+		cursor = savedCursor
+	}
+	safeWatermarkTime := time.Now().UTC().Add(-time.Minute)
+	safeCursor := savedCursor
 	for {
 		rows, err := db.conn.QueryContext(ctx, `SELECT l.id, l.created_at, COALESCE(l.source,''), COALESCE(l.endpoint,''), COALESCE(l.model,''),
 			COALESCE(l.action,''), COALESCE(l.score,0), COALESCE(l.audit_score,0), COALESCE(l.reason_code,''), COALESCE(l.primary_origin,''),
@@ -796,6 +844,9 @@ func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) erro
 				rows.Close()
 				return err
 			}
+			if !item.CreatedAt.After(safeWatermarkTime) && item.ID > safeCursor {
+				safeCursor = item.ID
+			}
 			if signal, ok := promptRiskSignalForLog(item); ok {
 				signals = append(signals, signal)
 			}
@@ -820,7 +871,26 @@ func (db *DB) backfillPromptRiskLogs(ctx context.Context, cutoff time.Time) erro
 				return err
 			}
 		}
+		if safeCursor > savedCursor {
+			if err := db.writePromptRiskLogBackfillCursor(ctx, safeCursor); err != nil {
+				return err
+			}
+			savedCursor = safeCursor
+		}
 		if scanned < promptRiskBackfillBatchSize {
+			var maxSafeID sql.NullInt64
+			if err := db.conn.QueryRowContext(ctx, `SELECT MAX(id) FROM prompt_filter_logs WHERE id > $1 AND created_at >= $2 AND created_at <= $3`,
+				cursor, cutoff, safeWatermarkTime).Scan(&maxSafeID); err != nil {
+				return err
+			}
+			if maxSafeID.Valid && maxSafeID.Int64 > safeCursor {
+				safeCursor = maxSafeID.Int64
+			}
+			if safeCursor > savedCursor {
+				if err := db.writePromptRiskLogBackfillCursor(ctx, safeCursor); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		select {

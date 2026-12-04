@@ -243,6 +243,8 @@ test('Prompt Filter consolidates advanced controls and tests all configured revi
 	  assert.ok(reviewPanel >= 0, 'missing model review panel')
 	  assert.ok(reviewTemplates >= 0, 'missing review request templates')
 	  assert.ok(expertPanel >= 0, 'missing expert settings panel')
+	  assert.ok(source.indexOf('exact_segment_cache_entries', expertPanel) > expertPanel, 'missing segment cache entries input in expert settings')
+	  assert.ok(source.indexOf('exact_segment_cache_ttl_seconds', expertPanel) > expertPanel, 'missing segment cache TTL input in expert settings')
 	  assert.ok(reviewTemplates > reviewPanel && reviewTemplates < expertPanel, 'review request templates must stay inside the model review section')
 })
 

@@ -1610,14 +1610,14 @@ func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilt
 	}
 	var identity promptConversationLockIdentity
 	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody); verified {
-		if _, ok := verifiedPromptUserCooldownIdentity(c, policyContext); !ok {
-			return nil, false
-		}
-		conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext)
+		userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
 		if !ok {
 			return nil, false
 		}
-		identity = conversationIdentity
+		identity = userIdentity
+		if conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext); ok {
+			identity = conversationIdentity
+		}
 	} else if fallback, ok := promptConversationLockFallbackIdentity(c); ok {
 		identity = fallback
 	} else {
@@ -1661,7 +1661,7 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	}
 	runtime := h.promptConversationLocks()
 	ctx := context.WithoutCancel(c.Request.Context())
-	if exactConversation && policy.TriggerCount > 1 &&
+	if policy.TriggerCount > 1 &&
 		runtime.recordConversationHit(ctx, h.cache, identity.LockKey, metadata.DecisionID, policy) < policy.TriggerCount {
 		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, metadata.DecisionID, metadata.RequestID)
 		return false

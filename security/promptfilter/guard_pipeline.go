@@ -345,6 +345,7 @@ func (p *Pipeline) EvaluateDeferred(ctx context.Context, audit DeferredAudit) De
 	}
 	audit.request.Envelope = audit.envelope
 	decision := p.evaluateResolved(ctx, audit.request, audit.detectionContext)
+	decision.SyncInspectedOrigins = synchronouslyInspectedOrigins(audit.envelope, audit.detectionContext)
 	decision.Truncated = audit.envelope.Truncated
 	decision.CurrentUserTruncated = audit.envelope.CurrentUserTruncated
 	decision.AuxiliaryTruncated = audit.envelope.AuxiliaryTruncated

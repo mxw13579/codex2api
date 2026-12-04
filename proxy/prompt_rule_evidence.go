@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -42,6 +43,11 @@ type promptRuleLearningEvidence struct {
 	// evaluation actually scanned (Decision.SyncInspectedOrigins). It lives only
 	// in this in-memory snapshot and is never persisted.
 	SyncInspectedOrigins promptfilter.GuardOriginSet
+	// DeferredAudit holds the shadow-only auxiliary audit snapshot when
+	// AsyncShadowAuxiliaryEnabled moved auxiliary segments off the synchronous
+	// path. Only evaluated on the rare upstream-CYB error path so shadow tool
+	// rounds report truthful local_detected / confirmed_miss comparisons.
+	DeferredAudit *promptfilter.DeferredAudit
 }
 
 const (
@@ -133,6 +139,11 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 	if evaluation.Envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		provider = string(evaluation.Envelope.ModelFamily)
 	}
+	var deferredAudit *promptfilter.DeferredAudit
+	if audit, ok := evaluation.Decision.DeferredAudit(); ok {
+		auditCopy := audit
+		deferredAudit = &auditCopy
+	}
 	c.Set(promptRuleLearningEvidenceContextKey, promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationCompleted,
 		Text:            text,
@@ -159,6 +170,7 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 		Envelope:        evaluation.Envelope,
 
 		SyncInspectedOrigins: evaluation.Decision.SyncInspectedOrigins,
+		DeferredAudit:        deferredAudit,
 	})
 }
 
@@ -169,6 +181,7 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	requestCorrelationID := ensurePromptPolicyRequestCorrelationID(c)
 	incidentID := uuid.NewString()
 	captured, available := h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
+	captured = resolvePromptPolicyDeferredEvidence(promptGuardRequestContext(c), captured, available)
 	if endpoint == "" {
 		endpoint = captured.Endpoint
 	}
@@ -329,6 +342,51 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	return incidentID, accepted
 }
 
+// resolvePromptPolicyDeferredEvidence evaluates deferred shadow auxiliary
+// segments on the rare upstream-CYB error path when the request carried no
+// current-user prompt. This keeps async shadow mode off the latency-sensitive
+// hot path while producing truthful local_detected / confirmed_miss comparisons
+// for pure tool turns instead of mislabeling them evidence_unavailable.
+func resolvePromptPolicyDeferredEvidence(ctx context.Context, captured promptRuleLearningEvidence, promptAvailable bool) promptRuleLearningEvidence {
+	if captured.EvaluationState != database.PromptPolicyEvaluationCompleted || promptAvailable || captured.DeferredAudit == nil {
+		return captured
+	}
+	deferred := defaultPromptGuardPipeline.EvaluateDeferred(ctx, *captured.DeferredAudit)
+	captured.DeferredAudit = nil
+	captured.SyncInspectedOrigins |= deferred.SyncInspectedOrigins
+	if deferred.AuditScore > captured.AuditScore {
+		captured.AuditScore = deferred.AuditScore
+	}
+	if deferred.AuditRawScore > captured.AuditRawScore {
+		captured.AuditRawScore = deferred.AuditRawScore
+	}
+	deferredMatches := deferred.LegacyVerdict().Matched
+	if len(deferredMatches) > 0 {
+		seen := make(map[string]struct{}, len(captured.Matches)+len(deferredMatches))
+		for _, match := range captured.Matches {
+			seen[match.Name+"\x00"+match.Category] = struct{}{}
+		}
+		for _, match := range deferredMatches {
+			key := match.Name + "\x00" + match.Category
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			captured.Matches = append(captured.Matches, match)
+		}
+	}
+	if captured.PrimaryOrigin == "" && deferred.PrimaryOrigin != "" {
+		captured.PrimaryOrigin = string(deferred.PrimaryOrigin)
+	}
+	if captured.ReasonCode == "" && deferred.ReasonCode != "" {
+		captured.ReasonCode = deferred.ReasonCode
+		if captured.Reason == "" {
+			captured.Reason = deferred.Reason
+		}
+	}
+	return captured
+}
+
 func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvailable bool) string {
 	if captured.EvaluationState == database.PromptPolicyEvaluationLegacyUnknown {
 		return database.PromptPolicyComparisonLegacyUnknown
@@ -453,7 +511,30 @@ func promptPolicyAuxiliaryFingerprintText(envelope promptfilter.RequestEnvelope)
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
 	if raw, exists := c.Get(promptRuleLearningEvidenceContextKey); exists {
 		if captured, ok := raw.(promptRuleLearningEvidence); ok {
-			return captured, strings.TrimSpace(captured.Text) != ""
+			available := strings.TrimSpace(captured.Text) != ""
+			// On the hot path, off-mode auxiliary layers are skipped during envelope
+			// extraction. When an upstream CYB (or cooldown fingerprint check) lands
+			// on a turn without current-user text, re-extract from raw_body so
+			// auxiliary tool/history fingerprints and learning context stay intact.
+			if !available && captured.Envelope.SkippedOffOrigins != 0 && h != nil && h.store != nil {
+				body := ingressRequestBody(c, nil)
+				if len(body) == 0 {
+					if rawBody, hasRaw := c.Get("raw_body"); hasRaw {
+						body, _ = rawBody.([]byte)
+					}
+				}
+				if len(body) > 0 {
+					cfg := h.promptFilterConfigForRequest(c)
+					transport := captured.Envelope.Transport
+					if transport == "" {
+						transport = promptfilter.TransportHTTP
+					}
+					captured.Envelope = promptfilter.BuildEnvelopeWithModelsAndPerformance(
+						body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
+					)
+				}
+			}
+			return captured, available
 		}
 	}
 	return h.capturePromptRuleLearningEvidenceOnUpstreamFailure(c, endpoint, model)
@@ -473,9 +554,13 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 	if h == nil || h.store == nil || c == nil {
 		return fallback, false
 	}
-	raw, exists := c.Get("raw_body")
-	body, ok := raw.([]byte)
-	if !exists || !ok || len(body) == 0 {
+	body := ingressRequestBody(c, nil)
+	if len(body) == 0 {
+		if raw, exists := c.Get("raw_body"); exists {
+			body, _ = raw.([]byte)
+		}
+	}
+	if len(body) == 0 {
 		return fallback, false
 	}
 	cfg := h.promptFilterConfigForRequest(c)

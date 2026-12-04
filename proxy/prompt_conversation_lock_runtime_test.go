@@ -933,3 +933,38 @@ func TestConversationLockPersistenceFailureKeepsLockEnforced(t *testing.T) {
 		t.Fatalf("lock was lost after a failed table write: %q", code)
 	}
 }
+
+func TestConversationLockTriggerCountAppliesToVerifiedUserWithoutSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler, _ := newPromptConversationLockTestHandler(t)
+	setPromptLockConfig(handler, func(cfg *promptfilter.Config) {
+		cfg.Advanced.Enforcement.ConversationLockTriggerCount = 2
+	})
+	first := promptRequestBody(t, "synthetic sessionless risky prompt one")
+	second := promptRequestBody(t, "synthetic sessionless risky prompt two")
+	benign := promptRequestBody(t, "please summarize the synthetic release notes")
+
+	// First CYB without a session fingerprint cools only the exact prompt
+	// fingerprint; it must not immediately lock out the entire user.
+	metadata := promptLockSignedCYB(t, handler, "tc2-nosess-1", "", first)
+	if metadata.ConversationLocked {
+		t.Fatal("first CYB without session locked conversation with trigger count 2")
+	}
+
+	replay, replayRecorder := promptLockSigned(t, "tc2-nosess-replay", "", first)
+	if code := promptLockInspect(t, handler, replay, replayRecorder, first); code != promptFingerprintReplayReasonCode {
+		t.Fatalf("replayed sessionless prompt code = %q, want %q", code, promptFingerprintReplayReasonCode)
+	}
+	benignCtx, benignRecorder := promptLockSigned(t, "tc2-nosess-benign", "", benign)
+	if code := promptLockInspect(t, handler, benignCtx, benignRecorder, benign); code != "" {
+		t.Fatalf("benign sessionless prompt was unexpectedly blocked after 1st CYB: %q", code)
+	}
+
+	// Second distinct CYB within the window reaches TriggerCount=2 and activates
+	// the user-level cooldown.
+	promptLockSignedCYB(t, handler, "tc2-nosess-2", "", second)
+	afterSecond, afterSecondRecorder := promptLockSigned(t, "tc2-nosess-after2", "", benign)
+	if code := promptLockInspect(t, handler, afterSecond, afterSecondRecorder, benign); code != promptUserCyberCooldownReasonCode {
+		t.Fatalf("after 2nd CYB code = %q, want %q", code, promptUserCyberCooldownReasonCode)
+	}
+}

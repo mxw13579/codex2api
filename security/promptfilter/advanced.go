@@ -106,11 +106,14 @@ const (
 	MaxGuardScanOverlapBytes         = 8 * 1024
 	DefaultGuardScanChunkBytes       = 16 * 1024
 	DefaultGuardScanOverlapBytes     = 8 * 1024
-	RecommendedGuardMaxSegments      = 64
-	RecommendedGuardCurrentUserBytes = 128 * 1024
-	RecommendedGuardAuxiliaryBytes   = 32 * 1024
-	RecommendedGuardScanChunkBytes   = 8 * 1024
-	RecommendedGuardScanOverlapBytes = 512
+	RecommendedGuardMaxSegments             = 64
+	RecommendedGuardCurrentUserBytes        = 128 * 1024
+	RecommendedGuardAuxiliaryBytes          = 32 * 1024
+	RecommendedGuardScanChunkBytes          = 8 * 1024
+	RecommendedGuardScanOverlapBytes        = 512
+	RecommendedGuardSegmentCacheEntries     = 32768
+	RecommendedGuardSegmentCacheTTLSeconds  = 1800
+	MaxGuardSegmentCacheEntries             = 131072
 )
 
 type GuardLayerConfig struct {
@@ -1327,8 +1330,8 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 	}
 	if cfg.Performance.ExactSegmentCacheEntries <= 0 {
 		cfg.Performance.ExactSegmentCacheEntries = d.Performance.ExactSegmentCacheEntries
-	} else if cfg.Performance.ExactSegmentCacheEntries > 32768 {
-		cfg.Performance.ExactSegmentCacheEntries = 32768
+	} else if cfg.Performance.ExactSegmentCacheEntries > MaxGuardSegmentCacheEntries {
+		cfg.Performance.ExactSegmentCacheEntries = MaxGuardSegmentCacheEntries
 	}
 	if cfg.Performance.ExactSegmentCacheTTLSeconds <= 0 {
 		cfg.Performance.ExactSegmentCacheTTLSeconds = d.Performance.ExactSegmentCacheTTLSeconds

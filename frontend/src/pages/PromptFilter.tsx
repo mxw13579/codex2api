@@ -3183,6 +3183,25 @@ function OverviewView({
     }
     setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
   }
+  const expertSegmentCacheEntries = readOptionalPositiveInteger(
+    readAdvancedConfigPath(advancedDocument.value ?? {}, ['guard', 'performance', 'exact_segment_cache_entries']),
+  )
+  const expertSegmentCacheTtlSeconds = readOptionalPositiveInteger(
+    readAdvancedConfigPath(advancedDocument.value ?? {}, ['guard', 'performance', 'exact_segment_cache_ttl_seconds']),
+  )
+  const updateExpertSegmentCache = (
+    key: 'exact_segment_cache_entries' | 'exact_segment_cache_ttl_seconds',
+    next: number | undefined,
+  ) => {
+    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [
+      { path: ['guard', 'performance', key], value: optionalOverrideValue(next) },
+    ])
+    if (!patched.ok) {
+      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
+      return
+    }
+    setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
+  }
   const updateReviewAdapter = <K extends keyof ReviewAdapterFormConfig>(key: K, value: ReviewAdapterFormConfig[K]) => {
     const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['review_adapter', key], value }])
     if (!patched.ok) {
@@ -3406,6 +3425,9 @@ function OverviewView({
   const applyRecommendedProtection = () => {
     setForm((current) => {
       const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, [
+        { path: ['guard', 'performance', 'exact_segment_cache_enabled'], value: true },
+        { path: ['guard', 'performance', 'exact_segment_cache_entries'], value: 32768 },
+        { path: ['guard', 'performance', 'exact_segment_cache_ttl_seconds'], value: 1800 },
         { path: ['adaptive_review', 'enabled'], value: true },
         { path: ['adaptive_review', 'min_clean_reviews'], value: 3 },
         { path: ['adaptive_review', 'min_observation_hours'], value: 1 },
@@ -3921,6 +3943,24 @@ function OverviewView({
                     <Field label={t('promptFilter.strictTerminal')} hint={t('promptFilter.strictTerminalHint')}><Select value={form.prompt_filter_strict_terminal_enabled ? 'true' : 'false'} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_strict_terminal_enabled: value === 'true' }))} options={booleanOptions} /></Field>
                     <Field label={t('promptFilter.logMatches')}><Select value={form.prompt_filter_log_matches ? 'true' : 'false'} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_log_matches: value === 'true' }))} options={booleanOptions} /></Field>
                     <Field label={t('promptFilter.maxTextLength')}><DraftNumberInput min={1024} max={262144} value={form.prompt_filter_max_text_length} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_max_text_length: value }))} /></Field>
+                    <Field label={t('promptFilter.guard.segmentCacheEntries')} hint={t('promptFilter.guard.segmentCacheEntriesHint')}>
+                      <OptionalNumberInput
+                        value={expertSegmentCacheEntries}
+                        min={64}
+                        max={131072}
+                        placeholder="32768"
+                        onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_entries', next)}
+                      />
+                    </Field>
+                    <Field label={t('promptFilter.guard.segmentCacheTtlSeconds')} hint={t('promptFilter.guard.segmentCacheTtlSecondsHint')}>
+                      <OptionalNumberInput
+                        value={expertSegmentCacheTtlSeconds}
+                        min={10}
+                        max={86400}
+                        placeholder="1800"
+                        onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_ttl_seconds', next)}
+                      />
+                    </Field>
                   </div>
                   <Field label={t('promptFilter.sensitiveWords')}><Textarea rows={5} value={form.prompt_filter_sensitive_words} placeholder={t('promptFilter.sensitiveWordsPlaceholder')} onChange={(event) => setForm((current) => ({ ...current, prompt_filter_sensitive_words: event.target.value }))} /><span className="block text-xs leading-5 text-muted-foreground">{t('promptFilter.sensitiveWordsHint')}</span></Field>
                   <AdvancedProtectionEditor value={form.prompt_filter_advanced_config} onChange={(value) => setForm((current) => ({ ...current, prompt_filter_advanced_config: value }))} />

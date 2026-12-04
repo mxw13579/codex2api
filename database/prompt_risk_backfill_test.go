@@ -190,3 +190,52 @@ func TestPromptRiskBackfillWithoutRecentLogs(t *testing.T) {
 		t.Fatalf("risk source rows = %d, want 0", got)
 	}
 }
+
+func TestPromptRiskBackfillPersistsCursorAcrossRuns(t *testing.T) {
+	db := newPromptRetentionTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	oldEnough := now.Add(-10 * time.Minute)
+	ids := insertPromptRiskBackfillLogs(t, db, promptRiskBackfillNoSignalRows(2*promptRiskBackfillBatchSize+50, oldEnough))
+	maxInitialID := ids[len(ids)-1]
+
+	if err := db.backfillPromptRiskLogs(ctx, now.Add(-30*24*time.Hour)); err != nil {
+		t.Fatalf("first backfill: %v", err)
+	}
+	if got := db.mustCount(t, `SELECT COUNT(*) FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLog); got != 0 {
+		t.Fatalf("signal-less log source rows = %d, want 0", got)
+	}
+	if got := db.mustCount(t, `SELECT COUNT(*) FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLogBackfillCursor); got != 1 {
+		t.Fatalf("backfill cursor row count = %d, want 1", got)
+	}
+	cursor, err := db.readPromptRiskLogBackfillCursor(ctx)
+	if err != nil {
+		t.Fatalf("readPromptRiskLogBackfillCursor: %v", err)
+	}
+	if cursor != maxInitialID {
+		t.Fatalf("persisted cursor = %d, want %d", cursor, maxInitialID)
+	}
+
+	// Insert a later signal log and verify the second run advances the cursor
+	// without duplicating the cursor row or missing the new signal.
+	laterSignal := insertPromptRiskBackfillLogs(t, db, []promptRiskBackfillLogRow{{
+		createdAt: now.Add(-5 * time.Minute), source: "local_filter", action: "block", reasonCode: "terminal_policy_match",
+		primaryOrigin: "current_user", matched: `[{"name":"w1_rule","category":"malware","weight":100}]`, strikeEligible: true, apiKeyID: 7,
+	}})
+	if err := db.backfillPromptRiskLogs(ctx, now.Add(-30*24*time.Hour)); err != nil {
+		t.Fatalf("second backfill: %v", err)
+	}
+	if got := db.mustCount(t, `SELECT COUNT(*) FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLog); got != 1 {
+		t.Fatalf("log source rows after second run = %d, want 1", got)
+	}
+	if got := db.mustCount(t, `SELECT COUNT(*) FROM prompt_risk_event_sources WHERE source_type=$1`, promptRiskSourceLogBackfillCursor); got != 1 {
+		t.Fatalf("cursor row count after second run = %d, want 1", got)
+	}
+	cursorAfter, err := db.readPromptRiskLogBackfillCursor(ctx)
+	if err != nil {
+		t.Fatalf("readPromptRiskLogBackfillCursor after second run: %v", err)
+	}
+	if cursorAfter != laterSignal[0] {
+		t.Fatalf("persisted cursor after second run = %d, want %d", cursorAfter, laterSignal[0])
+	}
+}
