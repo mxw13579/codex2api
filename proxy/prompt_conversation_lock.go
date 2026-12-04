@@ -1337,9 +1337,10 @@ func (r *promptConversationLockRuntime) refresh(ctx context.Context, tc cache.To
 }
 
 // release drops entries an administrator unlocked through this process's
-// database handle (or that the table expired). The admin handler already
-// deletes the lock keys from the shared cache; the derived user-cooldown and
-// trigger-window keys are only known here.
+// database handle (or that the table expired). The admin handler deletes the
+// lock keys and, through ReleasePromptConversationSharedState, the derived
+// user-cooldown and trigger-window keys from the shared cache itself; this
+// listener repeats those shared deletes (idempotent) and clears process memory.
 func (r *promptConversationLockRuntime) release(tc cache.TokenCache, release database.PromptConversationLockRelease) {
 	deletes := make([]string, 0, len(release.LockKeys)*2+1)
 	released := make(map[string]struct{}, len(release.LockKeys))
@@ -1367,6 +1368,58 @@ func (r *promptConversationLockRuntime) release(tc cache.TokenCache, release dat
 	}
 	r.mu.Unlock()
 	r.deleteShared(tc, deletes...)
+}
+
+// ReleasePromptConversationSharedState deletes, directly from the shared cache,
+// the entries derived from released locks that only the relay knows how to
+// name: the trigger-window key (h:<lock key>) of every released lock and the
+// user-cooldown key (u:<user key>) — for a user-scope release always, for a
+// conversation-scope release only when the cached cooldown was created by one
+// of the released locks (unlocked carries those lock rows). The admin unlock
+// handler calls it after the table update, so an unlock reaches the other
+// blue/green slot even when this process never built its lock runtime, whose
+// release listener otherwise performs the same deletes. The lock keys
+// themselves are deleted by the caller.
+func ReleasePromptConversationSharedState(ctx context.Context, tc cache.TokenCache, release database.PromptConversationLockRelease, unlocked ...*database.PromptConversationLock) {
+	if tc == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	released := make(map[string]struct{}, len(release.LockKeys))
+	deletes := make([]string, 0, len(release.LockKeys)+1+len(unlocked))
+	for _, key := range release.LockKeys {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		released[key] = struct{}{}
+		deletes = append(deletes, promptConversationLockHitsKeyPrefix+key)
+	}
+	if platform, userID := strings.ToLower(strings.TrimSpace(release.Platform)), strings.TrimSpace(release.NewAPIUserID); platform != "" && userID != "" {
+		deletes = append(deletes, promptConversationLockUserKeyPrefix+promptUserCooldownLockKey(platform, userID))
+	}
+	for _, item := range unlocked {
+		if !promptConversationLockIndexesUser(item) {
+			continue
+		}
+		userKey := promptConversationLockUserKeyPrefix + promptUserCooldownLockKey(item.Platform, item.NewAPIUserID)
+		raw, found, err := tc.GetRuntime(ctx, database.PromptConversationLockCacheNamespace, userKey)
+		if err != nil || !found {
+			continue
+		}
+		var cached database.PromptConversationLock
+		if json.Unmarshal(raw, &cached) != nil {
+			continue
+		}
+		if _, ok := released[strings.ToLower(strings.TrimSpace(cached.LockKey))]; ok {
+			deletes = append(deletes, userKey)
+		}
+	}
+	for _, key := range deletes {
+		_ = tc.DeleteRuntime(ctx, database.PromptConversationLockCacheNamespace, key)
+	}
 }
 
 func (r *promptConversationLockRuntime) maybeSweep(policy promptfilter.ConversationLockPolicy) {

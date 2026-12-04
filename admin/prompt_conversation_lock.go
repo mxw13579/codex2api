@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -67,6 +68,12 @@ func (h *Handler) UnlockPromptConversation(c *gin.Context) {
 			for _, key := range keys {
 				_ = h.cache.DeleteRuntime(ctx, database.PromptConversationLockCacheNamespace, key)
 			}
+			// The derived user-cooldown and trigger-window keys are deleted here
+			// too, not only by the relay's release listener, which exists only
+			// once this process has built its lock runtime.
+			proxy.ReleasePromptConversationSharedState(ctx, h.cache, database.PromptConversationLockRelease{
+				LockKeys: keys, Platform: current.Platform, NewAPIUserID: current.NewAPIUserID,
+			})
 		}
 		item, err := h.db.GetPromptConversationLock(ctx, lockKey)
 		if err != nil {
@@ -87,6 +94,7 @@ func (h *Handler) UnlockPromptConversation(c *gin.Context) {
 	}
 	if h.cache != nil {
 		_ = h.cache.DeleteRuntime(ctx, database.PromptConversationLockCacheNamespace, lockKey)
+		proxy.ReleasePromptConversationSharedState(ctx, h.cache, database.PromptConversationLockRelease{LockKeys: []string{lockKey}}, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"lock": item, "scope": request.Scope, "unlocked_count": 1})
 }
