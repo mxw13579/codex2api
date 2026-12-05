@@ -1256,6 +1256,15 @@ func normalizeReplayableCachedFunctionCall(raw json.RawMessage) (json.RawMessage
 }
 
 func stripResponseItemID(raw json.RawMessage) (json.RawMessage, bool) {
+	// The decode/delete/encode path below changes raw only for a valid JSON
+	// object with a top-level key that decodes to exactly "id". gjson finds
+	// every such key: it decodes escaped keys before comparing, stops at the
+	// first of several duplicates, and reports an explicit null as present.
+	// Whatever gjson misses was returned unchanged before as well; whatever
+	// it finds still takes the original path.
+	if !gjson.GetBytes(raw, "id").Exists() {
+		return raw, true
+	}
 	var item map[string]any
 	if err := json.Unmarshal(raw, &item); err != nil || item == nil {
 		return raw, true
