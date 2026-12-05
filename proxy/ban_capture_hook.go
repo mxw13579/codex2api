@@ -119,11 +119,13 @@ func withBanCaptureWSState(ctx context.Context) (context.Context, *banCaptureWSO
 // wsBody is retained without copying until the background worker has turned
 // it into the record, so callers must not modify it afterwards. The only
 // caller, wsrelay's ExecuteRequestViaWebsocket, satisfies this: its wsBody
-// starts as a private bytes.Clone in prepareWebsocketBody, every later rewrite
-// goes through sjson/jsonbody (which return new slices or the input
-// unchanged), after this call it is only read (gjson lookups and gorilla's
-// client WriteMessage, which copies into its own masked write buffer), and it
-// is not stored anywhere once the executor returns.
+// comes from prepareWebsocketBody, which never returns the caller's request
+// body (its rewrites go through sjson/jsonbody, which return newly allocated
+// slices or the input unchanged, and when none of them changed anything it
+// returns a private bytes.Clone); every later rewrite goes through
+// sjson/jsonbody on that private slice; after this call it is only read (gjson
+// lookups and gorilla's client WriteMessage, which copies into its own masked
+// write buffer), and it is not stored anywhere once the executor returns.
 func RecordCodexWebsocketOutboundCapture(ctx context.Context, wsURL string, headers http.Header, wsBody []byte) {
 	if ctx == nil {
 		return

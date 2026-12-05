@@ -35,16 +35,28 @@ const fieldsIndexThreshold = 16
 // per-path gjson lookup). Results alias body: read them only while that body is
 // in use and copy (String or strings.Clone) anything that must outlive it.
 //
+// Each snapshot also remembers jsondepth.ValidBytes(body), which it needs
+// anyway; Valid answers from it, so other validity checks on the same body
+// version do not scan it again. Seed hands over a validity result that was
+// already computed for one exact body slice.
+//
 // The zero value is ready to use; a nil *Fields performs plain gjson lookups.
 // Fields is safe for concurrent use.
 type Fields struct {
 	mu    sync.Mutex
 	slots [fieldsSlots]fieldsSnapshot
 	next  int
+	// seedBody/seedValid hold one pending Seed: the next snapshot built for
+	// exactly this slice takes seedValid instead of scanning, which also
+	// consumes the seed. Release drops it.
+	seedBody  []byte
+	seedValid bool
 }
 
 type fieldsSnapshot struct {
 	body []byte
+	// valid is jsondepth.ValidBytes(body).
+	valid bool
 	// object reports a valid JSON object. Only then are member results known to
 	// equal per-path gjson lookups; otherwise every lookup falls back.
 	object  bool
@@ -118,6 +130,46 @@ func (f *Fields) ValidObject(body []byte) bool {
 	return f.snapshotLocked(body).object
 }
 
+// Valid reports jsondepth.ValidBytes(body), answered from the snapshot of this
+// body version (built, and so scanned, on first use like lookups). A nil Fields
+// calls jsondepth.ValidBytes. Unlike ValidObject, any valid JSON value counts,
+// not only objects.
+func (f *Fields) Valid(body []byte) bool {
+	if f == nil || len(body) == 0 {
+		return jsondepth.ValidBytes(body)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshotLocked(body).valid
+}
+
+// Seed records that valid == jsondepth.ValidBytes(body) was already computed for
+// this exact slice (for example by the request entry's single depth-and-validity
+// scan). The next snapshot built for the same slice (same first byte address and
+// length) uses it instead of scanning again. A body with equal content in any
+// other slice is not covered and is scanned as usual. A slice that already has
+// a snapshot is not seeded. The seed is used at most once; Release drops an
+// unused one, and a later Seed of another slice replaces it.
+//
+// Taking identity for content relies on bodies never being modified in place,
+// the same rule every snapshot depends on (see Fields). The caller must pass
+// the result for these very bytes under the current depth limit.
+func (f *Fields) Seed(body []byte, valid bool) {
+	if f == nil || len(body) == 0 {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.slots {
+		if snap := &f.slots[i]; snap.body != nil && sameSlice(snap.body, body) {
+			// Already scanned; nothing left for the seed to save.
+			return
+		}
+	}
+	f.seedBody = body
+	f.seedValid = valid
+}
+
 // String returns gjson.GetBytes(body, path).String() as a copy that never
 // aliases body, so it may be retained after body changes.
 func (f *Fields) String(body []byte, path string) string {
@@ -142,6 +194,8 @@ func (f *Fields) Release() {
 		f.slots[i].clear()
 	}
 	f.next = 0
+	f.seedBody = nil
+	f.seedValid = false
 }
 
 func (f *Fields) snapshotLocked(body []byte) *fieldsSnapshot {
@@ -152,8 +206,21 @@ func (f *Fields) snapshotLocked(body []byte) *fieldsSnapshot {
 	}
 	snap := &f.slots[f.next]
 	f.next = (f.next + 1) % fieldsSlots
-	snap.reset(body)
+	valid, seeded := f.takeSeedLocked(body)
+	snap.reset(body, valid, seeded)
 	return snap
+}
+
+// takeSeedLocked returns and consumes the pending seed when it was made for
+// exactly this slice.
+func (f *Fields) takeSeedLocked(body []byte) (valid, ok bool) {
+	if f.seedBody == nil || !sameSlice(f.seedBody, body) {
+		return false, false
+	}
+	valid = f.seedValid
+	f.seedBody = nil
+	f.seedValid = false
+	return valid, true
 }
 
 // clear drops the remembered body and every result aliasing it, keeping the
@@ -163,12 +230,18 @@ func (s *fieldsSnapshot) clear() {
 	*s = fieldsSnapshot{members: s.members[:0]}
 }
 
-func (s *fieldsSnapshot) reset(body []byte) {
+// reset builds the snapshot of body. When seeded, valid already holds
+// jsondepth.ValidBytes(body) (see Seed); otherwise reset computes it.
+func (s *fieldsSnapshot) reset(body []byte, valid, seeded bool) {
 	s.clear()
 	s.body = body
+	if !seeded {
+		valid = jsondepth.ValidBytes(body)
+	}
+	s.valid = valid
 	// ForEach uses gjson's permissive parser. Only for valid JSON is every
 	// member it reports the member gjson.Get would find for the same name.
-	if !jsondepth.ValidBytes(body) {
+	if !valid {
 		return
 	}
 	root := View(body)

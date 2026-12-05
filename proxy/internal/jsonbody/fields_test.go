@@ -52,6 +52,10 @@ var fieldsTestBodies = []string{
 	`{"model":nul}`,
 	`{"model":NaN,"x":1}`,
 	`{"model":"m","input":[` + strings.Repeat(`{"type":"message","content":"x"},`, 50) + `{"type":"message"}],"service_tier":"priority"}`,
+	// Passes the HTTP entry's depth check, yet gjson.GetBytes finds no
+	// service_tier while ForEach would report service_tier=priority.
+	`{"model":"gpt-5.5","input":"hi"} "service_tier":"priority"`,
+	`{"model":"gpt-5.5","input":[{"type":"message"}]}, "service_tier":"priority","model":"other"`,
 }
 
 var fieldsTestPaths = []string{

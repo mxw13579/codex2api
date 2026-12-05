@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/codex2api/internal/jsondepth"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 
@@ -16,8 +15,13 @@ import (
 // item-count guard. Reject case variants too: gjson is case-sensitive whereas
 // encoding/json matches struct fields case-insensitively. Both parsers must
 // agree on the single canonical field before it is counted or decoded.
+//
+// Validity comes from the request's body snapshot (the same scan its lookups
+// use, or the entry's seeded result); without one it is jsondepth.ValidBytes.
+// Not ValidObject: a nil snapshot cache reports false there, and direct
+// callers (ResponsesCompact) have none.
 func rejectDuplicateJSONField(c *gin.Context, rawBody []byte, field string) bool {
-	if c == nil || len(rawBody) == 0 || !jsondepth.ValidBytes(rawBody) {
+	if c == nil || len(rawBody) == 0 || !requestBodyFieldsFromGin(c).Valid(rawBody) {
 		return false
 	}
 	root := jsonbody.View(rawBody)

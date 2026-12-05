@@ -377,13 +377,24 @@ func (e *Executor) prepareWebsocketBody(body []byte, sessionID string) []byte {
 
 // prepareWebsocketBodyWith 同 prepareWebsocketBody；顶层字段经 fields 读取（nil 时逐路径
 // 查找）。改写内容与顺序不变。
+//
+// 返回值保证是本函数私有的切片，绝不是调用方传入的 body：
+//   - 下面的改写全部经 sjson / jsonbody（不带原地改写选项），它们要么返回新分配的切片，
+//     要么在值不变时原样返回输入，从不写输入的字节，所以直接在 body 上查找和改写不会
+//     改动调用方的请求体（也让查找命中调用方已为 body 建好的快照，不用再扫一份克隆）。
+//   - 只要发生过一次改写，wsBody 就是新分配的、只有这里持有；一路都没有改写时 wsBody
+//     仍是调用方的切片，末尾克隆一次再返回。
+//
+// 末尾这次克隆不能删：ExecuteRequestViaWebsocket 把最终帧体交给
+// proxy.RecordCodexWebsocketOutboundCapture，封号抓包按引用持有它、由后台协程在请求
+// 结束后才读取，前提是帧体私有、之后没人会改写。调用方的请求体（可能就是 raw_body
+// 或下游 WS 帧）不满足这个前提。
 func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte, sessionID string) []byte {
 	if len(body) == 0 {
 		return nil
 	}
 
-	// 克隆并修改请求体
-	wsBody := bytes.Clone(body)
+	wsBody := body
 
 	// Keep missing instructions absent for the verified official payload shape.
 	if !fields.Get(wsBody, "instructions").Exists() && !proxy.PreserveCodexOfficialRequestFieldsWith(fields, wsBody) {
@@ -413,7 +424,19 @@ func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte
 	wsBody = jsonbody.SetStringWith(fields, wsBody, "type", "response.create")
 	wsBody = jsonbody.SetBoolWith(fields, wsBody, "stream", true)
 
+	// 一路没有任何改写：wsBody 仍是调用方的切片，克隆一份私有的再返回（见函数说明，
+	// 封号抓包按引用持有帧体依赖这一点）。sjson 的结果要么就是输入本身，要么是新分配的
+	// 内存，所以按切片身份判断即可：等长但地址不同的结果已是私有的，不必再拷贝。
+	if sameWebsocketBodySlice(wsBody, body) {
+		wsBody = bytes.Clone(body)
+	}
 	return wsBody
+}
+
+// sameWebsocketBodySlice reports whether a and b are the same non-empty slice
+// (same first byte address and length).
+func sameWebsocketBodySlice(a, b []byte) bool {
+	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
 }
 
 // reusablePoolBaseKeyWithModel isolates reusable WS slots by the model string used

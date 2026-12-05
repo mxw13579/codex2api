@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 
+	"github.com/codex2api/api"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/gin-gonic/gin"
 )
@@ -49,10 +50,24 @@ func EnsureRequestBodyFields(ctx context.Context) (context.Context, *jsonbody.Fi
 }
 
 // installRequestBodyFields starts a new snapshot cache for the gin request.
+//
+// The entry's depth check already ran jsondepth's validity scan over raw_body
+// (api.JSONBodyValidity). When that record is for the very slice raw_body still
+// holds, the snapshot of that slice takes the result instead of scanning the
+// same bytes again. A replaced raw_body (different slice) is never seeded.
 func installRequestBodyFields(c *gin.Context) *jsonbody.Fields {
 	ctx, fields := withNewRequestBodyFields(c.Request.Context())
 	c.Request = c.Request.WithContext(ctx)
+	if record, ok := api.GetJSONBodyValidity(c); ok && sameRequestBodySlice(record.Body, api.GetRawBody(c)) {
+		fields.Seed(record.Body, record.Valid)
+	}
 	return fields
+}
+
+// sameRequestBodySlice reports whether a and b are the same non-empty slice
+// (same first byte address and length), the identity snapshots are keyed by.
+func sameRequestBodySlice(a, b []byte) bool {
+	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
 }
 
 // RequestBodyFields returns the request's snapshot cache, or nil. A nil
