@@ -140,6 +140,24 @@ func ValidBytes(data []byte) bool {
 	return status == StatusOK && valid
 }
 
+// CheckValid 一次扫描同时给出 Check(data) 与 ValidBytes(data) 的结论，两者都与分别调用
+// 逐输入相同。入口既要深度判定、请求体随后又要合法性时用它，省掉第二遍扫描。
+//
+// 与 Check 不同，它对不超过上限字节数的输入也要扫描（合法性需要）。这类输入上 scan 的
+// 状态本就恒为 StatusOK（每深入一层至少消费一个字节）；这里仍按 CheckLimit 的免扫快路径
+// 显式取 StatusOK，使测试用 SetMaxDepthForTesting 设出超过 MaxAllowedDepth 的上限时
+// （scan 会把上限钳到 MaxAllowedDepth）状态也与 Check 相同。合法性取快路径之前的扫描
+// 结论，与 ValidBytes 相同。
+func CheckValid(data []byte) (Status, bool) {
+	limit := MaxDepth()
+	status, valid := scan(data, limit)
+	valid = status == StatusOK && valid
+	if len(data) <= max(limit, 1) {
+		status = StatusOK
+	}
+	return status, valid
+}
+
 // Valid 是 ValidBytes 的 string 版本，不复制数据。
 func Valid(s string) bool {
 	return ValidBytes(stringBytes(s))
