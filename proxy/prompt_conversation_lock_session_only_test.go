@@ -1,14 +1,17 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -254,13 +257,32 @@ type promptLockPipeline struct {
 
 	mu     sync.Mutex
 	bodies [][]byte
+	paths  []string
 	allow  atomic.Bool
 }
 
 func newPromptLockPipeline(t *testing.T, mutate func(*promptfilter.Config)) *promptLockPipeline {
 	t.Helper()
+	return newPromptLockPipelineWith(t, mutate, false)
+}
+
+const (
+	promptLockClaudeCYBBody     = `{"type":"error","error":{"type":"invalid_request_error","code":"cyber_policy","message":"synthetic policy refusal"}}`
+	promptLockClaudeSuccessBody = `{"id":"msg_lock_fixture","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+)
+
+// newPromptLockPipelineWith is newPromptLockPipeline; with nativeClaude the
+// pool holds one Claude OAuth account instead of the Codex account, so
+// /v1/messages takes the native Claude transport (which rewrites the session
+// in metadata.user_id) against the same scripted refusals.
+func newPromptLockPipelineWith(t *testing.T, mutate func(*promptfilter.Config), nativeClaude bool) *promptLockPipeline {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	t.Setenv("CODEX_DISABLE_GENERATED_ATTESTATION", "true")
+	if nativeClaude {
+		// The scripted Claude transport is keyed by the standard client.
+		t.Setenv("CODEX_TRANSPORT_MODE", "standard")
+	}
 	oldRuntime, oldResin, oldWS := CurrentRuntimeSettings(), resinCfg.Load(), WebsocketExecuteFunc
 	runtime := oldRuntime
 	runtime.CodexForceWebsocket = false
@@ -287,7 +309,19 @@ func newPromptLockPipeline(t *testing.T, mutate func(*promptfilter.Config)) *pro
 		}
 		p.mu.Lock()
 		p.bodies = append(p.bodies, raw)
+		p.paths = append(p.paths, r.URL.Path)
 		p.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/responses/compact") {
+			// The compact upstream answers with a plain JSON body.
+			w.Header().Set("Content-Type", "application/json")
+			if p.allow.Load() {
+				_, _ = io.WriteString(w, `{"id":"compact_lock_fixture","object":"response.compaction","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"code":"cyber_policy","message":"synthetic policy refusal"}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_lock_fixture\"}}\n\n")
 		if p.allow.Load() {
@@ -308,7 +342,28 @@ func newPromptLockPipeline(t *testing.T, mutate func(*promptfilter.Config)) *pro
 	store := auth.NewStore(db, nil, &database.SystemSettings{MaxConcurrency: 8, TestConcurrency: 1, TestModel: "gpt-5.5", MaxRetries: 0, MaxRateLimitRetries: 0})
 	store.SetRetryIntervalMS(0)
 	store.SetPromptFilterConfig(cfg)
-	store.AddAccount(&auth.Account{DBID: 7, AccountID: "acct-lock-fixture-7", AccessToken: "fixture-token", PlanType: "pro", Status: auth.StatusReady})
+	if nativeClaude {
+		account := &auth.Account{
+			DBID: 8, UpstreamType: auth.UpstreamClaude, ClaudeAuthKind: auth.ClaudeAuthKindOAuth,
+			AccessToken: "fixture-claude-token", RefreshToken: "fixture-claude-refresh", Status: auth.StatusReady,
+			ExpiresAt: time.Now().Add(time.Hour), Models: []string{"claude-sonnet-4-6"},
+		}
+		store.AddAccount(account)
+		installClaudeBoundaryTransport(t, account, func(req *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(req.Body)
+			p.mu.Lock()
+			p.bodies = append(p.bodies, raw)
+			p.paths = append(p.paths, req.URL.Path)
+			p.mu.Unlock()
+			header := http.Header{"Content-Type": {"application/json"}}
+			if p.allow.Load() {
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(promptLockClaudeSuccessBody))}, nil
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(promptLockClaudeCYBBody))}, nil
+		})
+	} else {
+		store.AddAccount(&auth.Account{DBID: 7, AccountID: "acct-lock-fixture-7", AccessToken: "fixture-token", PlanType: "pro", Status: auth.StatusReady})
+	}
 	t.Cleanup(store.Stop)
 	p.db = db
 	p.shared = newPromptLockRecordingCache()
@@ -322,6 +377,9 @@ func newPromptLockPipeline(t *testing.T, mutate func(*promptfilter.Config)) *pro
 	})
 	router.POST("/v1/responses", p.handler.Responses)
 	router.GET("/v1/responses", p.handler.ResponsesWebSocket)
+	router.POST("/v1/responses/compact", p.handler.ResponsesCompact)
+	router.POST("/v1/chat/completions", p.handler.ChatCompletions)
+	router.POST("/v1/messages", p.handler.Messages)
 	p.server = httptest.NewServer(router)
 	t.Cleanup(p.server.Close)
 	return p
@@ -333,10 +391,17 @@ func (p *promptLockPipeline) upstreamBodies() [][]byte {
 	return append([][]byte(nil), p.bodies...)
 }
 
-// post sends one HTTP request and returns the status and the body.
+// post sends one HTTP request to /v1/responses and returns the status and the
+// body.
 func (p *promptLockPipeline) post(t *testing.T, headers map[string]string, body string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, p.server.URL+"/v1/responses", strings.NewReader(body))
+	return p.postTo(t, "/v1/responses", headers, body)
+}
+
+// postTo sends one HTTP request to path and returns the status and the body.
+func (p *promptLockPipeline) postTo(t *testing.T, path string, headers map[string]string, body string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, p.server.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1200,5 +1265,288 @@ func TestUnsignedSessionLockRejectedLogIsPerSession(t *testing.T) {
 		if !strings.Contains(strings.Join(lines, "\n"), hash) {
 			t.Fatalf("no rejected line for %s", hash)
 		}
+	}
+}
+
+// ---- 用例 5 补充：其他入口经真实入口不采用号池派生值 ----
+
+// promptLockUpstreamSession is the conversation value the relay sent upstream:
+// the session inside the rewritten metadata.user_id on the native Claude
+// transport, otherwise the prompt_cache_key.
+func promptLockUpstreamSession(body []byte, nativeClaude bool) string {
+	if nativeClaude {
+		metadata := claudeMetadataIdentity(body)
+		var session string
+		if metadata != nil {
+			_ = json.Unmarshal(metadata["session_id"], &session)
+		}
+		return session
+	}
+	return gjson.GetBytes(body, "prompt_cache_key").String()
+}
+
+// Each covered entry other than /v1/responses, driven through its real route:
+// the client sends no identifier, the relay writes its own session value
+// upstream (a prompt_cache_key, or the session in metadata.user_id on the
+// native Claude transport), and two upstream rejections count nothing, lock
+// nothing and each leave one no_session line; the next request is forwarded.
+func TestUnsignedSessionLockOtherEntriesIgnoreRelayDerivedValues(t *testing.T) {
+	cases := []struct {
+		name         string
+		path         string
+		nativeClaude bool
+		upstream     string // suffix of the upstream path the entry must reach
+		body         string
+	}{
+		{"chat", "/v1/chat/completions", false, "/codex/responses", `{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"synthetic identical follow-up"}]}`},
+		{"compact", "/v1/responses/compact", false, "/codex/responses/compact", `{"model":"gpt-5.5","input":[{"role":"user","content":"synthetic identical follow-up"}]}`},
+		{"messages_native_claude", "/v1/messages", true, "/v1/messages", `{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"synthetic identical follow-up"}]}`},
+		{"messages_via_codex", "/v1/messages", false, "/codex/responses", `{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"synthetic identical follow-up"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPromptLockPipelineWith(t, nil, tc.nativeClaude)
+			logs := capturePromptLockLogs(t)
+			for attempt := 1; attempt <= 2; attempt++ {
+				status, response := p.postTo(t, tc.path, nil, tc.body)
+				if status != http.StatusBadRequest || strings.Contains(response, promptConversationLockedReasonCode) {
+					t.Fatalf("attempt %d was not answered by the upstream refusal: status=%d body=%s", attempt, status, response)
+				}
+			}
+			bodies := p.upstreamBodies()
+			if len(bodies) != 2 {
+				t.Fatalf("upstream requests = %d, want 2", len(bodies))
+			}
+			p.mu.Lock()
+			paths := append([]string(nil), p.paths...)
+			p.mu.Unlock()
+			for index, upstreamBody := range bodies {
+				if !strings.HasSuffix(paths[index], tc.upstream) {
+					t.Fatalf("upstream request %d went to %q, want the %s transport", index, paths[index], tc.upstream)
+				}
+				if promptLockUpstreamSession(upstreamBody, tc.nativeClaude) == "" {
+					t.Fatalf("upstream request %d carried no relay-written session value; the fixture no longer covers the rewrite: %s", index, upstreamBody)
+				}
+			}
+			if rows := promptSessionLockRows(t, p.handler, p.db); len(rows) != 0 {
+				t.Fatalf("relay-derived identity created lock rows: %+v", rows)
+			}
+			if hits := promptSessionLockHitKeys(p.handler); hits != 0 {
+				t.Fatalf("relay-derived identity was counted: %d conversations", hits)
+			}
+			if writes := p.shared.lockWrites(); len(writes) != 0 {
+				t.Fatalf("relay-derived identity wrote shared locks: %v", writes)
+			}
+			if lines := promptLockLogLines(logs, "no_session"); len(lines) != 2 {
+				t.Fatalf("no_session lines = %d, want 2:\n%s", len(lines), strings.Join(promptLockLogLines(logs, ""), "\n"))
+			}
+			p.allow.Store(true)
+			if status, response := p.postTo(t, tc.path, nil, tc.body); status != http.StatusOK {
+				t.Fatalf("the third request was not forwarded: status=%d body=%s", status, response)
+			}
+			if got := len(p.upstreamBodies()); got != 3 {
+				t.Fatalf("upstream requests after the third = %d, want 3", got)
+			}
+		})
+	}
+}
+
+// The client's own session in /v1/messages metadata.user_id (native Claude
+// transport, which rewrites that session upstream) and in the
+// /v1/chat/completions body prompt_cache_key (rewritten per upstream account)
+// is the conversation: two rejections lock it under the client's value, not
+// the value the relay sent upstream.
+func TestUnsignedSessionLockOtherEntriesLockClientSession(t *testing.T) {
+	const clientSession = "client-own-session-value-0001"
+	cases := []struct {
+		name         string
+		path         string
+		nativeClaude bool
+		body         func(session string) string
+	}{
+		{"messages_native_claude", "/v1/messages", true, func(session string) string {
+			raw, _ := json.Marshal(map[string]string{"device_id": "synthetic-client-device", "account_uuid": "synthetic-client-account", "session_id": session})
+			quoted, _ := json.Marshal(string(raw))
+			return `{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":"synthetic follow-up"}],"metadata":{"user_id":` + string(quoted) + `}}`
+		}},
+		{"chat", "/v1/chat/completions", false, func(session string) string {
+			return `{"model":"gpt-5.5","stream":true,"prompt_cache_key":"` + session + `","messages":[{"role":"user","content":"synthetic follow-up"}]}`
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPromptLockPipelineWith(t, nil, tc.nativeClaude)
+			want := promptSessionLockIdentityFor(t, 1, clientSession)
+			for attempt := 1; attempt <= 2; attempt++ {
+				status, response := p.postTo(t, tc.path, nil, tc.body(clientSession))
+				if status != http.StatusBadRequest || strings.Contains(response, promptConversationLockedReasonCode) {
+					t.Fatalf("attempt %d was not answered by the upstream refusal: status=%d body=%s", attempt, status, response)
+				}
+			}
+			bodies := p.upstreamBodies()
+			if len(bodies) != 2 {
+				t.Fatalf("upstream requests = %d, want 2", len(bodies))
+			}
+			upstreamSession := promptLockUpstreamSession(bodies[0], tc.nativeClaude)
+			if upstreamSession == "" || upstreamSession == clientSession {
+				t.Fatalf("upstream session value = %q; the relay no longer rewrites the client's %q, so this case cannot tell the two apart", upstreamSession, clientSession)
+			}
+			rows := promptSessionLockRows(t, p.handler, p.db)
+			if len(rows) != 1 || rows[0].LockKey != want.LockKey || rows[0].SessionHash != want.SessionHash {
+				t.Fatalf("locks = %+v, want the client's session (key %q)", rows, want.LockKey)
+			}
+			if relay := promptSessionLockIdentityFor(t, 1, upstreamSession); relay.LockKey == rows[0].LockKey {
+				t.Fatal("the lock is keyed by the relay's upstream value")
+			}
+
+			p.allow.Store(true)
+			status, response := p.postTo(t, tc.path, nil, tc.body(clientSession))
+			if status != http.StatusBadRequest {
+				t.Fatalf("locked session: status=%d body=%s", status, response)
+			}
+			code := gjson.Get(response, "error.code").String()
+			if code == "" {
+				code = gjson.Get(response, "error.details.reason_code").String()
+			}
+			if code != promptConversationLockedReasonCode {
+				t.Fatalf("locked session code = %q body=%s", code, response)
+			}
+			assertPromptSessionLockCustomerText(t, tc.name+" lock response", response)
+			if got := len(p.upstreamBodies()); got != 2 {
+				t.Fatalf("the locked request reached the upstream (%d requests)", got)
+			}
+			if status, response := p.postTo(t, tc.path, nil, tc.body("client-other-session-0002")); status != http.StatusOK {
+				t.Fatalf("another session after the lock: status=%d body=%s", status, response)
+			}
+		})
+	}
+}
+
+// ---- 判锁热路径：会话标识只在请求体里 ----
+
+// promptLockLargeBody builds a /v1/responses body of at least size bytes whose
+// only conversation identifier is a top-level prompt_cache_key placed after a
+// large input array, so a top-level scan has to skip all of it.
+func promptLockLargeBody(size int, session string) []byte {
+	item := `{"role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("synthetic module notes with ordinary words. ", 24) + `"}]}`
+	var b bytes.Buffer
+	b.Grow(size + len(item) + 128)
+	b.WriteString(`{"model":"gpt-5.5","input":[`)
+	for first := true; b.Len() < size; first = false {
+		if !first {
+			b.WriteByte(',')
+		}
+		b.WriteString(item)
+	}
+	b.WriteString(`],"stream":true,"prompt_cache_key":"` + session + `"}`)
+	return b.Bytes()
+}
+
+// The body branch of the session signal, per request: no session header, the
+// identifier only in the body prompt_cache_key, and every iteration starts a
+// fresh request-level state (as each request or WebSocket frame does), so the
+// signal is resolved again each time. With the entry's field snapshot already
+// built the lookup is a snapshot hit; without one it is a single top-level
+// scan. Neither copies the request body.
+func TestConversationLockHotPathLatencyBodySessionSignal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := newPromptLockTestDB(t, filepath.Join(t.TempDir(), "body-latency.db"))
+	handler := newPromptLockHandlerForDB(t, db, cache.NewMemory(1), promptSessionLockProductionConfig)
+	const session = "latency-body-session-0001"
+	identity := promptSessionLockIdentityFor(t, 999, session)
+	locks := handler.promptConversationLocks()
+	// The session is locked, so every iteration must resolve it from the body
+	// to answer "locked".
+	locks.activate(t.Context(), handler.cache, database.PromptConversationLockInput{
+		LockKey: identity.LockKey, IdentityKind: identity.Kind, Platform: identity.Platform,
+		NewAPIUserID: identity.NewAPIUserID, SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
+		DecisionID: "body-latency", ReasonCode: newAPIUpstreamCyberPolicyReasonCode, LockedAt: time.Now().UTC(),
+	}, handler.store.GetPromptFilterConfig().Advanced.Enforcement.ConversationLockPolicy())
+	waitPromptConversationLockPersisted(t, handler)
+	// The first lock check schedules the background restore; let it finish
+	// before measuring.
+	probe, _ := promptSessionLockRequest(handler, "/v1/responses", promptSessionHeader(session), 999, []byte(`{"model":"gpt-5.5"}`))
+	if _, locked := handler.activePromptConversationLock(probe, handler.promptFilterConfigForRequest(probe), nil, "/v1/responses", "gpt-5.5"); !locked {
+		t.Fatal("precondition: the session is not locked")
+	}
+	waitPromptConversationLockRestored(t, locks)
+	locks.nextRefresh.Store(math.MaxInt64) // keep the periodic background refresh out of the window
+
+	// Bounds leave an order of magnitude over the measured cost (snapshot
+	// hit well under 1 µs of signal work; one top-level scan about 0.1 ms at
+	// 700 KB and 1.2 ms at 8 MB) so slow machines do not flake, while a full
+	// parse or a body copy per request still fails them.
+	cases := []struct {
+		name       string
+		size       int
+		snapshot   bool
+		iterations int
+		maxP50     time.Duration
+	}{
+		{"700KB/snapshot", 700 << 10, true, 5000, 25 * time.Microsecond},
+		{"700KB/scan", 700 << 10, false, 1000, 2 * time.Millisecond},
+		{"8MB/snapshot", 8 << 20, true, 2000, 25 * time.Microsecond},
+		{"8MB/scan", 8 << 20, false, 100, 20 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := promptLockLargeBody(tc.size, session)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set(contextAPIKeyID, int64(999))
+			setRawRequestBody(c, body)
+			if tc.snapshot {
+				// The entry installs the snapshot and has already looked up
+				// its own top-level fields.
+				installRequestBodyFields(c).Get(body, "model")
+			} else if requestBodyFieldsFromGin(c) != nil {
+				t.Fatal("precondition: a field snapshot is installed")
+			}
+			check := func() bool {
+				// A new request (or frame): fresh request-level state, the
+				// entry hands over the client body, then the lock checks.
+				resetPromptRequestSecurityFrame(c)
+				capturePromptConversationSessionBody(c, body, false)
+				cfg := handler.promptFilterConfigForRequest(c)
+				if _, locked := handler.activePromptConversationLock(c, cfg, body, "/v1/responses", "gpt-5.5"); locked {
+					return true
+				}
+				_, cooled := handler.activePromptFingerprintCooldown(c, cfg, body, "/v1/responses", "gpt-5.5")
+				return cooled
+			}
+			if !check() {
+				t.Fatal("the body-only session was not resolved to its lock")
+			}
+			if n := promptRequestEnvelopeBuildCount(c); n != 0 {
+				t.Fatalf("the lock path assembled %d inspection envelopes", n)
+			}
+			iterations := tc.iterations
+			if promptLockRaceEnabled {
+				iterations = max(iterations/20, 10)
+			}
+			samples := make([]time.Duration, iterations)
+			var before, after goruntime.MemStats
+			goruntime.GC()
+			goruntime.ReadMemStats(&before)
+			for index := 0; index < iterations; index++ {
+				started := time.Now()
+				locked := check()
+				samples[index] = time.Since(started)
+				if !locked {
+					t.Fatalf("iteration %d did not find the body-only session's lock", index)
+				}
+			}
+			goruntime.ReadMemStats(&after)
+			bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / uint64(iterations)
+			p50, p99 := promptLockPercentiles(samples)
+			t.Logf("body=%dKB snapshot=%t iterations=%d p50=%s p99=%s alloc=%dB/op race=%t", len(body)>>10, tc.snapshot, iterations, p50, p99, bytesPerOp, promptLockRaceEnabled)
+			// A copy of the body would allocate at least its size per request.
+			if limit := uint64(64 << 10); bytesPerOp >= limit {
+				t.Errorf("allocated %d B per request (body %d B), want under %d B: the body is being copied", bytesPerOp, len(body), limit)
+			}
+			if !promptLockRaceEnabled && p50 > tc.maxP50 {
+				t.Errorf("p50=%s exceeds %s", p50, tc.maxP50)
+			}
+		})
 	}
 }
