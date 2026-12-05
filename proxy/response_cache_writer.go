@@ -223,6 +223,13 @@ type readOnlyResponseContextWriter interface {
 	SetResponseContextReadOnly(context.Context, string, []json.RawMessage, time.Duration) error
 }
 
+// Optional on top of readOnlyResponseContextWriter, with the same promise: the
+// backend skips its own normalization. Used only for an L1 entry whose items
+// admission normalized successfully; anything else keeps the normalizing write.
+type normalizedResponseContextWriter interface {
+	SetResponseContextNormalized(context.Context, string, []json.RawMessage, time.Duration) error
+}
+
 func writeResponseContextBackend(runtimeCache cache.TokenCache, responseID, storeKey string, items []json.RawMessage) error {
 	return writeResponseContextBackendWithOwnership(runtimeCache, responseID, storeKey, items, 0)
 }
@@ -245,6 +252,9 @@ func writeResponseContextBackendWithOwnership(runtimeCache cache.TokenCache, res
 		if entry := respCache.store[storeKey]; entry != nil && entry.serial == serial {
 			payload = append([]json.RawMessage(nil), entry.items...)
 			write = readOnly.SetResponseContextReadOnly
+			if normalizedWriter, ok := runtimeCache.(normalizedResponseContextWriter); ok && entry.normalized {
+				write = normalizedWriter.SetResponseContextNormalized
+			}
 		}
 		respCache.mu.RUnlock()
 	}

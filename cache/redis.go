@@ -497,12 +497,7 @@ func (tc *redisTokenCache) SetResponseContext(ctx context.Context, responseID st
 	if err != nil {
 		return err
 	}
-	record := redisResponseContextRecord{Items: normalizedItems}
-	payload, err := json.Marshal(record)
-	if err != nil {
-		return err
-	}
-	return tc.client.Set(ctx, responseContextKey(responseID), payload, ttl).Err()
+	return tc.setResponseContextRecord(ctx, responseID, normalizedItems, ttl)
 }
 
 // SetResponseContextReadOnly accepts immutable cache-owned item bodies. Neither
@@ -510,6 +505,30 @@ func (tc *redisTokenCache) SetResponseContext(ctx context.Context, responseID st
 // at the proxy's asynchronous handoff while preserving the normal wire format.
 func (tc *redisTokenCache) SetResponseContextReadOnly(ctx context.Context, responseID string, items []json.RawMessage, ttl time.Duration) error {
 	return tc.SetResponseContext(ctx, responseID, items, ttl)
+}
+
+// SetResponseContextNormalized is SetResponseContextReadOnly for items that
+// are already valid JSON in NormalizeResponseContextItems form, as the proxy's
+// local admission stores them. Normalization is idempotent, so skipping it
+// writes exactly the bytes SetResponseContext would. Items are not modified.
+func (tc *redisTokenCache) SetResponseContextNormalized(ctx context.Context, responseID string, items []json.RawMessage, ttl time.Duration) error {
+	responseID = strings.TrimSpace(responseID)
+	if responseID == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	return tc.setResponseContextRecord(ctx, responseID, items, ttl)
+}
+
+func (tc *redisTokenCache) setResponseContextRecord(ctx context.Context, responseID string, normalizedItems []json.RawMessage, ttl time.Duration) error {
+	record := redisResponseContextRecord{Items: normalizedItems}
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	return tc.client.Set(ctx, responseContextKey(responseID), payload, ttl).Err()
 }
 
 func (tc *redisTokenCache) GetResponseContext(ctx context.Context, responseID string) ([]json.RawMessage, error) {

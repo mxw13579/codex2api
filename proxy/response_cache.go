@@ -72,6 +72,10 @@ type responseCacheEntry struct {
 	expiresAt        time.Time
 	element          *list.Element
 	nativeProvenance *nativeWSReplayProvenance
+	// normalized reports that every item is valid JSON already in
+	// cache.NormalizeResponseContextItems form (admission normalization
+	// succeeded), so a backend write may skip normalizing them again.
+	normalized bool
 }
 
 type responseCacheConfig struct {
@@ -457,12 +461,13 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 
 	retainedItems, blobs := respCache.retainResponseContextItemsLocked(items, hashes, normalized)
 	entry := &responseCacheEntry{
-		key:       storeKey,
-		serial:    serial,
-		items:     retainedItems,
-		blobs:     blobs,
-		bytes:     entryBytes,
-		expiresAt: time.Now().Add(respCache.config.ttl),
+		key:        storeKey,
+		serial:     serial,
+		items:      retainedItems,
+		blobs:      blobs,
+		bytes:      entryBytes,
+		expiresAt:  time.Now().Add(respCache.config.ttl),
+		normalized: normalized,
 	}
 	entry.element = respCache.lru.PushFront(entry)
 	respCache.store[storeKey] = entry
