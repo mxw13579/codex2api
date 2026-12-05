@@ -6873,7 +6873,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					h.recordCompactionProvenanceDigests(context.Background(), account, compactionDigests)
 				}
 				if isStream && len(completedResponseData) > 0 {
-					cacheCommittedCodexHTTPResponse(resp, respCacheOwner, expandedInputRaw, completedResponseData, completedResponseOutputItems, account)
+					// Unchanged since preparation (same backing string; equal content
+					// qualifies equally). Recovery paths reassign it and keep sanitizing.
+					cacheCommittedCodexHTTPResponseWithPreparedInput(resp, respCacheOwner, expandedInputRaw, expandedInputRaw == bodyPreparation.ExpandedInputRaw, completedResponseData, completedResponseOutputItems, account)
 				}
 				finishSearchContextCommit()
 			}

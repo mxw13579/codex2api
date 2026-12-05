@@ -1134,28 +1134,7 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 	if respID == "" {
 		return
 	}
-
-	// 仅在响应包含可安全回放的 Codex 工具调用时才缓存（普通对话无需
-	// previous_response_id 展开）。image_generation_call / web_search_call
-	// 虽然也是 *_call 结尾，但不属于 call_id 工具续链体系。
-	output := gjson.GetBytes(completedData, "response.output")
-	if !output.IsArray() && len(outputItems) == 0 {
-		return
-	}
-	var replayableOutput []json.RawMessage
-	output.ForEach(func(_, item gjson.Result) bool {
-		if replayable, ok := replayableCachedOutputItem(item); ok {
-			replayableOutput = append(replayableOutput, replayable)
-		}
-		return true
-	})
-	if len(replayableOutput) == 0 {
-		for _, raw := range outputItems {
-			if replayable, ok := replayableCachedOutputItem(gjson.ParseBytes(raw)); ok {
-				replayableOutput = append(replayableOutput, replayable)
-			}
-		}
-	}
+	replayableOutput := collectReplayableCachedOutput(completedData, outputItems)
 	if len(replayableOutput) == 0 {
 		return
 	}
@@ -1186,6 +1165,219 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 
 	if len(items) > 0 {
 		setResponseCache(owner, respID, items)
+	}
+}
+
+// collectReplayableCachedOutput returns the validated tool-call items of a
+// completed response, falling back to the streamed output_item.done items
+// when response.output holds none.
+func collectReplayableCachedOutput(completedData []byte, outputItems []json.RawMessage) []json.RawMessage {
+	// 仅在响应包含可安全回放的 Codex 工具调用时才缓存（普通对话无需
+	// previous_response_id 展开）。image_generation_call / web_search_call
+	// 虽然也是 *_call 结尾，但不属于 call_id 工具续链体系。
+	output := gjson.GetBytes(completedData, "response.output")
+	if !output.IsArray() && len(outputItems) == 0 {
+		return nil
+	}
+	var replayableOutput []json.RawMessage
+	output.ForEach(func(_, item gjson.Result) bool {
+		if replayable, ok := replayableCachedOutputItem(item); ok {
+			replayableOutput = append(replayableOutput, replayable)
+		}
+		return true
+	})
+	if len(replayableOutput) == 0 {
+		for _, raw := range outputItems {
+			if replayable, ok := replayableCachedOutputItem(gjson.ParseBytes(raw)); ok {
+				replayableOutput = append(replayableOutput, replayable)
+			}
+		}
+	}
+	return replayableOutput
+}
+
+// cacheCompletedResponseWithPreparedInput is cacheCompletedResponseWithLazyInput
+// for an input that is exactly the ExpandedInputRaw returned by
+// prepareResponsesBodyWithOptions for this request.
+//
+// That input has already been through normalizeResponsesToolCallArgumentTypes
+// and sanitizeMalformedResponsesFunctionCalls (translator.go, step 6b), and
+// nothing after them adds or rewrites a function_call. sanitizeResponseCacheInput
+// would therefore return it unchanged; decoding the whole history again only to
+// learn that was most of this write's cost. Every item is still checked with
+// responseCacheInputItemNeedsSanitize, and any hit falls back to the original
+// sanitize-then-filter logic for the whole input, so the cached items equal
+// those of cacheCompletedResponseWithLazyInput for every input string.
+func cacheCompletedResponseWithPreparedInput(owner, input string, respID string, completedData []byte, outputItems []json.RawMessage) {
+	if respID == "" {
+		return
+	}
+	replayableOutput := collectReplayableCachedOutput(completedData, outputItems)
+	if len(replayableOutput) == 0 {
+		return
+	}
+	// Same gate as the lazy-input path: unqualified owners touch no input.
+	if skipResponseCacheWrite(owner) {
+		return
+	}
+
+	items, ok := replayablePreparedInputItems(input)
+	if !ok {
+		items = nil
+		inputItems := gjson.ParseBytes(sanitizeResponseCacheInput([]byte(input)))
+		if inputItems.IsArray() {
+			inputItems.ForEach(func(_, v gjson.Result) bool {
+				if item, ok := replayableCachedInputItem(v); ok {
+					items = append(items, item)
+				}
+				return true
+			})
+		}
+	}
+	items = append(items, replayableOutput...)
+
+	if len(items) > 0 {
+		setResponseCache(owner, respID, items)
+	}
+}
+
+// replayablePreparedInputItems filters input without sanitizing it first. It
+// reports false as soon as one item might be changed by the sanitizer; the
+// caller must then discard the partial result and sanitize. Parsing the string
+// directly also avoids the two whole-input copies of []byte(input) and
+// gjson.ParseBytes. Each kept item is still copied out of input, as before.
+func replayablePreparedInputItems(input string) ([]json.RawMessage, bool) {
+	inputItems := gjson.Parse(input)
+	if !inputItems.IsArray() {
+		return nil, true
+	}
+	var items []json.RawMessage
+	clean := true
+	inputItems.ForEach(func(_, v gjson.Result) bool {
+		if responseCacheInputItemNeedsSanitize(v) {
+			clean = false
+			return false
+		}
+		if item, ok := replayableCachedInputItem(v); ok {
+			items = append(items, item)
+		}
+		return true
+	})
+	return items, clean
+}
+
+// responseCacheInputItemNeedsSanitize reports whether sanitizeResponseCacheInput
+// might change an input containing item. It may report true for items the
+// sanitizer would keep (the caller then simply runs the sanitizer); it must
+// never report false for an item the sanitizer would change.
+//
+// sanitizeResponseCacheInput changes its input only when
+// sanitizeMalformedResponsesFunctionCalls (translator.go) reports a change after
+// normalizeResponsesToolCallArgumentTypes (translator.go) ran on the decoded
+// array. That happens only for an object item whose decoded "type", after
+// strings.TrimSpace, is "function_call" and whose "arguments" is
+//   - missing (not a string after normalization),
+//   - a string that is blank after strings.TrimSpace (rewritten to "{}"), or
+//   - a string that is not valid JSON (the call and its output are dropped).
+//
+// Removing a function_call_output needs such a call as well. A present
+// non-string "arguments" is re-encoded as a valid JSON string by
+// normalizeResponsesToolCallArgumentTypes and kept, but it is reported here too:
+// prepared input never contains one. So are duplicated "type"/"arguments" keys
+// (encoding/json keeps the last one, json.Marshal never writes two) and any
+// \uD800-\uDFFF escape in the strings examined, where gjson and encoding/json
+// decode differently. Otherwise gjson decodes keys and strings as encoding/json
+// does, except that raw invalid UTF-8 stays as is instead of becoming U+FFFD;
+// both are bytes >= 0x80 that are neither whitespace nor JSON syntax, so the
+// TrimSpace and json.Valid results above are the same.
+func responseCacheInputItemNeedsSanitize(item gjson.Result) bool {
+	if !item.IsObject() || !jsonTextMayNameFunctionCall(item.Raw) {
+		return false
+	}
+	var typ, arguments gjson.Result
+	types, argumentCount := 0, 0
+	suspicious := false
+	item.ForEach(func(key, value gjson.Result) bool {
+		if jsonTextHasSurrogateEscape(key.Raw) {
+			suspicious = true
+			return false
+		}
+		switch key.Str {
+		case "type":
+			types++
+			typ = value
+		case "arguments":
+			argumentCount++
+			arguments = value
+		}
+		return true
+	})
+	if suspicious || types > 1 || argumentCount > 1 {
+		return true
+	}
+	if types == 0 || typ.Type != gjson.String {
+		return false
+	}
+	if jsonTextHasSurrogateEscape(typ.Raw) {
+		return true
+	}
+	if strings.TrimSpace(typ.Str) != "function_call" {
+		return false
+	}
+	if argumentCount == 0 || arguments.Type != gjson.String || jsonTextHasSurrogateEscape(arguments.Raw) {
+		return true
+	}
+	return strings.TrimSpace(arguments.Str) == "" || !json.Valid([]byte(arguments.Str))
+}
+
+// jsonTextMayNameFunctionCall is a cheap superset test: false proves that no
+// JSON string in raw decodes to whitespace + "function_call" + whitespace.
+// Such a string spells every letter and the underscore either literally or as
+// a \u00XX escape with X in 5..7. When none is escaped, the literal word is
+// followed by the closing quote or by the first trailing whitespace character,
+// written literally (' ' or a byte >= 0x80) or as an escape ('\\'); none of
+// these is a letter, digit or '_', which rules out "function_call_output".
+func jsonTextMayNameFunctionCall(raw string) bool {
+	const word = "function_call"
+	for rest := raw; ; {
+		i := strings.Index(rest, word)
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(word):]
+		if rest == "" || !isJSONWordByte(rest[0]) {
+			return true
+		}
+	}
+	for rest := raw; ; {
+		i := strings.Index(rest, `\u00`)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(`\u00`):]
+		if rest != "" && rest[0] >= '5' && rest[0] <= '7' {
+			return true
+		}
+	}
+}
+
+func isJSONWordByte(c byte) bool {
+	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// jsonTextHasSurrogateEscape reports a \u escape in the D800-DFFF range (any
+// hex case). Over-reporting, e.g. for an escaped backslash followed by
+// "ud800", only sends the input to the sanitizer.
+func jsonTextHasSurrogateEscape(raw string) bool {
+	for rest := raw; ; {
+		i := strings.Index(rest, `\u`)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(`\u`):]
+		if len(rest) >= 2 && rest[0]|0x20 == 'd' && strings.IndexByte("89abcdefABCDEF", rest[1]) >= 0 {
+			return true
+		}
 	}
 }
 
