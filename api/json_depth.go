@@ -27,6 +27,30 @@ func NewJSONDepthError(status jsondepth.Status) *APIError {
 	return NewAPIError(ErrCodeJSONNestingTooDeep, JSONDepthErrorMessage(status), ErrorTypeInvalidRequest)
 }
 
+// jsonBodyValidityContextKey 存放入口那次扫描顺带得到的请求体合法性（JSONBodyValidity）。
+const jsonBodyValidityContextKey = "json_body_validity"
+
+// JSONBodyValidity 记录入口检查过的请求体切片及其 jsondepth.ValidBytes 结论。只在深度检查
+// 通过（StatusOK）时写入。Body 就是当时的 raw_body 切片本身：使用方必须先确认手里的请求体
+// 与 Body 是同一切片（首字节地址与长度相同）才能采信 Valid，内容相同的其他切片不算。
+type JSONBodyValidity struct {
+	Body  []byte
+	Valid bool
+}
+
+// GetJSONBodyValidity 取入口记录的请求体合法性；未经检查或检查未通过时 ok 为 false。
+func GetJSONBodyValidity(c *gin.Context) (JSONBodyValidity, bool) {
+	if c == nil {
+		return JSONBodyValidity{}, false
+	}
+	value, exists := c.Get(jsonBodyValidityContextKey)
+	if !exists {
+		return JSONBodyValidity{}, false
+	}
+	record, ok := value.(JSONBodyValidity)
+	return record, ok
+}
+
 // JSONDepthErrorMessage 返回对应拒绝原因的文案。
 func JSONDepthErrorMessage(status jsondepth.Status) string {
 	if status == jsondepth.StatusUnverifiable {
@@ -46,6 +70,10 @@ func JSONDepthErrorMessage(status jsondepth.Status) string {
 //
 // 检查是线性的、不分配内存；未通过返回 400。/v1/messages 与 /messages 按 Anthropic 错误
 // 格式返回（与该 handler 自己的“Invalid JSON”错误一致），其余路径用 OpenAI 风格。
+//
+// 深度检查与合法性校验是同一遍扫描（jsondepth.CheckValid）：通过时顺带把合法性记进上下文
+// （JSONBodyValidity），handler 对同一切片就不必再扫一遍。放行与拒绝的判定只看状态，与
+// jsondepth.Check 逐输入相同。
 func JSONDepthGuardMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request == nil || security.IsLargeImportUploadPath(c.Request.URL.Path) {
@@ -57,8 +85,9 @@ func JSONDepthGuardMiddleware() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		status := jsondepth.Check(body)
+		status, valid := jsondepth.CheckValid(body)
 		if status == jsondepth.StatusOK {
+			c.Set(jsonBodyValidityContextKey, JSONBodyValidity{Body: body, Valid: valid})
 			c.Next()
 			return
 		}

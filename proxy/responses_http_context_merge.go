@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/codex2api/api"
-	"github.com/codex2api/internal/jsondepth"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
@@ -14,8 +13,10 @@ import (
 // Validate before any gjson lookup or map-based rewrite: gjson selects the
 // first duplicate object member while encoding/json maps select the last one.
 // Scan keys only, without re-encoding values or changing native relay numbers.
-func responsesHTTPContextEnvelopeError(raw []byte) *api.APIError {
-	if !jsondepth.ValidBytes(raw) {
+// Validity is read through fields (the request's body snapshot; nil means
+// jsondepth.ValidBytes), so the same body version is not scanned again.
+func responsesHTTPContextEnvelopeError(fields *jsonbody.Fields, raw []byte) *api.APIError {
+	if !fields.Valid(raw) {
 		return nil // The normal request validator owns malformed JSON errors.
 	}
 	root := jsonbody.View(raw)

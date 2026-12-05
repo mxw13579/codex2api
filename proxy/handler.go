@@ -4188,7 +4188,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	if rejectExcessiveJSONArray(c, rawBody, "input", maxResponsesInputItems) {
 		return
 	}
-	if contextErr := responsesHTTPContextEnvelopeError(rawBody); contextErr != nil {
+	if contextErr := responsesHTTPContextEnvelopeError(requestFields, rawBody); contextErr != nil {
 		api.SendError(c, contextErr)
 		return
 	}
@@ -7057,7 +7057,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	if rejectExcessiveJSONArray(c, rawBody, "input", maxResponsesInputItems) {
 		return
 	}
-	if contextErr := responsesHTTPContextEnvelopeError(rawBody); contextErr != nil {
+	if contextErr := responsesHTTPContextEnvelopeError(requestBodyFieldsFromGin(c), rawBody); contextErr != nil {
 		api.SendError(c, contextErr)
 		return
 	}

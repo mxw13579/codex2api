@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 
 	"github.com/codex2api/auth"
-	"github.com/codex2api/internal/jsondepth"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -495,10 +494,12 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 }
 
 // applyPayloadRulesToBodyWith 同 ApplyPayloadRulesToBody；请求体字段经 fields 读取
-// （nil 时逐路径查找）。只改读取方式，改写内容与顺序不变。
+// （nil 时逐路径查找）。只改读取方式，改写内容与顺序不变。合法性同样经 fields 取
+// （同一版本请求体只扫一遍；nil 时即 jsondepth.ValidBytes），顶层是数组等非对象的
+// 合法 JSON 照旧算合法，所以用 Valid 而不是 ValidObject。
 func applyPayloadRulesToBodyWith(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) []byte {
 	rs := CurrentPayloadRules()
-	if rs.IsEmpty() || len(body) == 0 || !jsondepth.ValidBytes(body) {
+	if rs.IsEmpty() || len(body) == 0 || !fields.Valid(body) {
 		return body
 	}
 	out := body

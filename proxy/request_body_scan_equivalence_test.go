@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/codex2api/api"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 )
 
@@ -95,15 +96,18 @@ func TestLargeBodyScansKeepResults(t *testing.T) {
 	if got := normalizeCompactionTriggerFinal(body, false); &got[0] != &body[0] {
 		t.Fatal("a body without a trigger must be returned unchanged")
 	}
-	if err := responsesHTTPContextEnvelopeError(body); err != nil {
-		t.Fatalf("envelope check: %v", err)
-	}
 	duplicated := fmt.Sprintf(`{"input":[],"model":"gpt-5.5","in\u0070ut":%s}`, gjson.GetBytes(body, "input").Raw)
-	err := responsesHTTPContextEnvelopeError([]byte(duplicated))
-	if err == nil {
-		t.Fatal("duplicate input must still be rejected")
-	}
-	if detail, _ := err.Details.(api.ErrorDetail); detail.Field != "input" {
-		t.Fatalf("duplicate field = %+v, want input", err.Details)
+	// Without a snapshot cache (plain ValidBytes) and through one.
+	for _, fields := range []*jsonbody.Fields{nil, new(jsonbody.Fields)} {
+		if err := responsesHTTPContextEnvelopeError(fields, body); err != nil {
+			t.Fatalf("envelope check: %v", err)
+		}
+		err := responsesHTTPContextEnvelopeError(fields, []byte(duplicated))
+		if err == nil {
+			t.Fatal("duplicate input must still be rejected")
+		}
+		if detail, _ := err.Details.(api.ErrorDetail); detail.Field != "input" {
+			t.Fatalf("duplicate field = %+v, want input", err.Details)
+		}
 	}
 }
