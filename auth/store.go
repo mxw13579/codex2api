@@ -8021,6 +8021,10 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 // 同一账号(幂等一一绑定),不同键均匀摊开,首选不可用时确定性顺延到哈希序
 // 下一名,账号增删只迁移受影响的键。层间仍严格尊重运营者设置的调度优先级
 // 与健康档位,层内才忽略分数差异。
+//
+// 权重是 fmix64(FNV-1a(亲和键 + ":" + 十进制账号ID))。FNV-1a 没有末端混淆,
+// 编号相近的账号权重高位几乎相同、大小关系对所有键都一样,不混淆时同层份额
+// 由编号决定(如 2087–2091 实测 25%/25%/0%/50%/0%),终值混淆后才与编号无关。
 func (s *Store) nextAccountForFreshAffinity(key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter) *Account {
 	return s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, SelectionOptions{Policy: DispatchPolicyStandard})
 }
@@ -8105,7 +8109,8 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 			schedulerPriority: acc.schedulerPriority(),
 			tierPriority:      tierPriority(tier),
 			limit:             limit,
-			weight:            hasher.Sum64(),
+			// FNV-1a 没有末端混淆,必须再过 fmix64,原因见 nextAccountForFreshAffinity 说明。
+			weight: fmix64(hasher.Sum64()),
 		})
 	}
 	if len(candidates) == 0 {
