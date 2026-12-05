@@ -127,11 +127,14 @@ func TestJSONDepthGuardMiddlewareRecordsValidity(t *testing.T) {
 				c.Set("raw_body", tc.body)
 			}
 			c.Next()
+			// Read the context after the rest of the chain, whether the guard
+			// aborted it or the handler ran: a rejected request never reaches
+			// the handler, so only this sees a record written before rejecting.
+			record, hasRecord = GetJSONBodyValidity(c)
+			rawBody = GetRawBody(c)
 		})
 		router.Use(JSONDepthGuardMiddleware())
 		router.POST(tc.path, func(c *gin.Context) {
-			record, hasRecord = GetJSONBodyValidity(c)
-			rawBody = GetRawBody(c)
 			c.Status(http.StatusNoContent)
 		})
 		req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(tc.body))

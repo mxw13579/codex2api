@@ -7,9 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/codex2api/api"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
@@ -166,5 +169,31 @@ func TestRequestBodyMiddlewareCompressedImportUsesImportLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestConfigureRequestBodyMiddlewareOrder pins the entry middleware order.
+// The proxy package replays it (useEntryMiddlewareChain) to run its outbound
+// baseline through the entry, where the depth guard's validity record for
+// raw_body seeds the handler's body snapshot; update both together.
+func TestConfigureRequestBodyMiddlewareOrder(t *testing.T) {
+	name := func(handler gin.HandlerFunc) string {
+		return runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name()
+	}
+	want := []string{
+		name(api.CORSMiddleware()),
+		name(security.RequestSizeLimiter(100)),
+		name(security.RequestBodyDecompressor(100)),
+		name(api.BodyCacheMiddleware()),
+		name(api.JSONDepthGuardMiddleware()),
+	}
+	router := gin.New()
+	configureRequestBodyMiddleware(router, 100)
+	var got []string
+	for _, handler := range router.Handlers {
+		got = append(got, name(handler))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entry middlewares %q, want %q", got, want)
 	}
 }

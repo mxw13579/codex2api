@@ -96,6 +96,33 @@ func outboundDigest(capture outboundCapture) string {
 }
 
 func TestOutboundRequestBytesMatchBaseline(t *testing.T) {
+	got, order := runOutboundRequestBaseline(t, outboundBaselineRun{})
+	if os.Getenv("OUTBOUND_BASELINE_PRINT") != "" {
+		var b strings.Builder
+		for _, key := range order {
+			fmt.Fprintf(&b, "\t%q: %q,\n", key, got[key])
+		}
+		t.Logf("digests:\n%s", b.String())
+		return
+	}
+	checkOutboundBaselineDigests(t, got, order)
+}
+
+// outboundBaselineRun adapts one run of the baseline cases; the zero value
+// serves them straight from the handlers.
+type outboundBaselineRun struct {
+	// middleware, if set, is installed on each router ahead of the handlers.
+	middleware func(router *gin.Engine)
+	// afterCases, if set, runs against each router's server once its cases
+	// are done; take returns the one upstream request the last downstream
+	// request caused.
+	afterCases func(t *testing.T, server *httptest.Server, take func(*testing.T) outboundCapture)
+}
+
+// runOutboundRequestBaseline sends every baseline case over HTTP and over a
+// downstream WebSocket, per account and payload-rule variant, and returns
+// the digest of the upstream request each one caused, keyed and in order.
+func runOutboundRequestBaseline(t *testing.T, run outboundBaselineRun) (map[string]string, []string) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("CODEX_DISABLE_GENERATED_ATTESTATION", "true")
 	t.Setenv("CODEX_SESSION_HEADER_MODE", "native")
@@ -167,6 +194,9 @@ func TestOutboundRequestBytesMatchBaseline(t *testing.T) {
 			store.AddAccount(accounts[accountName]())
 			h := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 			router := gin.New()
+			if run.middleware != nil {
+				run.middleware(router)
+			}
 			router.POST("/v1/responses", h.Responses)
 			router.GET("/v1/responses", h.ResponsesWebSocket)
 			server := httptest.NewServer(router)
@@ -227,18 +257,20 @@ func TestOutboundRequestBytesMatchBaseline(t *testing.T) {
 				got[key] = outboundDigest(takeCapture(t))
 				order = append(order, key)
 			}
+			if run.afterCases != nil {
+				run.afterCases(t, server, takeCapture)
+			}
 			server.Close()
 			store.Stop()
 		}
 	}
+	return got, order
+}
 
-	if os.Getenv("OUTBOUND_BASELINE_PRINT") != "" {
-		var b strings.Builder
-		for _, key := range order {
-			fmt.Fprintf(&b, "\t%q: %q,\n", key, got[key])
-		}
-		t.Logf("digests:\n%s", b.String())
-		return
+func checkOutboundBaselineDigests(t *testing.T, got map[string]string, order []string) {
+	t.Helper()
+	if len(order) != len(outboundBaselineDigests) {
+		t.Errorf("ran %d cases, baseline has %d", len(order), len(outboundBaselineDigests))
 	}
 	for _, key := range order {
 		want, ok := outboundBaselineDigests[key]

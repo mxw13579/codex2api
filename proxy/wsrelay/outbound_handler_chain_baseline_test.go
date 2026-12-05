@@ -155,6 +155,33 @@ const chainCompletedEvent = `{"type":"response.completed","response":{"id":"resp
 const chainCreatedEvent = `{"type":"response.created","response":{"id":"resp_chain_fixture","object":"response","status":"in_progress","model":"gpt-5.5","output":[]}}`
 
 func TestHandlerOutboundChainMatchesBaseline(t *testing.T) {
+	got, order := runHandlerOutboundChain(t, handlerOutboundChainRun{})
+	if os.Getenv("OUTBOUND_BASELINE_PRINT") != "" {
+		var b strings.Builder
+		for _, key := range order {
+			fmt.Fprintf(&b, "\t%q: %q,\n", key, got[key])
+		}
+		t.Logf("digests:\n%s", b.String())
+		return
+	}
+	checkHandlerOutboundChainDigests(t, got, order)
+}
+
+// handlerOutboundChainRun adapts one run of the chain cases; the zero value
+// serves them straight from the handlers.
+type handlerOutboundChainRun struct {
+	// middleware, if set, is installed on each router ahead of the handlers.
+	middleware func(router *gin.Engine)
+	// afterCases, if set, runs against each variant's server once its cases
+	// are done; drain returns and forgets the upstream requests seen since
+	// the last drain.
+	afterCases func(t *testing.T, server *httptest.Server, drain func() []chainCapture)
+}
+
+// runHandlerOutboundChain sends every chain case for every variant and
+// returns the digest of the upstream requests each one caused, keyed and in
+// order.
+func runHandlerOutboundChain(t *testing.T, run handlerOutboundChainRun) (map[string]string, []string) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("CODEX_DISABLE_GENERATED_ATTESTATION", "true")
 	t.Setenv("CODEX_SESSION_HEADER_MODE", "native")
@@ -174,6 +201,13 @@ func TestHandlerOutboundChainMatchesBaseline(t *testing.T) {
 		mu.Lock()
 		captures = append(captures, capture)
 		mu.Unlock()
+	}
+	drain := func() []chainCapture {
+		mu.Lock()
+		defer mu.Unlock()
+		drained := captures
+		captures = nil
+		return drained
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if websocket.IsWebSocketUpgrade(r) {
@@ -279,6 +313,9 @@ func TestHandlerOutboundChainMatchesBaseline(t *testing.T) {
 		store.AddAccount(accounts[v.account]())
 		h := proxy.NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 		router := gin.New()
+		if run.middleware != nil {
+			run.middleware(router)
+		}
 		router.POST("/v1/responses", h.Responses)
 		router.POST("/v1/chat/completions", h.ChatCompletions)
 		server := httptest.NewServer(router)
@@ -307,10 +344,7 @@ func TestHandlerOutboundChainMatchesBaseline(t *testing.T) {
 				if resp.StatusCode != http.StatusOK {
 					t.Fatalf("%s step %d: status %d: %.400s", key, stepIndex, resp.StatusCode, respBody)
 				}
-				mu.Lock()
-				stepCaptures := captures
-				captures = nil
-				mu.Unlock()
+				stepCaptures := drain()
 				if len(stepCaptures) != 1 {
 					t.Fatalf("%s step %d: expected exactly one upstream request, got %d", key, stepIndex, len(stepCaptures))
 				}
@@ -322,17 +356,19 @@ func TestHandlerOutboundChainMatchesBaseline(t *testing.T) {
 				dumpChainCaptures(t, dir, key, all)
 			}
 		}
+		if run.afterCases != nil {
+			run.afterCases(t, server, drain)
+		}
 		server.Close()
 		store.Stop()
 	}
+	return got, order
+}
 
-	if os.Getenv("OUTBOUND_BASELINE_PRINT") != "" {
-		var b strings.Builder
-		for _, key := range order {
-			fmt.Fprintf(&b, "\t%q: %q,\n", key, got[key])
-		}
-		t.Logf("digests:\n%s", b.String())
-		return
+func checkHandlerOutboundChainDigests(t *testing.T, got map[string]string, order []string) {
+	t.Helper()
+	if len(order) != len(outboundChainBaselineDigests) {
+		t.Errorf("ran %d cases, baseline has %d", len(order), len(outboundChainBaselineDigests))
 	}
 	for _, key := range order {
 		want, ok := outboundChainBaselineDigests[key]
