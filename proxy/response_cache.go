@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/cache"
@@ -72,6 +73,47 @@ type responseCacheEntry struct {
 	expiresAt        time.Time
 	element          *list.Element
 	nativeProvenance *nativeWSReplayProvenance
+	// normalized reports that every item is valid JSON already in
+	// cache.NormalizeResponseContextItems form (admission normalization
+	// succeeded), so a backend write may skip normalizing them again.
+	normalized bool
+	// reads counts lookups that returned this entry. Some readers hold only
+	// the read lock, hence atomic. Feeds ResponseCacheStats.EvictedUnread.
+	reads atomic.Uint64
+}
+
+// markRead records one lookup that returned the entry's items.
+func (e *responseCacheEntry) markRead() {
+	e.reads.Add(1)
+}
+
+// responseCacheAdmission says why items enter L1: a completed response wrote
+// them, or a lookup hydrated them from the shared backend (and so read them).
+// The prepared-input kinds are completed writes that came through
+// cacheCompletedResponseWithPreparedInput, with or without its fallback.
+type responseCacheAdmission uint8
+
+const (
+	responseCacheAdmitPromotion responseCacheAdmission = iota
+	responseCacheAdmitCompletedWrite
+	responseCacheAdmitPreparedInputWrite
+	responseCacheAdmitPreparedInputFallback
+)
+
+// recordCompletedWriteLocked counts a completed-write admission; promotions
+// are not writes. Called with respCache.mu held by the admission itself.
+func (c *responseCacheState) recordCompletedWriteLocked(admission responseCacheAdmission, bytes int64) {
+	if admission == responseCacheAdmitPromotion {
+		return
+	}
+	c.stats.CompletedWrites++
+	c.stats.CompletedWriteBytes += uint64(bytes)
+	switch admission {
+	case responseCacheAdmitPreparedInputWrite:
+		c.stats.PreparedInputWrites++
+	case responseCacheAdmitPreparedInputFallback:
+		c.stats.PreparedInputFallbacks++
+	}
 }
 
 type responseCacheConfig struct {
@@ -129,6 +171,21 @@ type ResponseCacheStats struct {
 	// BackendWriteFailures includes explicit admission failures and backend
 	// errors. A failed shared write never makes an existing L1 hit unavailable.
 	BackendWriteFailures uint64
+	// CompletedWrites 是响应完成后交给本地准入的快照次数（HTTP / WS 完成写入与
+	// 原生 WS 快照；不含共享后端回填，也不含被写入策略跳过的），
+	// CompletedWriteBytes 是这些快照规范化后的逻辑字节合计（未进本地的也计入；
+	// 原生 WS 快照在规范化前就被超限拒绝的，按原始逻辑字节计）。
+	// EvictedUnread 是被过期、淘汰或替换移出本地时从未被读过的条目数；
+	// 回填条目由回填它的那次读取算作读过一次。
+	CompletedWrites     uint64
+	CompletedWriteBytes uint64
+	EvictedUnread       uint64
+	// PreparedInputWrites / PreparedInputFallbacks 只统计经
+	// cacheCompletedResponseWithPreparedInput（inputPrepared=true）进入本地准入的
+	// 完成写入：前者未退回，后者兜底检测命中、整份退回旧的清洗逻辑。
+	// 门控提前返回或被写入策略跳过的不计；两者都已计入 CompletedWrites。
+	PreparedInputWrites    uint64
+	PreparedInputFallbacks uint64
 }
 
 type responseCacheState struct {
@@ -354,11 +411,17 @@ func responseCacheWriteAllowed(owner string) bool {
 // setResponseCache 存储响应上下文（按 owner 命名空间隔离）。
 // on_demand 写入策略下，未续链过的 owner 直接跳过（本地与 Redis 一并跳过）。
 func setResponseCache(owner, responseID string, items []json.RawMessage) {
+	setResponseCacheAs(owner, responseID, items, responseCacheAdmitCompletedWrite)
+}
+
+// setResponseCacheAs is setResponseCache with the completed-write kind the
+// admission counts under its own lock.
+func setResponseCacheAs(owner, responseID string, items []json.RawMessage, admission responseCacheAdmission) {
 	if skipResponseCacheWrite(owner) {
 		return
 	}
 	storeKey := responseCacheStoreKey(owner, responseID)
-	runtimeItems, _, _, serial := admitResponseCacheWithTicket(storeKey, items)
+	runtimeItems, _, _, serial := admitResponseCacheAs(storeKey, items, admission)
 
 	respCache.mu.RLock()
 	runtimeCache := respCache.runtimeCache
@@ -389,7 +452,18 @@ func admitResponseCache(storeKey string, items []json.RawMessage) ([]json.RawMes
 
 // A ticket lets a backend writer borrow this exact admission after acquiring
 // capacity. Waiting writers must not pin bodies already evicted from L1.
+// This form admits items a lookup hydrated from the shared backend.
 func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitPromotion)
+}
+
+// admitCompletedResponseCacheWithTicket admits the snapshot of a completed
+// response; it is counted in CompletedWrites/CompletedWriteBytes.
+func admitCompletedResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitCompletedWrite)
+}
+
+func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission responseCacheAdmission) ([]json.RawMessage, bool, bool, uint64) {
 	respCache.mu.Lock()
 	defer respCache.mu.Unlock()
 	respCache.entrySerial++
@@ -397,6 +471,9 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 
 	native := strings.HasPrefix(storeKey, nativeWSCachePrefix)
 	if native && (len(items) > respCache.config.maxItems || responseContextLogicalBytes(items) > respCache.config.reconstructMaxBytes) {
+		if admission != responseCacheAdmitPromotion {
+			respCache.recordCompletedWriteLocked(admission, responseContextLogicalBytes(items))
+		}
 		if existing := respCache.store[storeKey]; existing != nil {
 			respCache.removeEntryLocked(existing, responseCacheRemovalReplace)
 		}
@@ -411,6 +488,7 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 	for _, item := range items {
 		entryBytes += int64(len(item))
 	}
+	respCache.recordCompletedWriteLocked(admission, entryBytes)
 	if entryBytes > respCache.stats.LargestSeenEntryBytes {
 		respCache.stats.LargestSeenEntryBytes = entryBytes
 	}
@@ -457,12 +535,17 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 
 	retainedItems, blobs := respCache.retainResponseContextItemsLocked(items, hashes, normalized)
 	entry := &responseCacheEntry{
-		key:       storeKey,
-		serial:    serial,
-		items:     retainedItems,
-		blobs:     blobs,
-		bytes:     entryBytes,
-		expiresAt: time.Now().Add(respCache.config.ttl),
+		key:        storeKey,
+		serial:     serial,
+		items:      retainedItems,
+		blobs:      blobs,
+		bytes:      entryBytes,
+		expiresAt:  time.Now().Add(respCache.config.ttl),
+		normalized: normalized,
+	}
+	if admission == responseCacheAdmitPromotion {
+		// The hydrating lookup returns these items to its caller.
+		entry.markRead()
 	}
 	entry.element = respCache.lru.PushFront(entry)
 	respCache.store[storeKey] = entry
@@ -580,6 +663,9 @@ func (c *responseCacheState) removeEntryLocked(entry *responseCacheEntry, reason
 		return
 	}
 	delete(c.store, entry.key)
+	if entry.reads.Load() == 0 {
+		c.stats.EvictedUnread++
+	}
 	// Preserve a bounded identity fence after Redis-backed eviction so an old
 	// asynchronous result cannot overwrite a newer admission's failure state.
 	if c.backendPersistsKeyLocked(entry.key) && reason != responseCacheRemovalReplace && c.markers[entry.key] == nil {
@@ -852,6 +938,7 @@ func lookupResponseCacheResultWithOwnership(owner, responseID string, borrow boo
 			expired = true
 		} else {
 			respCache.lru.MoveToFront(entry.element)
+			entry.markRead()
 			// entry.items 插入后不可变（admit 时已存私有克隆），
 			// 取引用后在锁外克隆，避免大条目命中时锁内做兆级拷贝。
 			items := entry.items
@@ -1134,28 +1221,7 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 	if respID == "" {
 		return
 	}
-
-	// 仅在响应包含可安全回放的 Codex 工具调用时才缓存（普通对话无需
-	// previous_response_id 展开）。image_generation_call / web_search_call
-	// 虽然也是 *_call 结尾，但不属于 call_id 工具续链体系。
-	output := gjson.GetBytes(completedData, "response.output")
-	if !output.IsArray() && len(outputItems) == 0 {
-		return
-	}
-	var replayableOutput []json.RawMessage
-	output.ForEach(func(_, item gjson.Result) bool {
-		if replayable, ok := replayableCachedOutputItem(item); ok {
-			replayableOutput = append(replayableOutput, replayable)
-		}
-		return true
-	})
-	if len(replayableOutput) == 0 {
-		for _, raw := range outputItems {
-			if replayable, ok := replayableCachedOutputItem(gjson.ParseBytes(raw)); ok {
-				replayableOutput = append(replayableOutput, replayable)
-			}
-		}
-	}
+	replayableOutput := collectReplayableCachedOutput(completedData, outputItems)
 	if len(replayableOutput) == 0 {
 		return
 	}
@@ -1186,6 +1252,221 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 
 	if len(items) > 0 {
 		setResponseCache(owner, respID, items)
+	}
+}
+
+// collectReplayableCachedOutput returns the validated tool-call items of a
+// completed response, falling back to the streamed output_item.done items
+// when response.output holds none.
+func collectReplayableCachedOutput(completedData []byte, outputItems []json.RawMessage) []json.RawMessage {
+	// 仅在响应包含可安全回放的 Codex 工具调用时才缓存（普通对话无需
+	// previous_response_id 展开）。image_generation_call / web_search_call
+	// 虽然也是 *_call 结尾，但不属于 call_id 工具续链体系。
+	output := gjson.GetBytes(completedData, "response.output")
+	if !output.IsArray() && len(outputItems) == 0 {
+		return nil
+	}
+	var replayableOutput []json.RawMessage
+	output.ForEach(func(_, item gjson.Result) bool {
+		if replayable, ok := replayableCachedOutputItem(item); ok {
+			replayableOutput = append(replayableOutput, replayable)
+		}
+		return true
+	})
+	if len(replayableOutput) == 0 {
+		for _, raw := range outputItems {
+			if replayable, ok := replayableCachedOutputItem(gjson.ParseBytes(raw)); ok {
+				replayableOutput = append(replayableOutput, replayable)
+			}
+		}
+	}
+	return replayableOutput
+}
+
+// cacheCompletedResponseWithPreparedInput is cacheCompletedResponseWithLazyInput
+// for an input that is exactly the ExpandedInputRaw returned by
+// prepareResponsesBodyWithOptions for this request.
+//
+// That input has already been through normalizeResponsesToolCallArgumentTypes
+// and sanitizeMalformedResponsesFunctionCalls (translator.go, step 6b), and
+// nothing after them adds or rewrites a function_call. sanitizeResponseCacheInput
+// would therefore return it unchanged; decoding the whole history again only to
+// learn that was most of this write's cost. Every item is still checked with
+// responseCacheInputItemNeedsSanitize, and any hit falls back to the original
+// sanitize-then-filter logic for the whole input, so the cached items equal
+// those of cacheCompletedResponseWithLazyInput for every input string.
+func cacheCompletedResponseWithPreparedInput(owner, input string, respID string, completedData []byte, outputItems []json.RawMessage) {
+	if respID == "" {
+		return
+	}
+	replayableOutput := collectReplayableCachedOutput(completedData, outputItems)
+	if len(replayableOutput) == 0 {
+		return
+	}
+	// Same gate as the lazy-input path: unqualified owners touch no input.
+	if skipResponseCacheWrite(owner) {
+		return
+	}
+
+	admission := responseCacheAdmitPreparedInputWrite
+	items, ok := replayablePreparedInputItems(input)
+	if !ok {
+		admission = responseCacheAdmitPreparedInputFallback
+		items = nil
+		inputItems := gjson.ParseBytes(sanitizeResponseCacheInput([]byte(input)))
+		if inputItems.IsArray() {
+			inputItems.ForEach(func(_, v gjson.Result) bool {
+				if item, ok := replayableCachedInputItem(v); ok {
+					items = append(items, item)
+				}
+				return true
+			})
+		}
+	}
+	items = append(items, replayableOutput...)
+
+	if len(items) > 0 {
+		setResponseCacheAs(owner, respID, items, admission)
+	}
+}
+
+// replayablePreparedInputItems filters input without sanitizing it first. It
+// reports false as soon as one item might be changed by the sanitizer; the
+// caller must then discard the partial result and sanitize. Parsing the string
+// directly also avoids the two whole-input copies of []byte(input) and
+// gjson.ParseBytes. Each kept item is still copied out of input, as before.
+func replayablePreparedInputItems(input string) ([]json.RawMessage, bool) {
+	inputItems := gjson.Parse(input)
+	if !inputItems.IsArray() {
+		return nil, true
+	}
+	var items []json.RawMessage
+	clean := true
+	inputItems.ForEach(func(_, v gjson.Result) bool {
+		if responseCacheInputItemNeedsSanitize(v) {
+			clean = false
+			return false
+		}
+		if item, ok := replayableCachedInputItem(v); ok {
+			items = append(items, item)
+		}
+		return true
+	})
+	return items, clean
+}
+
+// responseCacheInputItemNeedsSanitize reports whether sanitizeResponseCacheInput
+// might change an input containing item. It may report true for items the
+// sanitizer would keep (the caller then simply runs the sanitizer); it must
+// never report false for an item the sanitizer would change.
+//
+// sanitizeResponseCacheInput changes its input only when
+// sanitizeMalformedResponsesFunctionCalls (translator.go) reports a change after
+// normalizeResponsesToolCallArgumentTypes (translator.go) ran on the decoded
+// array. That happens only for an object item whose decoded "type", after
+// strings.TrimSpace, is "function_call" and whose "arguments" is
+//   - missing (not a string after normalization),
+//   - a string that is blank after strings.TrimSpace (rewritten to "{}"), or
+//   - a string that is not valid JSON (the call and its output are dropped).
+//
+// Removing a function_call_output needs such a call as well. A present
+// non-string "arguments" is re-encoded as a valid JSON string by
+// normalizeResponsesToolCallArgumentTypes and kept, but it is reported here too:
+// prepared input never contains one. So are duplicated "type"/"arguments" keys
+// (encoding/json keeps the last one, json.Marshal never writes two) and any
+// \uD800-\uDFFF escape in the strings examined, where gjson and encoding/json
+// decode differently. Otherwise gjson decodes keys and strings as encoding/json
+// does, except that raw invalid UTF-8 stays as is instead of becoming U+FFFD;
+// both are bytes >= 0x80 that are neither whitespace nor JSON syntax, so the
+// TrimSpace and json.Valid results above are the same.
+func responseCacheInputItemNeedsSanitize(item gjson.Result) bool {
+	if !item.IsObject() || !jsonTextMayNameFunctionCall(item.Raw) {
+		return false
+	}
+	var typ, arguments gjson.Result
+	types, argumentCount := 0, 0
+	suspicious := false
+	item.ForEach(func(key, value gjson.Result) bool {
+		if jsonTextHasSurrogateEscape(key.Raw) {
+			suspicious = true
+			return false
+		}
+		switch key.Str {
+		case "type":
+			types++
+			typ = value
+		case "arguments":
+			argumentCount++
+			arguments = value
+		}
+		return true
+	})
+	if suspicious || types > 1 || argumentCount > 1 {
+		return true
+	}
+	if types == 0 || typ.Type != gjson.String {
+		return false
+	}
+	if jsonTextHasSurrogateEscape(typ.Raw) {
+		return true
+	}
+	if strings.TrimSpace(typ.Str) != "function_call" {
+		return false
+	}
+	if argumentCount == 0 || arguments.Type != gjson.String || jsonTextHasSurrogateEscape(arguments.Raw) {
+		return true
+	}
+	return strings.TrimSpace(arguments.Str) == "" || !json.Valid([]byte(arguments.Str))
+}
+
+// jsonTextMayNameFunctionCall is a cheap superset test: false proves that no
+// JSON string in raw decodes to whitespace + "function_call" + whitespace.
+// Such a string spells every letter and the underscore either literally or as
+// a \u00XX escape with X in 5..7. When none is escaped, the literal word is
+// followed by the closing quote or by the first trailing whitespace character,
+// written literally (' ' or a byte >= 0x80) or as an escape ('\\'); none of
+// these is a letter, digit or '_', which rules out "function_call_output".
+func jsonTextMayNameFunctionCall(raw string) bool {
+	const word = "function_call"
+	for rest := raw; ; {
+		i := strings.Index(rest, word)
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(word):]
+		if rest == "" || !isJSONWordByte(rest[0]) {
+			return true
+		}
+	}
+	for rest := raw; ; {
+		i := strings.Index(rest, `\u00`)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(`\u00`):]
+		if rest != "" && rest[0] >= '5' && rest[0] <= '7' {
+			return true
+		}
+	}
+}
+
+func isJSONWordByte(c byte) bool {
+	return c == '_' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+// jsonTextHasSurrogateEscape reports a \u escape in the D800-DFFF range (any
+// hex case). Over-reporting, e.g. for an escaped backslash followed by
+// "ud800", only sends the input to the sanitizer.
+func jsonTextHasSurrogateEscape(raw string) bool {
+	for rest := raw; ; {
+		i := strings.Index(rest, `\u`)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(`\u`):]
+		if len(rest) >= 2 && rest[0]|0x20 == 'd' && strings.IndexByte("89abcdefABCDEF", rest[1]) >= 0 {
+			return true
+		}
 	}
 }
 
@@ -1256,6 +1537,15 @@ func normalizeReplayableCachedFunctionCall(raw json.RawMessage) (json.RawMessage
 }
 
 func stripResponseItemID(raw json.RawMessage) (json.RawMessage, bool) {
+	// The decode/delete/encode path below changes raw only for a valid JSON
+	// object with a top-level key that decodes to exactly "id". gjson finds
+	// every such key: it decodes escaped keys before comparing, stops at the
+	// first of several duplicates, and reports an explicit null as present.
+	// Whatever gjson misses was returned unchanged before as well; whatever
+	// it finds still takes the original path.
+	if !gjson.GetBytes(raw, "id").Exists() {
+		return raw, true
+	}
 	var item map[string]any
 	if err := json.Unmarshal(raw, &item); err != nil || item == nil {
 		return raw, true

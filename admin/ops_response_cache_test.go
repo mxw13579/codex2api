@@ -33,6 +33,12 @@ func TestOpsResponseCacheMappingAndExactJSONShape(t *testing.T) {
 			OversizeRejections:     53,
 			KnownUnavailableErrors: 59,
 			SkippedWrites:          61,
+			OversizeSkips:          71,
+			CompletedWrites:        73,
+			CompletedWriteBytes:    79,
+			EvictedUnread:          83,
+			PreparedInputWrites:    89,
+			PreparedInputFallbacks: 97,
 			ChainOwners:            2,
 		},
 		EffectiveConfig: proxy.ResponseCacheAppliedConfig{
@@ -65,6 +71,10 @@ func TestOpsResponseCacheMappingAndExactJSONShape(t *testing.T) {
 	if got.LocalHits != 19 || got.RemoteMisses != 31 ||
 		got.OversizeBypasses != 47 || got.KnownUnavailableErrors != 59 || got.BackendWriteFailures != 67 {
 		t.Fatalf("mapped counters = %+v", got)
+	}
+	if got.OversizeSkips != 71 || got.CompletedWrites != 73 || got.CompletedWriteBytes != 79 || got.EvictedUnread != 83 ||
+		got.PreparedInputWrites != 89 || got.PreparedInputFallbacks != 97 {
+		t.Fatalf("mapped write counters = %+v", got)
 	}
 	if got.LastConfigSyncAt != lastSync.Format(time.RFC3339Nano) ||
 		got.LastConfigSyncError != snapshot.LastConfigSyncError {
@@ -104,7 +114,13 @@ func TestOpsResponseCacheMappingAndExactJSONShape(t *testing.T) {
 		"oversize_bypasses",
 		"oversize_rejections",
 		"known_unavailable_errors",
+		"oversize_skips",
 		"skipped_writes",
+		"completed_writes",
+		"completed_write_bytes",
+		"evicted_unread",
+		"prepared_input_writes",
+		"prepared_input_fallbacks",
 		"chain_owners",
 		"last_config_sync_at",
 		"last_config_sync_error",

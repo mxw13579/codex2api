@@ -305,6 +305,7 @@ func newResponsesWSReplaySource(body []byte, owner string) *responsesWSReplaySou
 	if previousID := gjson.GetBytes(body, "previous_response_id").String(); previousID != "" {
 		respCache.mu.RLock()
 		if entry := respCache.store[responseCacheStoreKey(owner, previousID)]; entry != nil && time.Now().Before(entry.expiresAt) {
+			entry.markRead() // atomic: only the read lock is held here
 			source.previous = &responseCacheLookupResult{Kind: responseCacheLookupHit, Source: responseCacheSourceLocal, Items: append([]json.RawMessage(nil), entry.items...), nativeProvenance: entry.nativeProvenance}
 		}
 		respCache.mu.RUnlock()

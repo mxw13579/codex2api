@@ -114,12 +114,24 @@ func cacheCodexSearchContinuationWithID(response *http.Response, snapshot native
 }
 
 func cacheCommittedCodexHTTPResponse(response *http.Response, owner, input string, completed []byte, outputs []json.RawMessage, account *auth.Account) {
+	cacheCommittedCodexHTTPResponseWithPreparedInput(response, owner, input, false, completed, outputs, account)
+}
+
+// cacheCommittedCodexHTTPResponseWithPreparedInput is cacheCommittedCodexHTTPResponse
+// for callers that know whether input is still exactly the ExpandedInputRaw
+// returned by request preparation. Such input skips the cache-side sanitizer
+// (see cacheCompletedResponseWithPreparedInput); the cached items are the same.
+func cacheCommittedCodexHTTPResponseWithPreparedInput(response *http.Response, owner, input string, inputPrepared bool, completed []byte, outputs []json.RawMessage, account *auth.Account) {
 	id := gjson.GetBytes(completed, "response.id").String()
 	if isCodexSearchResponseID(id) {
 		// Only private search snapshots need account provenance. A logical ID
 		// must never fall back to the public output, even if replay is missing.
 		snapshot := nativeWSCompletedContext{owner: owner, input: input, completed: completed, outputs: outputs, provenance: nativeWSAccountProvenance(account)}
 		cacheCodexSearchContinuationWithID(response, snapshot, id)
+		return
+	}
+	if inputPrepared {
+		cacheCompletedResponseWithPreparedInput(owner, input, id, completed, outputs)
 		return
 	}
 	cacheCompletedResponseWithLazyInput(owner, func() []byte { return []byte(input) }, id, completed, outputs)
