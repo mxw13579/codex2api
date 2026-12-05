@@ -89,12 +89,32 @@ func (e *responseCacheEntry) markRead() {
 
 // responseCacheAdmission says why items enter L1: a completed response wrote
 // them, or a lookup hydrated them from the shared backend (and so read them).
+// The prepared-input kinds are completed writes that came through
+// cacheCompletedResponseWithPreparedInput, with or without its fallback.
 type responseCacheAdmission uint8
 
 const (
 	responseCacheAdmitPromotion responseCacheAdmission = iota
 	responseCacheAdmitCompletedWrite
+	responseCacheAdmitPreparedInputWrite
+	responseCacheAdmitPreparedInputFallback
 )
+
+// recordCompletedWriteLocked counts a completed-write admission; promotions
+// are not writes. Called with respCache.mu held by the admission itself.
+func (c *responseCacheState) recordCompletedWriteLocked(admission responseCacheAdmission, bytes int64) {
+	if admission == responseCacheAdmitPromotion {
+		return
+	}
+	c.stats.CompletedWrites++
+	c.stats.CompletedWriteBytes += uint64(bytes)
+	switch admission {
+	case responseCacheAdmitPreparedInputWrite:
+		c.stats.PreparedInputWrites++
+	case responseCacheAdmitPreparedInputFallback:
+		c.stats.PreparedInputFallbacks++
+	}
+}
 
 type responseCacheConfig struct {
 	maxBytes            int64
@@ -160,6 +180,12 @@ type ResponseCacheStats struct {
 	CompletedWrites     uint64
 	CompletedWriteBytes uint64
 	EvictedUnread       uint64
+	// PreparedInputWrites / PreparedInputFallbacks 只统计经
+	// cacheCompletedResponseWithPreparedInput（inputPrepared=true）进入本地准入的
+	// 完成写入：前者未退回，后者兜底检测命中、整份退回旧的清洗逻辑。
+	// 门控提前返回或被写入策略跳过的不计；两者都已计入 CompletedWrites。
+	PreparedInputWrites    uint64
+	PreparedInputFallbacks uint64
 }
 
 type responseCacheState struct {
@@ -385,11 +411,17 @@ func responseCacheWriteAllowed(owner string) bool {
 // setResponseCache 存储响应上下文（按 owner 命名空间隔离）。
 // on_demand 写入策略下，未续链过的 owner 直接跳过（本地与 Redis 一并跳过）。
 func setResponseCache(owner, responseID string, items []json.RawMessage) {
+	setResponseCacheAs(owner, responseID, items, responseCacheAdmitCompletedWrite)
+}
+
+// setResponseCacheAs is setResponseCache with the completed-write kind the
+// admission counts under its own lock.
+func setResponseCacheAs(owner, responseID string, items []json.RawMessage, admission responseCacheAdmission) {
 	if skipResponseCacheWrite(owner) {
 		return
 	}
 	storeKey := responseCacheStoreKey(owner, responseID)
-	runtimeItems, _, _, serial := admitCompletedResponseCacheWithTicket(storeKey, items)
+	runtimeItems, _, _, serial := admitResponseCacheAs(storeKey, items, admission)
 
 	respCache.mu.RLock()
 	runtimeCache := respCache.runtimeCache
@@ -439,9 +471,8 @@ func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission re
 
 	native := strings.HasPrefix(storeKey, nativeWSCachePrefix)
 	if native && (len(items) > respCache.config.maxItems || responseContextLogicalBytes(items) > respCache.config.reconstructMaxBytes) {
-		if admission == responseCacheAdmitCompletedWrite {
-			respCache.stats.CompletedWrites++
-			respCache.stats.CompletedWriteBytes += uint64(responseContextLogicalBytes(items))
+		if admission != responseCacheAdmitPromotion {
+			respCache.recordCompletedWriteLocked(admission, responseContextLogicalBytes(items))
 		}
 		if existing := respCache.store[storeKey]; existing != nil {
 			respCache.removeEntryLocked(existing, responseCacheRemovalReplace)
@@ -457,10 +488,7 @@ func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission re
 	for _, item := range items {
 		entryBytes += int64(len(item))
 	}
-	if admission == responseCacheAdmitCompletedWrite {
-		respCache.stats.CompletedWrites++
-		respCache.stats.CompletedWriteBytes += uint64(entryBytes)
-	}
+	respCache.recordCompletedWriteLocked(admission, entryBytes)
 	if entryBytes > respCache.stats.LargestSeenEntryBytes {
 		respCache.stats.LargestSeenEntryBytes = entryBytes
 	}
@@ -1280,8 +1308,10 @@ func cacheCompletedResponseWithPreparedInput(owner, input string, respID string,
 		return
 	}
 
+	admission := responseCacheAdmitPreparedInputWrite
 	items, ok := replayablePreparedInputItems(input)
 	if !ok {
+		admission = responseCacheAdmitPreparedInputFallback
 		items = nil
 		inputItems := gjson.ParseBytes(sanitizeResponseCacheInput([]byte(input)))
 		if inputItems.IsArray() {
@@ -1296,7 +1326,7 @@ func cacheCompletedResponseWithPreparedInput(owner, input string, respID string,
 	items = append(items, replayableOutput...)
 
 	if len(items) > 0 {
-		setResponseCache(owner, respID, items)
+		setResponseCacheAs(owner, respID, items, admission)
 	}
 }
 

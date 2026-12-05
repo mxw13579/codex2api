@@ -77,7 +77,24 @@ func assertPreparedInputCacheMatchesLegacy(t testing.TB, input string, withBacke
 			t.Fatalf("entry.items[%d]: prepared=%.300q legacy=%.300q", i, prepared.items[i], legacy.items[i])
 		}
 	}
-	if prepared.stats != legacy.stats {
+	// Only the prepared-input counters may differ: the legacy entry never
+	// counts them, and each prepared write that reaches admission counts
+	// exactly one of them, matching whether the item scan fell back.
+	if legacy.stats.PreparedInputWrites != 0 || legacy.stats.PreparedInputFallbacks != 0 {
+		t.Fatalf("legacy entry counted prepared input: %+v", legacy.stats)
+	}
+	preparedStats := prepared.stats
+	if preparedStats.PreparedInputWrites+preparedStats.PreparedInputFallbacks != preparedStats.CompletedWrites {
+		t.Fatalf("prepared counters: writes=%d fallbacks=%d completed=%d", preparedStats.PreparedInputWrites, preparedStats.PreparedInputFallbacks, preparedStats.CompletedWrites)
+	}
+	if preparedStats.CompletedWrites > 0 {
+		_, clean := replayablePreparedInputItems(input)
+		if clean != (preparedStats.PreparedInputWrites == 1) || clean == (preparedStats.PreparedInputFallbacks == 1) {
+			t.Fatalf("prepared counters: writes=%d fallbacks=%d, item scan clean=%v", preparedStats.PreparedInputWrites, preparedStats.PreparedInputFallbacks, clean)
+		}
+	}
+	preparedStats.PreparedInputWrites, preparedStats.PreparedInputFallbacks = 0, 0
+	if preparedStats != legacy.stats {
 		t.Fatalf("stats: prepared=%+v legacy=%+v", prepared.stats, legacy.stats)
 	}
 	if prepared.setCalls != legacy.setCalls || len(prepared.backend) != len(legacy.backend) {
@@ -304,12 +321,66 @@ func TestResponseCachePreparedInputFallsBackForMalformedCalls(t *testing.T) {
 		t.Fatal("malformed input did not fall back to the sanitizer")
 	}
 	result := assertPreparedInputCacheMatchesLegacy(t, input, true)
+	if result.stats.PreparedInputFallbacks != 1 || result.stats.PreparedInputWrites != 0 {
+		t.Fatalf("fallback counters: writes=%d fallbacks=%d, want 0/1", result.stats.PreparedInputWrites, result.stats.PreparedInputFallbacks)
+	}
 	if len(result.items) != 2 {
 		t.Fatalf("cached items = %d, want clean message + current call; items=%q", len(result.items), result.items)
 	}
 	for _, item := range result.items {
 		if strings.Contains(item, "old_bad") || strings.Contains(item, "poison") {
 			t.Fatalf("malformed historical pair survived the prepared path: %q", result.items)
+		}
+	}
+}
+
+// TestResponseCachePreparedInputCounters checks that only writes entering
+// through the prepared-input entry are counted, split by whether the item scan
+// fell back to the sanitizer, and that early gate returns count nothing.
+func TestResponseCachePreparedInputCounters(t *testing.T) {
+	t.Cleanup(resetResponseCacheForTest)
+	clean := preparedInputFixture(t, preparedInputCorpus()[0])
+	malformed := `[{"type":"function_call","call_id":"old_bad","name":"exec","arguments":"{\"cmd\":"},` +
+		`{"type":"function_call_output","call_id":"old_bad","output":"poison"},{"type":"message","role":"user","content":"continue"}]`
+	write := func(input string, prepared bool, completed []byte) {
+		cacheCommittedCodexHTTPResponseWithPreparedInput(nil, preparedInputOwner, input, prepared, completed, nil, nil)
+	}
+	check := func(step string, writes, fallbacks, completed uint64) {
+		t.Helper()
+		stats := GetResponseCacheStats()
+		if stats.PreparedInputWrites != writes || stats.PreparedInputFallbacks != fallbacks || stats.CompletedWrites != completed {
+			t.Fatalf("%s: writes=%d fallbacks=%d completed=%d, want %d/%d/%d", step, stats.PreparedInputWrites, stats.PreparedInputFallbacks, stats.CompletedWrites, writes, fallbacks, completed)
+		}
+	}
+
+	resetResponseCacheStateForTest(defaultResponseCacheConfig())
+	write(clean, true, preparedInputCompleted)
+	check("clean prepared input", 1, 0, 1)
+	write(malformed, true, preparedInputCompleted)
+	check("malformed prepared input", 1, 1, 2)
+	write(clean, false, preparedInputCompleted)
+	write(malformed, false, preparedInputCompleted)
+	check("legacy entry", 1, 1, 4)
+	write(clean, true, []byte(`{"response":{"output":[`+codexHTTPCacheTool+`]}}`))
+	write(malformed, true, []byte(`{"response":{"id":"resp_plain","output":[{"type":"message","role":"assistant","content":[]}]}}`))
+	check("gates without a response id or replayable output", 1, 1, 4)
+
+	resetResponseCacheStateForTest(onDemandResponseCacheConfig())
+	write(clean, true, preparedInputCompleted)
+	write(malformed, true, preparedInputCompleted)
+	check("on_demand skip", 0, 0, 0)
+	if skipped := GetResponseCacheStats().SkippedWrites; skipped != 2 {
+		t.Fatalf("on_demand skipped writes = %d, want 2", skipped)
+	}
+
+	// Results are still those of the legacy entry, with the counters split.
+	for _, tc := range []struct {
+		input             string
+		writes, fallbacks uint64
+	}{{clean, 1, 0}, {malformed, 0, 1}} {
+		result := assertPreparedInputCacheMatchesLegacy(t, tc.input, true)
+		if result.stats.PreparedInputWrites != tc.writes || result.stats.PreparedInputFallbacks != tc.fallbacks {
+			t.Fatalf("prepared counters: writes=%d fallbacks=%d, want %d/%d", result.stats.PreparedInputWrites, result.stats.PreparedInputFallbacks, tc.writes, tc.fallbacks)
 		}
 	}
 }

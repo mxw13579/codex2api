@@ -217,6 +217,8 @@ type opsResponseCache struct {
 	CompletedWrites        uint64                 `json:"completed_writes"`
 	CompletedWriteBytes    uint64                 `json:"completed_write_bytes"`
 	EvictedUnread          uint64                 `json:"evicted_unread"`
+	PreparedInputWrites    uint64                 `json:"prepared_input_writes"`
+	PreparedInputFallbacks uint64                 `json:"prepared_input_fallbacks"`
 	ChainOwners            int                    `json:"chain_owners"`
 	LastConfigSyncAt       string                 `json:"last_config_sync_at"`
 	LastConfigSyncError    string                 `json:"last_config_sync_error"`

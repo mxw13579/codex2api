@@ -129,6 +129,35 @@ func TestRedisSetResponseContextNormalizedWritesSameBytesRandomized(t *testing.T
 	}
 }
 
+// A non-positive TTL takes the 10-minute default in both writers.
+func TestRedisSetResponseContextNormalizedDefaultTTL(t *testing.T) {
+	normalized, err := NormalizeResponseContextItems(responseContextWireItems)
+	if err != nil {
+		t.Fatalf("NormalizeResponseContextItems() error = %v", err)
+	}
+	ctx := context.Background()
+	const id = "key:7|resp_default_ttl"
+	explicit := captureRedisResponseContextSET(t, func(tc *redisTokenCache) error {
+		return tc.SetResponseContextNormalized(ctx, id, normalized, 10*time.Minute)
+	})
+	for _, ttl := range []time.Duration{0, -time.Second} {
+		legacy := captureRedisResponseContextSET(t, func(tc *redisTokenCache) error {
+			return tc.SetResponseContextReadOnly(ctx, id, normalized, ttl)
+		})
+		fromRaw := captureRedisResponseContextSET(t, func(tc *redisTokenCache) error {
+			return tc.SetResponseContext(ctx, id, responseContextWireItems, ttl)
+		})
+		got := captureRedisResponseContextSET(t, func(tc *redisTokenCache) error {
+			return tc.SetResponseContextNormalized(ctx, id, normalized, ttl)
+		})
+		for name, want := range map[string][]string{"legacy writer": legacy, "raw writer": fromRaw, "explicit 10m": explicit} {
+			if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+				t.Fatalf("ttl=%v: SET differs from %s:\n normalized writer %q\n %s %q", ttl, name, got, name, want)
+			}
+		}
+	}
+}
+
 func TestRedisSetResponseContextNormalizedEmptyIDIsNoop(t *testing.T) {
 	tc, commands := newBoundedRedisTestCache(t, nil)
 	if err := tc.SetResponseContextNormalized(context.Background(), "  ", []json.RawMessage{json.RawMessage(`{}`)}, time.Minute); err != nil {

@@ -368,6 +368,8 @@ func responseCacheOpsResponseFromSnapshot(snapshot proxy.ResponseCacheOpsSnapsho
 		CompletedWrites:        snapshot.Stats.CompletedWrites,
 		CompletedWriteBytes:    snapshot.Stats.CompletedWriteBytes,
 		EvictedUnread:          snapshot.Stats.EvictedUnread,
+		PreparedInputWrites:    snapshot.Stats.PreparedInputWrites,
+		PreparedInputFallbacks: snapshot.Stats.PreparedInputFallbacks,
 		ChainOwners:            snapshot.Stats.ChainOwners,
 		LastConfigSyncAt:       lastSyncAt,
 		LastConfigSyncError:    snapshot.LastConfigSyncError,
