@@ -431,8 +431,10 @@ func TestUpstreamCyberPolicyStrikeRequiresExplicitCodex2APISwitch(t *testing.T) 
 	if got := c.Writer.Header().Get("X-Codex2API-Policy-Strike-Eligible"); got != "false" {
 		t.Fatalf("strike eligibility header = %q, want false", got)
 	}
-	if message := newAPIPolicyDecisionAPIError(metadata).Message; !strings.Contains(message, "再次触发可能会停用账号") {
-		t.Fatalf("disabled CYB strike deterrence message = %q", message)
+	// The upstream rejection text no longer threatens account suspension; the
+	// strike switch does not change what the client reads.
+	if message := newAPIPolicyDecisionAPIError(metadata).Message; message != upstreamCyberPolicyUserMessage || strings.Contains(message, "停用账号") {
+		t.Fatalf("disabled CYB strike message = %q", message)
 	}
 }
 

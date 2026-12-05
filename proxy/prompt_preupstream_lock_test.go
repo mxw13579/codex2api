@@ -279,7 +279,11 @@ func TestCodexLocalFallbackSessionHashUsesBodyMetadataAtRealIngress(t *testing.T
 	c.Set(contextAPIKeyID, int64(999))
 
 	// Do not seed ingressRequestBodyContextKey here: this exercises the same
-	// capture path used by a real HTTP request.
+	// capture path used by a real HTTP request. The /v1/responses entry hands
+	// its raw body to the session signal right after the ingress capture;
+	// InspectPromptFilterOpenAI alone (async image jobs and other in-process
+	// entries) reads session headers only.
+	capturePromptConversationSessionBody(c, body, false)
 	if blocked := handler.InspectPromptFilterOpenAI(c, body, "/v1/responses", "gpt-5.5", nil); !blocked {
 		t.Fatal("body-only 会话的本地规则未拦截测试输入")
 	}

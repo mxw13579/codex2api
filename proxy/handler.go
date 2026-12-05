@@ -4208,6 +4208,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		MaxRequestBytes:       guardSnapshot.MaxRequestBytes,
 	})
 	h.capturePromptRequestIngress(c, rawBody)
+	capturePromptConversationSessionBody(c, rawBody, false)
 	var tierErr *Error
 	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {
@@ -7064,6 +7065,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
+	capturePromptConversationSessionBody(c, rawBody, false)
 	var tierErr *Error
 	rawBody, tierErr = prepareUltrafastRequest(c, rawBody)
 	if tierErr != nil {
@@ -8047,6 +8049,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
+	capturePromptConversationSessionBody(c, rawBody, false)
 	var tierErr *Error
 	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {

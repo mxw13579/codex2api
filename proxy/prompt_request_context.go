@@ -35,6 +35,23 @@ type promptRequestSecurityContext struct {
 	evidenceEnvelope         promptfilter.RequestEnvelope
 	evidenceEnvelopeReady    bool
 	evidenceEnvelopeRebuilds uint8
+	// envelopeBuilds counts every prompt-inspection envelope this request (or
+	// WebSocket frame) assembled: local evaluation and upstream-CYB evidence.
+	envelopeBuilds uint16
+	// sessionBody is the client's own request body as the entry received it
+	// (an HTTP entry's raw body, or a WebSocket frame before normalization).
+	// The conversation session signal reads only this body, never a body the
+	// relay rewrote later, so a value the relay writes itself (the derived
+	// prompt_cache_key, ...) can never become a conversation identity.
+	sessionBody         []byte
+	sessionBodyCaptured bool
+	// sessionBodyMessages enables the /v1/messages metadata.user_id source.
+	sessionBodyMessages bool
+	// sessionSignal is resolved once per request (or frame): the lock check
+	// before forwarding, the counting/lock after an upstream rejection and the
+	// audit session_hash all read this same value.
+	sessionSignal      string
+	sessionSignalReady bool
 }
 
 func promptRequestSecurityState(c *gin.Context) *promptRequestSecurityContext {
@@ -116,9 +133,11 @@ func (h *Handler) promptFilterConfigForRequest(c *gin.Context) promptfilter.Conf
 
 // capturePromptRequestIngress retains the already-owned request buffer by
 // reference when signed NewAPI verification or a Codex-local conversation lock
-// can need the pre-mapping body. The latter is required for clients whose only
-// stable session signal lives in client_metadata. Callers must treat the buffer
-// as immutable; body rewrites use a new slice.
+// can need the pre-mapping body (upstream-CYB evidence reads it first). The
+// conversation session signal does not read this buffer: entries hand it the
+// client body through capturePromptConversationSessionBody, which also works
+// on WebSocket frames and with local inspection disabled. Callers must treat
+// the buffer as immutable; body rewrites use a new slice.
 func (h *Handler) capturePromptRequestIngress(c *gin.Context, body []byte) {
 	if c == nil {
 		return
@@ -202,4 +221,38 @@ func promptRequestEvidenceEnvelopeRebuildCount(c *gin.Context) int {
 		return 0
 	}
 	return int(state.evidenceEnvelopeRebuilds)
+}
+
+// notePromptRequestEnvelopeBuild records one prompt-inspection envelope
+// assembly for the current request (or WebSocket frame).
+func notePromptRequestEnvelopeBuild(c *gin.Context) {
+	if state := promptRequestSecurityState(c); state != nil && state.envelopeBuilds < ^uint16(0) {
+		state.envelopeBuilds++
+	}
+}
+
+// promptRequestEnvelopeBuildCount reports how many prompt-inspection envelopes
+// the current request (or WebSocket frame) assembled.
+func promptRequestEnvelopeBuildCount(c *gin.Context) int {
+	state := promptRequestSecurityState(c)
+	if state == nil {
+		return 0
+	}
+	return int(state.envelopeBuilds)
+}
+
+// capturePromptConversationSessionBody records the client's own request body
+// for the conversation session signal. Entries call it with the body exactly
+// as received, before any mapping or rewrite; the first capture of a request
+// (or WebSocket frame) wins. The slice is retained by reference and must not
+// be modified (see request_body_fields.go). messages enables the /v1/messages
+// metadata.user_id source.
+func capturePromptConversationSessionBody(c *gin.Context, body []byte, messages bool) {
+	state := promptRequestSecurityState(c)
+	if state == nil || state.sessionBodyCaptured {
+		return
+	}
+	state.sessionBody = body
+	state.sessionBodyCaptured = true
+	state.sessionBodyMessages = messages
 }

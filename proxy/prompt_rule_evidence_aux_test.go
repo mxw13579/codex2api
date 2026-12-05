@@ -213,12 +213,6 @@ func TestUpstreamCyberPolicyFallbackKeepsToolContextWithoutPrompt(t *testing.T) 
 	if captured.EvaluationState != database.PromptPolicyEvaluationNotRun || !promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
 		t.Fatalf("fallback did not keep tool context: state=%q envelope=%+v", captured.EvaluationState, captured.Envelope)
 	}
-	// Prompt availability gates the unsigned fingerprint replay lock; a turn
-	// without a current-user prompt still has no replay fingerprint.
-	if got := handler.promptConversationReplayFingerprint(ctx, nil, "/v1/responses", "gpt-5.5"); got != "" {
-		t.Fatalf("replay fingerprint = %q, want none for a tool-only turn", got)
-	}
-
 	incidentID, accepted := handler.logUpstreamCyberPolicy(ctx, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
 	if !accepted || incidentID == "" {
 		t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)

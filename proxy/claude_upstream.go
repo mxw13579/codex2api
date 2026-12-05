@@ -339,7 +339,12 @@ func resolveClaudeRequestSessionIdentity(headers http.Header, body []byte) reque
 
 // claudeMetadataIdentity 只识别 Claude 的结构化身份，业务字符串/其他 JSON 不改写。
 func claudeMetadataIdentity(body []byte) map[string]json.RawMessage {
-	userID := gjson.GetBytes(body, "metadata.user_id")
+	return claudeMetadataIdentityFromUserID(gjson.GetBytes(body, "metadata.user_id"))
+}
+
+// claudeMetadataIdentityFromUserID is claudeMetadataIdentity for an already
+// looked-up metadata.user_id value.
+func claudeMetadataIdentityFromUserID(userID gjson.Result) map[string]json.RawMessage {
 	if userID.Type != gjson.String {
 		return nil
 	}

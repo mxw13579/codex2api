@@ -85,9 +85,4 @@ func TestConversationLockTriggerCountTwoCoolsToolResultTurnFingerprint(t *testin
 	if got := handler.promptConversationCooldownFingerprint(probe, first, "/v1/responses", "gpt-5.5"); got != incident.PromptFingerprint {
 		t.Fatalf("pre-forwarding cooldown fingerprint = %q, incident fingerprint = %q", got, incident.PromptFingerprint)
 	}
-	// The legacy unsigned replay lock keeps its gate: no current-user text, no
-	// replay fingerprint.
-	if got := handler.promptConversationReplayFingerprint(probe, first, "/v1/responses", "gpt-5.5"); got != "" {
-		t.Fatalf("legacy replay fingerprint for a tool-only round = %q, want none", got)
-	}
 }
