@@ -209,10 +209,14 @@ type opsResponseCache struct {
 	Expirations            uint64                 `json:"expirations"`
 	CountEvictions         uint64                 `json:"count_evictions"`
 	ByteEvictions          uint64                 `json:"byte_evictions"`
+	OversizeSkips          uint64                 `json:"oversize_skips"`
 	OversizeBypasses       uint64                 `json:"oversize_bypasses"`
 	OversizeRejections     uint64                 `json:"oversize_rejections"`
 	KnownUnavailableErrors uint64                 `json:"known_unavailable_errors"`
 	SkippedWrites          uint64                 `json:"skipped_writes"`
+	CompletedWrites        uint64                 `json:"completed_writes"`
+	CompletedWriteBytes    uint64                 `json:"completed_write_bytes"`
+	EvictedUnread          uint64                 `json:"evicted_unread"`
 	ChainOwners            int                    `json:"chain_owners"`
 	LastConfigSyncAt       string                 `json:"last_config_sync_at"`
 	LastConfigSyncError    string                 `json:"last_config_sync_error"`

@@ -11,6 +11,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/cache"
@@ -76,7 +77,24 @@ type responseCacheEntry struct {
 	// cache.NormalizeResponseContextItems form (admission normalization
 	// succeeded), so a backend write may skip normalizing them again.
 	normalized bool
+	// reads counts lookups that returned this entry. Some readers hold only
+	// the read lock, hence atomic. Feeds ResponseCacheStats.EvictedUnread.
+	reads atomic.Uint64
 }
+
+// markRead records one lookup that returned the entry's items.
+func (e *responseCacheEntry) markRead() {
+	e.reads.Add(1)
+}
+
+// responseCacheAdmission says why items enter L1: a completed response wrote
+// them, or a lookup hydrated them from the shared backend (and so read them).
+type responseCacheAdmission uint8
+
+const (
+	responseCacheAdmitPromotion responseCacheAdmission = iota
+	responseCacheAdmitCompletedWrite
+)
 
 type responseCacheConfig struct {
 	maxBytes            int64
@@ -133,6 +151,15 @@ type ResponseCacheStats struct {
 	// BackendWriteFailures includes explicit admission failures and backend
 	// errors. A failed shared write never makes an existing L1 hit unavailable.
 	BackendWriteFailures uint64
+	// CompletedWrites 是响应完成后交给本地准入的快照次数（HTTP / WS 完成写入与
+	// 原生 WS 快照；不含共享后端回填，也不含被写入策略跳过的），
+	// CompletedWriteBytes 是这些快照规范化后的逻辑字节合计（未进本地的也计入；
+	// 原生 WS 快照在规范化前就被超限拒绝的，按原始逻辑字节计）。
+	// EvictedUnread 是被过期、淘汰或替换移出本地时从未被读过的条目数；
+	// 回填条目由回填它的那次读取算作读过一次。
+	CompletedWrites     uint64
+	CompletedWriteBytes uint64
+	EvictedUnread       uint64
 }
 
 type responseCacheState struct {
@@ -362,7 +389,7 @@ func setResponseCache(owner, responseID string, items []json.RawMessage) {
 		return
 	}
 	storeKey := responseCacheStoreKey(owner, responseID)
-	runtimeItems, _, _, serial := admitResponseCacheWithTicket(storeKey, items)
+	runtimeItems, _, _, serial := admitCompletedResponseCacheWithTicket(storeKey, items)
 
 	respCache.mu.RLock()
 	runtimeCache := respCache.runtimeCache
@@ -393,7 +420,18 @@ func admitResponseCache(storeKey string, items []json.RawMessage) ([]json.RawMes
 
 // A ticket lets a backend writer borrow this exact admission after acquiring
 // capacity. Waiting writers must not pin bodies already evicted from L1.
+// This form admits items a lookup hydrated from the shared backend.
 func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitPromotion)
+}
+
+// admitCompletedResponseCacheWithTicket admits the snapshot of a completed
+// response; it is counted in CompletedWrites/CompletedWriteBytes.
+func admitCompletedResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitCompletedWrite)
+}
+
+func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission responseCacheAdmission) ([]json.RawMessage, bool, bool, uint64) {
 	respCache.mu.Lock()
 	defer respCache.mu.Unlock()
 	respCache.entrySerial++
@@ -401,6 +439,10 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 
 	native := strings.HasPrefix(storeKey, nativeWSCachePrefix)
 	if native && (len(items) > respCache.config.maxItems || responseContextLogicalBytes(items) > respCache.config.reconstructMaxBytes) {
+		if admission == responseCacheAdmitCompletedWrite {
+			respCache.stats.CompletedWrites++
+			respCache.stats.CompletedWriteBytes += uint64(responseContextLogicalBytes(items))
+		}
 		if existing := respCache.store[storeKey]; existing != nil {
 			respCache.removeEntryLocked(existing, responseCacheRemovalReplace)
 		}
@@ -414,6 +456,10 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 	var entryBytes int64
 	for _, item := range items {
 		entryBytes += int64(len(item))
+	}
+	if admission == responseCacheAdmitCompletedWrite {
+		respCache.stats.CompletedWrites++
+		respCache.stats.CompletedWriteBytes += uint64(entryBytes)
 	}
 	if entryBytes > respCache.stats.LargestSeenEntryBytes {
 		respCache.stats.LargestSeenEntryBytes = entryBytes
@@ -468,6 +514,10 @@ func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]j
 		bytes:      entryBytes,
 		expiresAt:  time.Now().Add(respCache.config.ttl),
 		normalized: normalized,
+	}
+	if admission == responseCacheAdmitPromotion {
+		// The hydrating lookup returns these items to its caller.
+		entry.markRead()
 	}
 	entry.element = respCache.lru.PushFront(entry)
 	respCache.store[storeKey] = entry
@@ -585,6 +635,9 @@ func (c *responseCacheState) removeEntryLocked(entry *responseCacheEntry, reason
 		return
 	}
 	delete(c.store, entry.key)
+	if entry.reads.Load() == 0 {
+		c.stats.EvictedUnread++
+	}
 	// Preserve a bounded identity fence after Redis-backed eviction so an old
 	// asynchronous result cannot overwrite a newer admission's failure state.
 	if c.backendPersistsKeyLocked(entry.key) && reason != responseCacheRemovalReplace && c.markers[entry.key] == nil {
@@ -857,6 +910,7 @@ func lookupResponseCacheResultWithOwnership(owner, responseID string, borrow boo
 			expired = true
 		} else {
 			respCache.lru.MoveToFront(entry.element)
+			entry.markRead()
 			// entry.items 插入后不可变（admit 时已存私有克隆），
 			// 取引用后在锁外克隆，避免大条目命中时锁内做兆级拷贝。
 			items := entry.items

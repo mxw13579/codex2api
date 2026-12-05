@@ -53,6 +53,7 @@ func nativeWSLocalLookup(owner, responseID string) responseCacheLookupResult {
 	defer respCache.mu.Unlock()
 	if entry := respCache.store[key]; entry != nil && time.Now().Before(entry.expiresAt) {
 		respCache.lru.MoveToFront(entry.element)
+		entry.markRead()
 		return responseCacheLookupResult{Kind: responseCacheLookupHit, Source: responseCacheSourceLocal,
 			Items: append([]json.RawMessage(nil), entry.items...), nativeProvenance: entry.nativeProvenance}
 	}
@@ -174,7 +175,7 @@ func cacheNativeWSContext(snapshot nativeWSCompletedContext) {
 	// 保留不透明输出，恢复时核对账号兼容性；不能丢掉必要推理后声称上下文完整。
 	items = mergeResponsesWSContext(items, outputs)
 	key := responseCacheStoreKey(owner, responseID)
-	items, admitted, _, serial := admitResponseCacheWithTicket(key, items)
+	items, admitted, _, serial := admitCompletedResponseCacheWithTicket(key, items)
 	respCache.mu.RLock()
 	expiresAt := time.Now().Add(respCache.config.ttl)
 	respCache.mu.RUnlock()
