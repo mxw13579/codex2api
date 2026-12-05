@@ -562,6 +562,7 @@ func (h *Handler) promptPolicyFullEvidenceEnvelope(c *gin.Context, endpoint, mod
 	if transport == "" {
 		transport = promptfilter.TransportHTTP
 	}
+	notePromptRequestEnvelopeBuild(c)
 	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
 		body, endpoint, model, model, transport, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
 	)
@@ -620,6 +621,7 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 		return fallback, false
 	}
 	cfg := h.promptFilterConfigForRequest(c)
+	notePromptRequestEnvelopeBuild(c)
 	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
 		body, endpoint, model, model, promptfilter.TransportHTTP, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
 	)

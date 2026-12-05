@@ -303,7 +303,7 @@ func TestConversationLockHotPathMakesNoTableQueries(t *testing.T) {
 	body := promptRequestBody(t, "synthetic hot path prompt")
 	promptLockSignedCYB(t, handler, "hot-path-cyb", promptLockSessionA, body)
 	blatant := promptRequestBody(t, blatantIntentBlockedByLocalRegex)
-	local, _ := promptLockUnsigned("/v1/responses", "hot-path-codex", "198.51.100.9:1234", 999, blatant)
+	local, _ := promptLockUnsigned("/v1/responses", "hot-path-codex-session", "198.51.100.9:1234", 999, blatant)
 	if !handler.inspectPromptFilterOpenAI(local, blatant, "/v1/responses", "gpt-5.5") {
 		t.Fatal("anchor sample was not blocked locally")
 	}
@@ -321,11 +321,11 @@ func TestConversationLockHotPathMakesNoTableQueries(t *testing.T) {
 		if code := promptLockInspect(t, handler, cooled, cooledRecorder, body); code != promptUserCyberCooldownReasonCode {
 			t.Fatalf("user cooldown code = %q", code)
 		}
-		codex, codexRecorder := promptLockUnsigned("/v1/responses", "hot-path-codex", "198.51.100.9:1234", 999, body)
+		codex, codexRecorder := promptLockUnsigned("/v1/responses", "hot-path-codex-session", "198.51.100.9:1234", 999, body)
 		if code := promptLockInspect(t, handler, codex, codexRecorder, body); code != promptConversationLockedReasonCode {
 			t.Fatalf("locked codex session code = %q", code)
 		}
-		free, freeRecorder := promptLockUnsigned("/v1/responses", "hot-path-free", "198.51.100.9:1234", 999, body)
+		free, freeRecorder := promptLockUnsigned("/v1/responses", "hot-path-free-session", "198.51.100.9:1234", 999, body)
 		if code := promptLockInspect(t, handler, free, freeRecorder, body); code != "" {
 			t.Fatalf("unlocked codex session code = %q", code)
 		}
@@ -368,6 +368,10 @@ func promptLockPercentiles(samples []time.Duration) (time.Duration, time.Duratio
 	return samples[len(samples)/2], samples[len(samples)*99/100]
 }
 
+// The pre-forwarding checks (conversation lock and fingerprint cooldown) stay
+// within 0.2 ms at p99 on a request body of several hundred KB, with another
+// session locked and a legacy fingerprint_replay row keeping the fingerprint
+// gate open. Unsigned requests never assemble an inspection envelope there.
 func TestConversationLockHotPathLatency(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, mode := range []string{"memory", "shared"} {
@@ -378,22 +382,59 @@ func TestConversationLockHotPathLatency(t *testing.T) {
 				tc = newPromptLockSharedCache(tc)
 			}
 			handler := newPromptLockHandlerForDB(t, db, tc, nil)
-			body := promptRequestBody(t, "synthetic latency prompt")
+			body := promptRequestBody(t, strings.Repeat("synthetic latency prompt with ordinary module notes. ", 8000))
+			if len(body) < 300<<10 {
+				t.Fatalf("latency body is %d bytes, want several hundred KB", len(body))
+			}
 			promptLockSignedCYB(t, handler, "latency-cyb", promptLockSessionA, body)
-			waitPromptConversationLockPersisted(t, handler)
 			runtime := handler.promptConversationLocks()
+			policy := handler.store.GetPromptFilterConfig().Advanced.Enforcement.ConversationLockPolicy()
+			// Another unsigned session is locked, and a legacy content-keyed
+			// replay row keeps the fingerprint gate open.
+			lockedIdentity := promptSessionLockIdentityFor(t, 999, "latency-locked-session")
+			runtime.activate(t.Context(), handler.cache, database.PromptConversationLockInput{
+				LockKey: lockedIdentity.LockKey, IdentityKind: lockedIdentity.Kind, Platform: lockedIdentity.Platform,
+				NewAPIUserID: lockedIdentity.NewAPIUserID, SessionFingerprint: lockedIdentity.SessionFingerprint, SessionHash: lockedIdentity.SessionHash,
+				DecisionID: "latency-locked", ReasonCode: newAPIUpstreamCyberPolicyReasonCode, LockedAt: time.Now().UTC(),
+			}, policy)
+			legacy := promptfilter.PromptEvidenceFingerprint("synthetic latency prompt with ordinary module notes.")
+			runtime.activate(t.Context(), handler.cache, database.PromptConversationLockInput{
+				LockKey: promptfilter.StableEvidenceFingerprint("legacy-replay", legacy), IdentityKind: database.PromptConversationLockIdentityFingerprintReplay,
+				Platform: promptFingerprintReplayPlatform, NewAPIUserID: "apikey:999|ip:legacy", SessionFingerprint: legacy[:32], SessionHash: legacy,
+				DecisionID: "latency-legacy", ReasonCode: promptFingerprintReplayReasonCode, LockedAt: time.Now().UTC(),
+			}, policy)
+			waitPromptConversationLockPersisted(t, handler)
+			if !runtime.fingerprintGateOpen(t.Context(), handler.cache) {
+				t.Fatal("precondition: the legacy replay row did not open the fingerprint gate")
+			}
 			locked, _ := promptLockSigned(t, "latency-locked", promptLockSessionA, body)
 			other := signedBoundNewAPIPolicyContext(t, "latency-other", newAPIIdentity{UserID: "77", ClientIP: "203.0.113.20"}, body, 101, "gateway-a", "gateway-a-secret", promptLockSessionB)
 			setIngressRequestBodyIfAbsent(other, body)
-			codex, _ := promptLockUnsigned("/v1/responses", "latency-codex", "198.51.100.9:1234", 999, body)
+			codex, _ := promptLockUnsigned("/v1/responses", "latency-codex-session", "198.51.100.9:1234", 999, body)
+			codexLocked, _ := promptLockUnsigned("/v1/responses", "latency-locked-session", "198.51.100.9:1234", 999, body)
+			codexNoSession, _ := promptLockUnsigned("/v1/responses", "", "198.51.100.9:1234", 999, body)
 			cases := []struct {
-				name   string
-				c      *gin.Context
-				locked bool
-			}{{"signed_locked", locked, true}, {"signed_unlocked", other, false}, {"codex_unlocked", codex, false}}
+				name     string
+				c        *gin.Context
+				locked   bool
+				unsigned bool
+			}{
+				{"signed_locked", locked, true, false},
+				{"signed_unlocked", other, false, false},
+				{"codex_unlocked", codex, false, true},
+				{"codex_locked", codexLocked, true, true},
+				{"codex_no_session", codexNoSession, false, true},
+			}
+			check := func(c *gin.Context, cfg promptfilter.Config) bool {
+				if _, got := handler.activePromptConversationLock(c, cfg, body, "/v1/responses", "gpt-5.5"); got {
+					return true
+				}
+				_, cooled := handler.activePromptFingerprintCooldown(c, cfg, body, "/v1/responses", "gpt-5.5")
+				return cooled
+			}
 			for _, item := range cases {
 				cfg := handler.promptFilterConfigForRequest(item.c)
-				if _, got := handler.activePromptConversationLock(item.c, cfg, body, "/v1/responses", "gpt-5.5"); got != item.locked {
+				if got := check(item.c, cfg); got != item.locked {
 					t.Fatalf("%s locked=%t", item.name, got)
 				}
 			}
@@ -404,13 +445,18 @@ func TestConversationLockHotPathLatency(t *testing.T) {
 				samples := make([]time.Duration, iterations)
 				for index := 0; index < iterations; index++ {
 					started := time.Now()
-					_, _ = handler.activePromptConversationLock(item.c, cfg, body, "/v1/responses", "gpt-5.5")
+					_ = check(item.c, cfg)
 					samples[index] = time.Since(started)
 				}
 				p50, p99 := promptLockPercentiles(samples)
-				t.Logf("mode=%s case=%s iterations=%d p50=%s p99=%s race=%t", mode, item.name, iterations, p50, p99, promptLockRaceEnabled)
+				t.Logf("mode=%s case=%s body=%dKB iterations=%d p50=%s p99=%s race=%t", mode, item.name, len(body)>>10, iterations, p50, p99, promptLockRaceEnabled)
 				if !promptLockRaceEnabled && p99 > 200*time.Microsecond {
 					t.Errorf("mode=%s case=%s p99=%s exceeds 0.2ms", mode, item.name, p99)
+				}
+				if item.unsigned {
+					if n := promptRequestEnvelopeBuildCount(item.c); n != 0 {
+						t.Errorf("mode=%s case=%s assembled %d inspection envelopes on the lock path", mode, item.name, n)
+					}
 				}
 			}
 		})
@@ -435,7 +481,7 @@ func benchmarkPromptConversationLockCheck(b *testing.B, shared, lockedSession bo
 	handler := NewHandler(store, db, nil, nil)
 	handler.SetRuntimeCache(tc)
 	body := []byte(`{"model":"gpt-5.5","input":"synthetic benchmark prompt"}`)
-	c, _ := promptLockGoldenUnsignedContext("/v1/responses", "bench-session", "198.51.100.9:1234", 999, body)
+	c, _ := promptLockGoldenUnsignedContext("/v1/responses", "bench-session-0001", "198.51.100.9:1234", 999, body)
 	if lockedSession {
 		identity, ok := promptConversationLockFallbackIdentity(c)
 		if !ok {
@@ -635,8 +681,10 @@ func TestConversationLockTriggerCountTwoCodexSession(t *testing.T) {
 		handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
 	}
 	cyb(first)
+	// The first CYB only counts: an unsigned session has no content cooldown,
+	// so replaying the rejected prompt is forwarded.
 	replay, replayRecorder := promptLockUnsigned("/v1/responses", "tc2-codex-session", "198.51.100.9:1234", 999, first)
-	if code := promptLockInspect(t, handler, replay, replayRecorder, first); code != promptFingerprintReplayReasonCode {
+	if code := promptLockInspect(t, handler, replay, replayRecorder, first); code != "" {
 		t.Fatalf("codex replay code = %q", code)
 	}
 	free, freeRecorder := promptLockUnsigned("/v1/responses", "tc2-codex-session", "198.51.100.9:1234", 999, other)

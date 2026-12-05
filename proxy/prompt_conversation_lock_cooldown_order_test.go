@@ -59,11 +59,11 @@ func TestConversationLockFingerprintCooldownMatchesRecordForOversizedPrompt(t *t
 	}
 }
 
-// A WebSocket connection keeps one gin context for all frames. Before the fix
-// the fingerprint cooldown was checked before the frame's evaluation, so it
-// read the learning evidence captured from the previous frame: after a first
-// CYB every later frame on the connection was rejected, whatever it contained.
-func TestConversationLockFingerprintCooldownWebSocketUsesCurrentFrame(t *testing.T) {
+// A WebSocket connection keeps one gin context for all frames. An unsigned
+// connection is restricted by its session alone: after a first CYB neither the
+// same prompt nor a different one is cooled by content; the second CYB on the
+// session locks it and every later frame of that session is rejected.
+func TestConversationLockUnsignedWebSocketCountsSessionNotContent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler, _ := newPromptConversationLockTestHandler(t)
 	setPromptLockConfig(handler, func(cfg *promptfilter.Config) { cfg.Advanced.Enforcement.ConversationLockTriggerCount = 2 })
@@ -76,11 +76,12 @@ func TestConversationLockFingerprintCooldownWebSocketUsesCurrentFrame(t *testing
 	c.Set(contextAPIKeyID, int64(101))
 	frame := func(body []byte, eventID string) bool {
 		t.Helper()
-		// The per-turn boundary of handleResponsesWebSocket.
-		resetPromptRequestSecurityFrame(c)
+		// The per-turn boundary of forwardResponsesWebSocketTurn; the ingress
+		// body is left to production code.
 		releasePromptRequestFrameBody(c)
-		setIngressRequestBodyIfAbsent(c, body)
-		c.Set("raw_body", body)
+		resetPromptRequestSecurityFrame(c)
+		capturePromptConversationSessionBody(c, body, false)
+		resetPromptPolicyRequestCorrelationID(c)
 		blocked, _ := handler.inspectPromptFilterOpenAIForWebSocket(c, nil, body, "/v1/responses", "gpt-5.5", eventID)
 		return blocked
 	}
@@ -91,16 +92,20 @@ func TestConversationLockFingerprintCooldownWebSocketUsesCurrentFrame(t *testing
 	handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
 
 	if frame(other, "ws-cooldown-2") {
-		t.Fatal("a different prompt on the same connection was rejected by the previous frame's fingerprint cooldown")
+		t.Fatal("a different prompt on the same connection was rejected after one CYB")
 	}
-	if !frame(risky, "ws-cooldown-3") {
-		t.Fatal("replaying the cooled prompt on the same connection was forwarded")
+	if frame(risky, "ws-cooldown-3") {
+		t.Fatal("replaying the rejected prompt was cooled by content after one CYB")
+	}
+	handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	if !frame(other, "ws-cooldown-4") {
+		t.Fatal("the session was not locked by its second CYB")
 	}
 }
 
-// The post-evaluation fingerprint cooldown covers the chat completions and
-// Anthropic messages entries as well (Codex-local session identity).
-func TestConversationLockFingerprintCooldownCoversChatAndMessages(t *testing.T) {
+// Chat completions and Anthropic messages count unsigned CYBs per session as
+// well; the prompt content plays no part.
+func TestConversationLockUnsignedSessionCoversChatAndMessages(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cases := []struct {
 		name     string
@@ -127,23 +132,29 @@ func TestConversationLockFingerprintCooldownCoversChatAndMessages(t *testing.T) 
 			session := "cooldown-" + tc.name + "-session"
 			risky := tc.body("synthetic " + tc.name + " risky prompt")
 			other := tc.body("please summarize the synthetic " + tc.name + " notes")
-			request := func(body []byte) (*gin.Context, *httptest.ResponseRecorder) {
+			request := func(session string, body []byte) (*gin.Context, *httptest.ResponseRecorder) {
 				return promptLockUnsigned(tc.endpoint, session, "198.51.100.9:1234", 999, body)
 			}
 
-			c, _ := request(risky)
+			c, _ := request(session, risky)
 			if tc.inspect(handler, c, risky, tc.model) {
 				t.Fatal("first request was rejected locally")
 			}
 			handler.logUpstreamCyberPolicy(c, tc.endpoint, tc.model, []byte(`{"error":{"code":"cyber_policy"}}`))
 
-			replay, replayRecorder := request(risky)
-			if !tc.inspect(handler, replay, risky, tc.model) || !strings.Contains(replayRecorder.Body.String(), promptFingerprintReplayReasonCode) {
-				t.Fatalf("replayed prompt was not cooled: %s", replayRecorder.Body.String())
+			replay, replayRecorder := request(session, risky)
+			if tc.inspect(handler, replay, risky, tc.model) {
+				t.Fatalf("replayed prompt was cooled by content after one CYB: %s", replayRecorder.Body.String())
 			}
-			free, freeRecorder := request(other)
-			if tc.inspect(handler, free, other, tc.model) {
-				t.Fatalf("different prompt was cooled: %s", freeRecorder.Body.String())
+			handler.logUpstreamCyberPolicy(replay, tc.endpoint, tc.model, []byte(`{"error":{"code":"cyber_policy"}}`))
+
+			locked, lockedRecorder := request(session, other)
+			if !tc.inspect(handler, locked, other, tc.model) || !strings.Contains(lockedRecorder.Body.String(), promptConversationLockedReasonCode) {
+				t.Fatalf("second CYB did not lock the session: %s", lockedRecorder.Body.String())
+			}
+			free, freeRecorder := request("cooldown-"+tc.name+"-other-session", risky)
+			if tc.inspect(handler, free, risky, tc.model) {
+				t.Fatalf("another session with the same prompt was restricted: %s", freeRecorder.Body.String())
 			}
 		})
 	}

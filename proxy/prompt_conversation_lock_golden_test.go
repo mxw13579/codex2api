@@ -39,7 +39,10 @@ var (
 	promptLockGoldenUUID      = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 	promptLockGoldenHex64     = regexp.MustCompile(`\b[0-9a-f]{64}\b`)
 	promptLockGoldenRemaining = regexp.MustCompile(`剩余约 [^；，,]*`)
-	promptLockGoldenRFC3339   = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`)
+	// promptLockGoldenResumes normalizes the remaining time of the unsigned
+	// conversation-lock message ("约 <remaining> 后恢复").
+	promptLockGoldenResumes = regexp.MustCompile(`约 [^；，,]* 后恢复`)
+	promptLockGoldenRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`)
 )
 
 func promptLockGoldenString(value string) string {
@@ -49,6 +52,7 @@ func promptLockGoldenString(value string) string {
 	value = promptLockGoldenUUID.ReplaceAllString(value, "<uuid>")
 	value = promptLockGoldenHex64.ReplaceAllString(value, "<hex64>")
 	value = promptLockGoldenRemaining.ReplaceAllString(value, "剩余约 <remaining>")
+	value = promptLockGoldenResumes.ReplaceAllString(value, "约 <remaining> 后恢复")
 	return value
 }
 

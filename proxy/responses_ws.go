@@ -333,6 +333,11 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// connection identity only while its binding remains valid, and never reuse a
 	// prior frame's config or body digest.
 	resetPromptRequestSecurityFrame(c)
+	// The conversation session signal of this frame reads the frame exactly as
+	// the client sent it, before normalization, model mapping or any field the
+	// relay writes (e.g. a derived prompt_cache_key). The frame state above is
+	// fresh, so one frame never sees another frame's session.
+	capturePromptConversationSessionBody(c, rawPayload, false)
 	resetPromptPolicyRequestCorrelationID(c)
 	resetUpstreamRequestTrace(c)
 	// realtime 路径每轮复用同一个 c；选号前出错时日志账号应为 0，不能沿用上一轮。
@@ -2066,7 +2071,7 @@ func (h *Handler) writePromptCyberRestrictionWebSocket(c *gin.Context, conn *web
 		_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, newAPIPolicyDecisionDetails(metadata)))
 		return true, true
 	}
-	_ = writeResponsesWSErrorForContext(c, conn, promptCyberRestrictionAPIError(restriction, nil))
+	_ = writeResponsesWSErrorForContext(c, conn, unsignedPromptCyberRestrictionAPIError(restriction))
 	return true, false
 }
 

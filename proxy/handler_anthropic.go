@@ -574,6 +574,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 跨 attempt 继承事件与语义字节预算，严禁每次 attempt 重建。
 	requestGuard := outputguard.NewRequestGuard(nativeGuardCoreConfig())
 	h.capturePromptRequestIngress(c, rawBody)
+	capturePromptConversationSessionBody(c, rawBody, true)
 
 	if len(rawBody) == 0 {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")

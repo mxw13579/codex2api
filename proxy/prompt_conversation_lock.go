@@ -14,10 +14,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -29,6 +31,11 @@ const (
 	promptConversationLockedMessage    = "当前对话因上游 CYB 已被锁定。本次锁定拦截不会重复累计处罚；可等待自动到期，或由管理员在「Prompt 检查 → 风险画像 → 会话详情」手动解锁。解除后再次触发 CYB 可能会停用账号。"
 	promptUserCyberCooldownReasonCode  = "user_cyber_cooldown"
 	promptUserCyberCooldownMessage     = "该用户因上游 CYB 现处于安全冷却期。冷却期间的新请求不会继续转发，也不会重复累计处罚；可等待自动到期，或由管理员在「Prompt 检查 → 风险画像 → 用户详情」手动解除冷却。"
+	// promptUnsignedConversationLockedMessageFormat is what a client without a
+	// verified NewAPI identity sees for a conversation locked after upstream
+	// CYBs: remaining time, then the error code. No console path or internal
+	// terms; the signed NewAPI response keeps its own text.
+	promptUnsignedConversationLockedMessageFormat = "当前对话因多次触发上游安全策略已暂停，约 %s 后恢复；请稍后重试或新建对话。错误码：%s。"
 )
 
 type promptCyberRestriction struct {
@@ -95,25 +102,134 @@ func promptSessionFingerprint32(value string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// promptConversationSessionSignal 提取 Codex 客户端自带的稳定会话标识。Codex
-// 请求必带 x-codex-* 头,其中 window-id / installation-id 与 session-id 头一起
-// 构成不依赖 NewAPI 的会话身份。
+// promptConversationSessionMinLength is the shortest client session value that
+// counts as a conversation identity (after trimming). Shorter values such as
+// "default" or "1" are shared by unrelated users and would merge them into one
+// conversation; they are skipped and the next source is tried.
+const promptConversationSessionMinLength = 16
+
+// promptConversationSessionHeaders are the request headers that carry a
+// client's own conversation identifier, in priority order. Idempotency-Key is
+// deliberately absent (SDKs generate one per request), and so are installation
+// identifiers (they name a machine, not a conversation).
+var promptConversationSessionHeaders = [...]string{
+	"X-Session-ID", "OpenAI-Session-ID", "Session-ID",
+	"Session_id", "Conversation-Id", "Conversation_id", "X-Session-Affinity", "Thread-Id", "X-Claude-Code-Session-Id",
+}
+
+// promptConversationSessionValue returns value trimmed when it is long enough
+// to identify one conversation, otherwise "".
+func promptConversationSessionValue(value string) string {
+	value = strings.TrimSpace(value)
+	if utf8.RuneCountInString(value) < promptConversationSessionMinLength {
+		return ""
+	}
+	return value
+}
+
+// promptConversationSessionSignal returns the conversation identifier the
+// client itself sent, or "" when it sent none. Sources, first match wins:
+//
+//  1. headers X-Session-ID, OpenAI-Session-ID, Session-ID;
+//  2. headers Session_id, Conversation-Id, Conversation_id, X-Session-Affinity,
+//     Thread-Id, X-Claude-Code-Session-Id;
+//  3. body prompt_cache_key;
+//  4. /v1/messages body metadata.user_id session_id;
+//  5. body client_metadata.x-codex-window-id, then header X-Codex-Window-Id.
+//
+// The body sources read only the client body an entry captured through
+// capturePromptConversationSessionBody; entries that capture none (images,
+// alpha search, grok media) use headers only. Nothing the relay derives or
+// writes (the API-key derived prompt_cache_key, content seeds, random or
+// per-account session IDs) is ever read. The result is resolved once per
+// request (or WebSocket frame) and reused by the lock check, the upstream-CYB
+// counting/lock and the audit session_hash.
 func promptConversationSessionSignal(c *gin.Context) string {
 	if c == nil {
 		return ""
 	}
-	if value := promptSessionID(c); value != "" {
-		return value
+	state := promptRequestSecurityState(c)
+	if state != nil && state.sessionSignalReady {
+		return state.sessionSignal
 	}
-	body := ingressRequestBody(c, nil)
-	for _, path := range []string{"client_metadata.x-codex-window-id", "client_metadata.x-codex-installation-id"} {
-		if value := strings.TrimSpace(gjson.GetBytes(body, path).String()); value != "" {
-			return value
+	var headers http.Header
+	if c.Request != nil {
+		headers = c.Request.Header
+	}
+	value := ""
+	for _, name := range promptConversationSessionHeaders {
+		if value = promptConversationSessionValue(headers.Get(name)); value != "" {
+			break
 		}
 	}
-	for _, name := range []string{"X-Codex-Window-Id", "X-Codex-Installation-Id", "Thread-Id"} {
-		if value := strings.TrimSpace(c.GetHeader(name)); value != "" {
-			return value
+	final := value != ""
+	if !final && state != nil && state.sessionBodyCaptured {
+		value = promptConversationBodySessionSignal(requestBodyFieldsFromGin(c), state.sessionBody, state.sessionBodyMessages)
+		final = true
+	}
+	if value == "" {
+		value = promptConversationSessionValue(headers.Get("X-Codex-Window-Id"))
+	}
+	// A header-only answer is cached only when a higher-priority header decided
+	// it; otherwise an entry may still capture its body (none does before the
+	// first lookup, but the order must not depend on that).
+	if final && state != nil {
+		state.sessionSignal = value
+		state.sessionSignalReady = true
+	}
+	return value
+}
+
+// promptConversationBodySessionSignal reads the body sources of
+// promptConversationSessionSignal: top-level members only, through the
+// request's field snapshot when it has one, otherwise in one top-level pass.
+// Only string values count. The result never aliases body.
+func promptConversationBodySessionSignal(fields *jsonbody.Fields, body []byte, messages bool) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var cacheKey, userID, windowID gjson.Result
+	if fields != nil {
+		cacheKey = fields.Get(body, "prompt_cache_key")
+	} else {
+		keys := []string{"prompt_cache_key", "client_metadata", "metadata"}
+		if !messages {
+			keys = keys[:2]
+		}
+		values, ok := jsonbody.TopLevel(body, keys...)
+		if !ok {
+			return ""
+		}
+		cacheKey = values[0]
+		windowID = values[1].Get("x-codex-window-id")
+		if messages {
+			userID = values[2].Get("user_id")
+		}
+	}
+	if cacheKey.Type == gjson.String {
+		if value := promptConversationSessionValue(cacheKey.String()); value != "" {
+			return strings.Clone(value)
+		}
+	}
+	if messages {
+		if fields != nil {
+			userID = fields.Get(body, "metadata.user_id")
+		}
+		if metadata := claudeMetadataIdentityFromUserID(userID); metadata != nil {
+			var raw string
+			if json.Unmarshal(metadata["session_id"], &raw) == nil {
+				if value := promptConversationSessionValue(raw); value != "" {
+					return value
+				}
+			}
+		}
+	}
+	if fields != nil {
+		windowID = fields.Get(body, "client_metadata.x-codex-window-id")
+	}
+	if windowID.Type == gjson.String {
+		if value := promptConversationSessionValue(windowID.String()); value != "" {
+			return strings.Clone(value)
 		}
 	}
 	return ""
@@ -273,6 +389,21 @@ func promptCyberRestrictionAPIError(restriction promptCyberRestriction, signedDe
 	)
 }
 
+// unsignedPromptCyberRestrictionAPIError is the answer to a request without a
+// verified NewAPI identity whose conversation is locked: a plain message with
+// the remaining time and the error code, and details without the console path.
+// The signed NewAPI answer (sendNewAPIPromptCyberRestriction) keeps its text.
+func unsignedPromptCyberRestrictionAPIError(restriction promptCyberRestriction) *api.APIError {
+	message := restriction.Message
+	if restriction.Scope == database.PromptConversationRestrictionScopeConversation {
+		message = fmt.Sprintf(promptUnsignedConversationLockedMessageFormat,
+			promptCyberRestrictionRemainingText(restriction.RetryAfterSeconds), restriction.ReasonCode)
+	}
+	details := promptCyberRestrictionDetails(restriction, nil)
+	delete(details, "manual_unlock_path")
+	return api.NewAPIErrorWithDetails(api.ErrorCode(restriction.ReasonCode), message, api.ErrorTypeInvalidRequest, details)
+}
+
 func writePromptCyberRestrictionHeaders(c *gin.Context, restriction promptCyberRestriction) {
 	if c == nil {
 		return
@@ -323,8 +454,10 @@ func promptCyberRestrictionLock(item *database.PromptConversationLock, exactConv
 }
 
 // promptConversationLockFallbackIdentity 在没有 NewAPI 透传签名时,用下游
-// API Key 加 Codex 自带会话标识构成锁定身份。没有这条降级路径,未接 NewAPI 的
+// API Key 加客户端自己发来的会话标识构成锁定身份。没有这条降级路径,未接 NewAPI 的
 // 部署完全无法锁定会话,拦截就只能逐条命中,无法封死一个正在试探的会话。
+// 没有会话标识(或标识太短)时没有身份:未签名请求不按输入内容、IP 或单独的
+// 下游 Key 锁定,共用一个 Key 的全体客户才不会被一起锁住。
 func promptConversationLockFallbackIdentity(c *gin.Context) (promptConversationLockIdentity, bool) {
 	if c == nil {
 		return promptConversationLockIdentity{}, false
@@ -344,39 +477,6 @@ func promptConversationLockFallbackIdentity(c *gin.Context) (promptConversationL
 		NewAPIUserID:       subject,
 		SessionFingerprint: fingerprint,
 		SessionHash:        promptConversationLockFallbackSessionHash(c),
-	}, true
-}
-
-// promptConversationFingerprintReplayIdentity is the last-resort identity for
-// unsigned requests that have neither a verified NewAPI user nor a stable
-// Codex session signal. It requires the client IP hash and scopes the lock to
-// the API key, so a shared key cannot be globally blocked.
-func (h *Handler) promptConversationFingerprintReplayIdentity(c *gin.Context, signedBody []byte, endpoint, model string) (promptConversationLockIdentity, bool) {
-	if h == nil || c == nil {
-		return promptConversationLockIdentity{}, false
-	}
-	apiKeyID := requestAPIKeyID(c)
-	if apiKeyID == 0 {
-		return promptConversationLockIdentity{}, false
-	}
-	audit := h.capturePromptFilterAuditContext(c)
-	clientIPHash := strings.TrimSpace(audit.ClientIPHash)
-	if clientIPHash == "" {
-		return promptConversationLockIdentity{}, false
-	}
-	fingerprint := h.promptConversationReplayFingerprint(c, signedBody, endpoint, model)
-	if len(fingerprint) != sha256.Size*2 {
-		return promptConversationLockIdentity{}, false
-	}
-	subject := fmt.Sprintf("apikey:%d:ip:%s", apiKeyID, clientIPHash)
-	scope := strings.Join([]string{subject, fingerprint}, "\x00")
-	return promptConversationLockIdentity{
-		Kind:               database.PromptConversationLockIdentityFingerprintReplay,
-		LockKey:            promptfilter.StableEvidenceFingerprint("prompt-fingerprint-replay-lock", scope),
-		Platform:           promptFingerprintReplayPlatform,
-		NewAPIUserID:       subject,
-		SessionFingerprint: fingerprint[:32],
-		SessionHash:        fingerprint,
 	}, true
 }
 
@@ -412,34 +512,15 @@ func (h *Handler) promptConversationEvidence(c *gin.Context, signedBody []byte, 
 // fingerprint rule shared by the upstream-CYB incident, the first-hit
 // fingerprint cooldown and the pre-forwarding cooldown check.
 
-// promptConversationReplayFingerprint keys the legacy unsigned fingerprint
-// replay lock. It keeps the d482b408 gate: evidence without captured text never
-// produced a replay fingerprint, so default behavior is unchanged.
-func (h *Handler) promptConversationReplayFingerprint(c *gin.Context, signedBody []byte, endpoint, model string) string {
-	captured, ok := h.promptConversationEvidence(c, signedBody, endpoint, model)
-	if !ok {
-		return ""
-	}
-	return promptPolicyEvidenceFingerprintFor(captured)
-}
-
 // promptConversationCooldownFingerprint keys the first-hit fingerprint cooldown
-// (ConversationLockTriggerCount > 1). Unlike the legacy replay key it does not
-// require captured current-user text, so a turn whose incident fingerprint is
-// non-public (for example tool context only) is cooled as well.
+// of verified NewAPI requests (ConversationLockTriggerCount > 1, or session-only
+// mode without a session). It does not require captured current-user text, so
+// a turn whose incident fingerprint is non-public (for example tool context
+// only) is cooled as well. Unsigned requests never reach it: their lock is
+// keyed by the client's session identifier only.
 func (h *Handler) promptConversationCooldownFingerprint(c *gin.Context, signedBody []byte, endpoint, model string) string {
 	captured, _ := h.promptConversationEvidence(c, signedBody, endpoint, model)
 	return promptPolicyEvidenceFingerprintFor(captured)
-}
-
-func (h *Handler) unsignedUpstreamCyberLockIdentity(c *gin.Context, signedBody []byte, endpoint, model string) (promptConversationLockIdentity, string, bool) {
-	if identity, ok := promptConversationLockFallbackIdentity(c); ok {
-		return identity, newAPIUpstreamCyberPolicyReasonCode, true
-	}
-	if identity, ok := h.promptConversationFingerprintReplayIdentity(c, signedBody, endpoint, model); ok {
-		return identity, promptFingerprintReplayReasonCode, true
-	}
-	return promptConversationLockIdentity{}, "", false
 }
 
 // resolvePromptConversationLockIdentity 优先使用已验证的 NewAPI 身份,缺失时
@@ -556,6 +637,10 @@ type promptConversationLockRuntime struct {
 	persistRunning atomic.Bool
 	persistPending atomic.Int64
 	persistDropped atomic.Int64
+
+	// rejectedLog rate-limits the [PromptLock] rejected line per conversation.
+	rejectedLogMu sync.Mutex
+	rejectedLog   map[string]promptLockRejectedLogEntry
 }
 
 func newPromptConversationLockRuntime(store promptConversationLockStore) *promptConversationLockRuntime {
@@ -1450,6 +1535,7 @@ func (r *promptConversationLockRuntime) maybeSweep(policy promptfilter.Conversat
 			delete(r.hits, key)
 		}
 	}
+	r.sweepRejectedLog(now)
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,36 +1669,31 @@ func (h *Handler) activePromptConversationLock(c *gin.Context, cfg promptfilter.
 		return nil, false
 	}
 
-	// 未接入签名 NewAPI 的部署只按 API Key + Codex 会话锁定当前会话；不应用
-	// 用户级冷却，避免共享 Key 下不同用户相互影响。
-	if identity, ok := promptConversationLockFallbackIdentity(c); ok {
-		values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
-		if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.TTL, values, sharedOK); item != nil {
-			return promptCyberRestrictionLock(item, true), true
-		}
-		return nil, false
-	}
-	if !runtime.fingerprintGateOpen(ctx, h.cache) {
-		return nil, false
-	}
-	identity, ok := h.promptConversationFingerprintReplayIdentity(c, signedBody, endpoint, model)
+	// 未接入签名 NewAPI 的请求只按 API Key + 客户端会话标识锁定当前会话；不应用
+	// 用户级冷却，也不按输入内容冷却，避免共享 Key 下不同用户相互影响。没有会话
+	// 标识的请求直接放行，判锁路径不组装检查输入。
+	identity, ok := promptConversationLockFallbackIdentity(c)
 	if !ok {
 		return nil, false
 	}
 	values, sharedOK := runtime.readShared(ctx, h.cache, []string{identity.LockKey})
-	if item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.UserCooldown, values, sharedOK); item != nil {
-		return promptCyberRestrictionLock(item, true), true
+	item := runtime.lockFor(ctx, h.cache, identity.LockKey, policy.TTL, values, sharedOK)
+	if item == nil {
+		return nil, false
 	}
-	return nil, false
+	h.logPromptLockRejected(c, runtime, identity, item, policy, endpoint, model)
+	return promptCyberRestrictionLock(item, true), true
 }
 
 // activePromptFingerprintCooldown answers the first-hit fingerprint cooldown
-// (ConversationLockTriggerCount > 1) of the request's conversation. Callers run
-// it after local evaluation, before forwarding: the fingerprint then comes from
-// the learning evidence captured from the evaluated envelope, the same source
-// coolPromptFingerprintAfterFirstCYB records from. When local evaluation is
-// disabled both fall back to the same raw-body capture. Conversation locks and
-// user cooldowns stay in activePromptConversationLock, before evaluation.
+// (ConversationLockTriggerCount > 1) of a verified NewAPI request's
+// conversation. Callers run it after local evaluation, before forwarding: the
+// fingerprint then comes from the learning evidence captured from the
+// evaluated envelope, the same source coolPromptFingerprintAfterFirstCYB
+// records from. When local evaluation is disabled both fall back to the same
+// raw-body capture. Conversation locks and user cooldowns stay in
+// activePromptConversationLock, before evaluation. Unsigned requests have no
+// fingerprint cooldown and are answered without reading the request body.
 func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilter.Config, signedBody []byte, endpoint, model string) (*database.PromptConversationLock, bool) {
 	if h == nil || h.db == nil || c == nil || !cfg.Advanced.Enforcement.ConversationLockEnabled {
 		return nil, false
@@ -1621,23 +1702,19 @@ func (h *Handler) activePromptFingerprintCooldown(c *gin.Context, cfg promptfilt
 	if policy.TriggerCount <= 1 && !policy.SessionOnly {
 		return nil, false
 	}
-	var identity promptConversationLockIdentity
-	exactConversation := false
-	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody); verified {
-		userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
-		if !ok {
-			return nil, false
-		}
-		identity = userIdentity
-		if conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext); ok {
-			identity = conversationIdentity
-			exactConversation = true
-		}
-	} else if fallback, ok := promptConversationLockFallbackIdentity(c); ok {
-		identity = fallback
-		exactConversation = true
-	} else {
+	policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody)
+	if !verified {
 		return nil, false
+	}
+	userIdentity, ok := verifiedPromptUserCooldownIdentity(c, policyContext)
+	if !ok {
+		return nil, false
+	}
+	identity := userIdentity
+	exactConversation := false
+	if conversationIdentity, ok := verifiedPromptConversationLockIdentity(c, policyContext); ok {
+		identity = conversationIdentity
+		exactConversation = true
 	}
 	if policy.TriggerCount <= 1 && exactConversation {
 		return nil, false
@@ -1704,10 +1781,13 @@ func (h *Handler) lockPromptConversationAfterUpstreamCYB(c *gin.Context, endpoin
 	return item != nil && item.Status == database.PromptConversationLockStatusActive
 }
 
-// lockPromptConversationAfterUnsignedUpstreamCYB applies only a scoped
-// session/fingerprint replay lock. It never emits a NewAPI strike because the
-// request has no verified identity. A stable Codex session gets conversation
-// scope; otherwise the exact prompt fingerprint is paired with API key + IP.
+// lockPromptConversationAfterUnsignedUpstreamCYB counts an upstream CYB against
+// the conversation of a request without a verified NewAPI identity and locks
+// that conversation once ConversationLockTriggerCount is reached. The identity
+// is only the downstream API key plus the client's own session identifier: a
+// request without one is neither counted nor locked (nothing keyed by prompt
+// content, client IP or the bare API key, which every client behind one shared
+// key has in common). It never emits a NewAPI strike.
 func (h *Handler) lockPromptConversationAfterUnsignedUpstreamCYB(c *gin.Context, endpoint, model, incidentID string) bool {
 	if h == nil || h.db == nil || c == nil {
 		return false
@@ -1717,28 +1797,108 @@ func (h *Handler) lockPromptConversationAfterUnsignedUpstreamCYB(c *gin.Context,
 		return false
 	}
 	policy := cfg.Advanced.Enforcement.ConversationLockPolicy()
-	signedBody := ingressRequestBody(c, nil)
-	identity, reasonCode, ok := h.unsignedUpstreamCyberLockIdentity(c, signedBody, endpoint, model)
+	identity, ok := promptConversationLockFallbackIdentity(c)
 	if !ok {
+		logPromptLockEvent("no_session", "", requestAPIKeyID(c), endpoint, model, "")
 		return false
 	}
 	requestID := ensurePromptPolicyRequestCorrelationID(c)
 	decisionID := "upstream-cy:" + requestID
 	runtime := h.promptConversationLocks()
 	ctx := context.WithoutCancel(c.Request.Context())
-	if identity.Kind == database.PromptConversationLockIdentityCodexSession && policy.TriggerCount > 1 &&
-		runtime.recordConversationHit(ctx, h.cache, identity.LockKey, decisionID, policy) < policy.TriggerCount {
-		h.coolPromptFingerprintAfterFirstCYB(c, runtime, identity, policy, endpoint, model, incidentID, decisionID, requestID)
-		return false
+	if policy.TriggerCount > 1 {
+		if count := runtime.recordConversationHit(ctx, h.cache, identity.LockKey, decisionID, policy); count < policy.TriggerCount {
+			logPromptLockEvent("hit", identity.SessionHash, requestAPIKeyID(c), endpoint, model,
+				fmt.Sprintf(" count=%d trigger_count=%d", count, policy.TriggerCount))
+			return false
+		}
 	}
 	item := runtime.activate(ctx, h.cache, database.PromptConversationLockInput{
 		LockKey: identity.LockKey, IdentityKind: identity.Kind,
 		Platform: identity.Platform, NewAPIUserID: identity.NewAPIUserID,
 		SessionFingerprint: identity.SessionFingerprint, SessionHash: identity.SessionHash,
 		IncidentID: incidentID, DecisionID: decisionID, RequestID: requestID,
-		ReasonCode: reasonCode, Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
+		ReasonCode: newAPIUpstreamCyberPolicyReasonCode, Endpoint: endpoint, Model: model, LockedAt: runtime.clock(),
 	}, policy)
-	return item != nil && item.Status == database.PromptConversationLockStatusActive
+	locked := item != nil && item.Status == database.PromptConversationLockStatusActive
+	if locked {
+		logPromptLockEvent("locked", identity.SessionHash, requestAPIKeyID(c), endpoint, model,
+			fmt.Sprintf(" ttl_seconds=%d", int64(policy.TTL/time.Second)))
+	}
+	return locked
+}
+
+// ---------------------------------------------------------------------------
+// 未签名会话锁日志（[PromptLock]）
+//
+// 只打印事件名、会话标识的 session_hash（不打印原始标识）、api_key_id、入口路径、
+// 模型与计数/剩余秒数；不打印请求内容、IP 或 Key。
+// ---------------------------------------------------------------------------
+
+const (
+	// promptLockRejectedLogInterval allows at most one rejected line per
+	// conversation per interval, so a client retry loop cannot flood the log;
+	// the next line carries how many were suppressed.
+	promptLockRejectedLogInterval = 10 * time.Second
+	// promptLockRejectedLogRetention keeps a conversation's suppressed count
+	// across quiet periods; older entries are dropped by the sweep.
+	promptLockRejectedLogRetention = 10 * time.Minute
+)
+
+type promptLockRejectedLogEntry struct {
+	last       time.Time
+	suppressed int
+}
+
+func logPromptLockEvent(event, sessionHash string, apiKeyID int64, endpoint, model, detail string) {
+	session := ""
+	if sessionHash != "" {
+		session = " session_hash=" + sessionHash
+	}
+	log.Printf("[PromptLock] event=%s%s api_key_id=%d endpoint=%q model=%q%s", event, session, apiKeyID, endpoint, model, detail)
+}
+
+// admitRejectedLog reports whether a rejected line for the conversation may be
+// written at now, and how many lines were suppressed since the previous one.
+func (r *promptConversationLockRuntime) admitRejectedLog(key string, now time.Time) (bool, int) {
+	r.rejectedLogMu.Lock()
+	defer r.rejectedLogMu.Unlock()
+	if r.rejectedLog == nil {
+		r.rejectedLog = make(map[string]promptLockRejectedLogEntry)
+	}
+	entry, exists := r.rejectedLog[key]
+	if exists && now.Sub(entry.last) < promptLockRejectedLogInterval {
+		entry.suppressed++
+		r.rejectedLog[key] = entry
+		return false, 0
+	}
+	r.rejectedLog[key] = promptLockRejectedLogEntry{last: now}
+	return true, entry.suppressed
+}
+
+func (r *promptConversationLockRuntime) sweepRejectedLog(now time.Time) {
+	r.rejectedLogMu.Lock()
+	defer r.rejectedLogMu.Unlock()
+	for key, entry := range r.rejectedLog {
+		if now.Sub(entry.last) >= promptLockRejectedLogRetention {
+			delete(r.rejectedLog, key)
+		}
+	}
+}
+
+// logPromptLockRejected writes the rate-limited rejected line for an unsigned
+// request stopped before forwarding because its conversation is locked.
+func (h *Handler) logPromptLockRejected(c *gin.Context, runtime *promptConversationLockRuntime, identity promptConversationLockIdentity, item *database.PromptConversationLock, policy promptfilter.ConversationLockPolicy, endpoint, model string) {
+	admitted, suppressed := runtime.admitRejectedLog(identity.LockKey, runtime.clock())
+	if !admitted {
+		return
+	}
+	retryAfter := int64(0)
+	if remaining := time.Until(item.LockedAt.Add(policy.TTL)); remaining > 0 {
+		retryAfter = int64((remaining + time.Second - 1) / time.Second)
+	}
+	logPromptLockEvent("rejected", identity.SessionHash, requestAPIKeyID(c), endpoint, model,
+		fmt.Sprintf(" retry_after_seconds=%d suppressed=%d", retryAfter, suppressed))
 }
 
 // promptGuardBlockHasLocalEvidence 判断最终 block 是否有本地检测证据(规则命中/
@@ -1835,7 +1995,7 @@ func (h *Handler) respondPromptCyberRestriction(c *gin.Context, cfg promptfilter
 		return true
 	}
 	writePromptCyberRestrictionHeaders(c, restriction)
-	apiErr := promptCyberRestrictionAPIError(restriction, nil)
+	apiErr := unsignedPromptCyberRestrictionAPIError(restriction)
 	if requestUsesAnthropicErrorEnvelope(c) {
 		c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{
 			"type": string(apiErr.Type), "message": apiErr.Message, "details": apiErr.Details,

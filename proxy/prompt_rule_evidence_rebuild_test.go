@@ -174,7 +174,9 @@ func TestPromptPolicyEvidenceOffToolLayersRebuildOncePerRequest(t *testing.T) {
 
 // A WebSocket connection reuses one gin context. The re-extracted evidence
 // envelope belongs to its frame: a later frame with different tool output is
-// neither compared with nor recorded under the previous frame's fingerprint.
+// never fingerprinted with the previous frame's evidence. An unsigned
+// connection has no content cooldown, so replaying a rejected frame is
+// forwarded (its session counts the CYB instead).
 func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler, _ := newPromptConversationLockTestHandler(t)
@@ -189,9 +191,10 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	frame := func(body []byte, eventID string) bool {
 		t.Helper()
 		// The per-turn boundary of handleResponsesWebSocket.
-		resetPromptRequestSecurityFrame(c)
 		releasePromptRequestFrameBody(c)
-		setIngressRequestBodyIfAbsent(c, body)
+		resetPromptRequestSecurityFrame(c)
+		capturePromptConversationSessionBody(c, body, false)
+		resetPromptPolicyRequestCorrelationID(c)
 		c.Set("raw_body", body)
 		blocked, _ := handler.inspectPromptFilterOpenAIForWebSocket(c, nil, body, "/v1/responses", "gpt-5.5", eventID)
 		return blocked
@@ -217,8 +220,8 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
 		t.Fatalf("second frame rebuilt the envelope %d times, want 1", n)
 	}
-	if !frame(first, "ws-evidence-3") {
-		t.Fatal("replaying the cooled tool-result frame on the same connection was forwarded")
+	if frame(first, "ws-evidence-3") {
+		t.Fatal("replaying the rejected tool-result frame was cooled by content on an unsigned connection")
 	}
 }
 

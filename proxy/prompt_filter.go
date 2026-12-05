@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	upstreamCyberPolicyUserMessage       = "此内容因可能存在网络安全风险而被标记，本次已记录。请重新表述请求；再次触发可能会停用账号。如果确认是误判，请联系管理员。"
-	upstreamCyberPolicyLockedUserMessage = "此内容因可能存在网络安全风险而被标记，本次已记录并锁定当前对话。请新建对话后继续；再次触发可能会停用账号。如果确认是误判，请联系管理员解锁。"
+	upstreamCyberPolicyUserMessage       = "此内容因可能存在网络安全风险被上游拒绝。请调整内容后重试。"
+	upstreamCyberPolicyLockedUserMessage = "此内容因可能存在网络安全风险被上游拒绝，当前对话已暂停一段时间，请稍后重试或新建对话。"
 	defaultLocalPromptBlockMessage       = "Request contains content blocked by prompt filter"
 )
 
@@ -569,8 +569,8 @@ func (h *Handler) logUpstreamCyberPolicy(c *gin.Context, endpoint string, model 
 		c.Set(newAPIUpstreamCyberDecisionContextKey, metadata)
 	} else {
 		// Without a verified NewAPI identity, do not apply a Key-wide strike or
-		// cooldown. Keep the replay guard scoped to a stable Codex session or to
-		// the exact prompt fingerprint plus API Key and client IP.
+		// cooldown, and nothing keyed by prompt content or client IP: only the
+		// conversation the client identifies itself is counted and locked.
 		h.lockPromptConversationAfterUnsignedUpstreamCYB(c, endpoint, model, incidentID)
 	}
 	return incidentID, accepted

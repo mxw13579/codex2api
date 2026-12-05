@@ -70,7 +70,7 @@ func TestExplicitUpstreamCYBLocksOnlyTheSignedConversation(t *testing.T) {
 	if !delegated || !responseMetadata.ConversationLocked {
 		t.Fatalf("first CYB response metadata = %+v delegated=%t", responseMetadata, delegated)
 	}
-	if message := newAPIPolicyDecisionAPIError(responseMetadata).Message; message != upstreamCyberPolicyLockedUserMessage || !strings.Contains(message, "再次触发可能会停用账号") {
+	if message := newAPIPolicyDecisionAPIError(responseMetadata).Message; message != upstreamCyberPolicyLockedUserMessage || strings.Contains(message, "停用账号") {
 		t.Fatalf("first locked CYB message = %q", message)
 	}
 	policyContext, verified := handler.verifyNewAPIPolicyContext(first, handler.promptFilterConfigForRequest(first).Advanced.NewAPI, body)
@@ -351,7 +351,7 @@ func TestConversationLockRequiresStableSignedFingerprintAndCanBeDisabled(t *test
 	if !delegated || withoutSessionMetadata.ConversationLocked {
 		t.Fatalf("CYB without session response metadata = %+v delegated=%t", withoutSessionMetadata, delegated)
 	}
-	if message := newAPIPolicyDecisionAPIError(withoutSessionMetadata).Message; message != upstreamCyberPolicyUserMessage || strings.Contains(message, "已锁定当前对话") || !strings.Contains(message, "再次触发可能会停用账号") {
+	if message := newAPIPolicyDecisionAPIError(withoutSessionMetadata).Message; message != upstreamCyberPolicyUserMessage || strings.Contains(message, "已锁定当前对话") || strings.Contains(message, "停用账号") {
 		t.Fatalf("CYB without session message = %q", message)
 	}
 
@@ -368,7 +368,11 @@ func TestConversationLockRequiresStableSignedFingerprintAndCanBeDisabled(t *test
 	}
 }
 
-func TestUnsignedUpstreamCYUsesScopedFingerprintReplayLock(t *testing.T) {
+// An unsigned request without a client session identifier is never counted or
+// locked: an upstream CYB on it leaves no fingerprint_replay (or any other)
+// lock, so replaying the same content with the same API key and client IP is
+// forwarded.
+func TestUnsignedUpstreamCYWithoutSessionCreatesNoReplayLock(t *testing.T) {
 	handler, db := newPromptConversationLockTestHandler(t)
 	body := promptRequestBody(t, "repeat this exact request")
 	fingerprint := promptfilter.PromptEvidenceFingerprint("repeat this exact request")
@@ -379,7 +383,8 @@ func TestUnsignedUpstreamCYUsesScopedFingerprintReplayLock(t *testing.T) {
 		c.Request.RemoteAddr = remoteAddr
 		c.Set(contextAPIKeyID, keyID)
 		setRawRequestBody(c, requestBody)
-		setIngressRequestBodyIfAbsent(c, requestBody)
+		handler.capturePromptRequestIngress(c, requestBody)
+		capturePromptConversationSessionBody(c, requestBody, false)
 		return c
 	}
 
@@ -388,66 +393,70 @@ func TestUnsignedUpstreamCYUsesScopedFingerprintReplayLock(t *testing.T) {
 		t.Fatal("unsigned upstream CY evidence was not accepted")
 	}
 	waitPromptConversationLockPersisted(t, handler)
-	lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), fingerprint)
-	if err != nil {
-		t.Fatalf("fingerprint replay lock was not persisted: %v", err)
+	if lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), fingerprint); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unsigned CYB without session created a content lock: %+v err=%v", lock, err)
 	}
-	if lock.IdentityKind != "fingerprint_replay" || lock.Platform != "codex-fingerprint" {
-		t.Fatalf("unexpected fingerprint lock identity: %+v", lock)
-	}
-	if !strings.Contains(lock.NewAPIUserID, "apikey:101") {
-		t.Fatalf("fingerprint lock subject leaked beyond the API key scope: %q", lock.NewAPIUserID)
+	if rows := promptSessionLockRows(t, handler, db); len(rows) != 0 {
+		t.Fatalf("unsigned CYB without session created locks: %+v", rows)
 	}
 
 	repeat := newUnsigned(101, "198.51.100.9:1234", body)
-	if _, locked := handler.activePromptConversationLock(repeat, handler.promptFilterConfigForRequest(repeat), body, "/v1/responses", "gpt-5.5"); !locked {
-		t.Fatal("same API key, IP, and fingerprint did not activate replay cooldown")
+	if _, locked := handler.activePromptConversationLock(repeat, handler.promptFilterConfigForRequest(repeat), body, "/v1/responses", "gpt-5.5"); locked {
+		t.Fatal("same API key, IP and content was restricted without a session")
 	}
-
-	differentIP := newUnsigned(101, "198.51.100.10:1234", body)
-	if _, locked := handler.activePromptConversationLock(differentIP, handler.promptFilterConfigForRequest(differentIP), body, "/v1/responses", "gpt-5.5"); locked {
-		t.Fatal("fingerprint replay cooldown leaked across client IPs")
-	}
-	differentKey := newUnsigned(102, "198.51.100.9:1234", body)
-	if _, locked := handler.activePromptConversationLock(differentKey, handler.promptFilterConfigForRequest(differentKey), body, "/v1/responses", "gpt-5.5"); locked {
-		t.Fatal("fingerprint replay cooldown leaked across API keys")
-	}
-	differentPrompt := newUnsigned(101, "198.51.100.9:1234", promptRequestBody(t, "a different request"))
-	if _, locked := handler.activePromptConversationLock(differentPrompt, handler.promptFilterConfigForRequest(differentPrompt), ingressRequestBody(differentPrompt, nil), "/v1/responses", "gpt-5.5"); locked {
-		t.Fatal("fingerprint replay cooldown leaked across prompt fingerprints")
+	if _, cooled := handler.activePromptFingerprintCooldown(repeat, handler.promptFilterConfigForRequest(repeat), body, "/v1/responses", "gpt-5.5"); cooled {
+		t.Fatal("same API key, IP and content was cooled by fingerprint without a session")
 	}
 }
 
-// 指纹提取按端点协议分派(images 读 prompt,responses 读 messages)。检查路径
-// 必须携带真实端点:曾经硬编码 /v1/responses,导致 images 端点触发的冷却锁
-// 建得出来却永远命中不了(静默失效)。
-func TestFingerprintReplayCooldownCoversImagesEndpoint(t *testing.T) {
+// Entries other than responses, chat and messages identify an unsigned
+// conversation by its session headers only. The images endpoint locks the
+// session that sent the header; the same prompt without a session, or from
+// another session, is forwarded.
+func TestUnsignedImagesEndpointLocksBySessionHeaderOnly(t *testing.T) {
 	handler, db := newPromptConversationLockTestHandler(t)
-	body := []byte(`{"model":"gpt-image-1","prompt":"repeat this exact image request"}`)
+	body := []byte(`{"model":"gpt-image-1","prompt":"repeat this exact image request","prompt_cache_key":"image-body-session-0001"}`)
 
-	newUnsigned := func(remoteAddr string, requestBody []byte) *gin.Context {
+	newUnsigned := func(session string, requestBody []byte) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
-		c.Request.RemoteAddr = remoteAddr
-		c.Set(contextAPIKeyID, 101)
+		c.Request.RemoteAddr = "198.51.100.9:1234"
+		if session != "" {
+			c.Request.Header.Set("Session-ID", session)
+		}
+		c.Set(contextAPIKeyID, int64(101))
 		setRawRequestBody(c, requestBody)
-		setIngressRequestBodyIfAbsent(c, requestBody)
+		handler.capturePromptRequestIngress(c, requestBody)
 		return c
 	}
+	locked := func(c *gin.Context) bool {
+		_, active := handler.activePromptConversationLock(c, handler.promptFilterConfigForRequest(c), body, "/v1/images/generations", "gpt-image-1")
+		return active
+	}
 
-	first := newUnsigned("198.51.100.9:1234", body)
-	if _, accepted := handler.logUpstreamCyberPolicy(first, "/v1/images/generations", "gpt-image-1", []byte(`{"error":{"code":"cyber_policy"}}`)); !accepted {
+	// The body's prompt_cache_key is not read on this entry.
+	sessionless := newUnsigned("", body)
+	if _, accepted := handler.logUpstreamCyberPolicy(sessionless, "/v1/images/generations", "gpt-image-1", []byte(`{"error":{"code":"cyber_policy"}}`)); !accepted {
 		t.Fatal("unsigned upstream CY evidence on images endpoint was not accepted")
 	}
-	fingerprint := promptfilter.PromptEvidenceFingerprint("repeat this exact image request")
-	waitPromptConversationLockPersisted(t, handler)
-	if lock, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), fingerprint); err != nil || lock.IdentityKind != "fingerprint_replay" {
-		t.Fatalf("fingerprint replay lock was not persisted for images endpoint: %+v err=%v", lock, err)
+	if rows := promptSessionLockRows(t, handler, db); len(rows) != 0 {
+		t.Fatalf("images CYB without a session header created locks: %+v", rows)
+	}
+	if locked(newUnsigned("", body)) {
+		t.Fatal("images replay without a session was restricted")
 	}
 
-	repeat := newUnsigned("198.51.100.9:1234", body)
-	if _, locked := handler.activePromptConversationLock(repeat, handler.promptFilterConfigForRequest(repeat), body, "/v1/images/generations", "gpt-image-1"); !locked {
-		t.Fatal("images-endpoint replay was not caught by the cooldown (endpoint mismatch regression)")
+	first := newUnsigned("image-session-header-0001", body)
+	handler.logUpstreamCyberPolicy(first, "/v1/images/generations", "gpt-image-1", []byte(`{"error":{"code":"cyber_policy"}}`))
+	rows := promptSessionLockRows(t, handler, db)
+	if len(rows) != 1 || rows[0].IdentityKind != database.PromptConversationLockIdentityCodexSession {
+		t.Fatalf("images CYB with a session header locks = %+v", rows)
+	}
+	if !locked(newUnsigned("image-session-header-0001", body)) {
+		t.Fatal("images replay from the locked session was forwarded")
+	}
+	if locked(newUnsigned("image-session-header-0002", body)) || locked(newUnsigned("", body)) {
+		t.Fatal("the images lock leaked beyond its session")
 	}
 }
 

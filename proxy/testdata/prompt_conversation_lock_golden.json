@@ -18,7 +18,7 @@
         "accepted": true,
         "conversation_locked": true,
         "delegated": true,
-        "message": "此内容因可能存在网络安全风险而被标记，本次已记录并锁定当前对话。请新建对话后继续；再次触发可能会停用账号。如果确认是误判，请联系管理员解锁。",
+        "message": "此内容因可能存在网络安全风险被上游拒绝，当前对话已暂停一段时间，请稍后重试或新建对话。",
         "reason_code": "upstream_cyber_policy",
         "strike_eligible": true
       }
@@ -195,7 +195,7 @@
         "accepted": true,
         "conversation_locked": false,
         "delegated": true,
-        "message": "此内容因可能存在网络安全风险而被标记，本次已记录。请重新表述请求；再次触发可能会停用账号。如果确认是误判，请联系管理员。",
+        "message": "此内容因可能存在网络安全风险被上游拒绝。请调整内容后重试。",
         "reason_code": "upstream_cyber_policy",
         "strike_eligible": true
       }
@@ -322,14 +322,13 @@
             "expires_at": "\u003ctime\u003e",
             "incident_id": "\u003cid\u003e",
             "locked_at": "\u003ctime\u003e",
-            "manual_unlock_path": "/admin/prompt-filter/profiles",
             "reason_code": "conversation_cyber_locked",
             "request_id": "\u003cuuid\u003e",
             "restriction_scope": "conversation",
             "retry_after_seconds": "\u003cpositive\u003e",
             "trigger_reason_code": "conversation_cyber_locked"
           },
-          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "message": "当前对话因多次触发上游安全策略已暂停，约 \u003cremaining\u003e 后恢复；请稍后重试或新建对话。错误码：conversation_cyber_locked。",
           "type": "invalid_request_error"
         }
       }
@@ -354,33 +353,7 @@
     },
     {
       "name": "repeat_same_fingerprint",
-      "blocked": true,
-      "status": 400,
-      "headers": {
-        "Retry-After": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Scope": "fingerprint_replay"
-      },
-      "body": {
-        "error": {
-          "code": "fingerprint_replay_cooldown",
-          "details": {
-            "audit_reference": "\u003cid\u003e",
-            "decision_id": "upstream-cy:\u003cuuid\u003e",
-            "expires_at": "\u003ctime\u003e",
-            "incident_id": "\u003cid\u003e",
-            "locked_at": "\u003ctime\u003e",
-            "manual_unlock_path": "/admin/prompt-filter/profiles",
-            "reason_code": "fingerprint_replay_cooldown",
-            "request_id": "\u003cuuid\u003e",
-            "restriction_scope": "fingerprint_replay",
-            "retry_after_seconds": "\u003cpositive\u003e",
-            "trigger_reason_code": "fingerprint_replay_cooldown"
-          },
-          "message": "相同 Prompt 指纹近期已收到上游 CYB，当前请求进入精确重放冷却，剩余约 \u003cremaining\u003e；不会封禁整个 API Key。审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」手动解锁。错误码：fingerprint_replay_cooldown。",
-          "type": "invalid_request_error"
-        }
-      }
+      "blocked": false
     },
     {
       "name": "other_ip",
@@ -509,13 +482,12 @@
             "decision_id": "local-block:\u003cuuid\u003e",
             "expires_at": "\u003ctime\u003e",
             "locked_at": "\u003ctime\u003e",
-            "manual_unlock_path": "/admin/prompt-filter/profiles",
             "reason_code": "conversation_cyber_locked",
             "restriction_scope": "conversation",
             "retry_after_seconds": "\u003cpositive\u003e",
             "trigger_reason_code": "conversation_cyber_locked"
           },
-          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
+          "message": "当前对话因多次触发上游安全策略已暂停，约 \u003cremaining\u003e 后恢复；请稍后重试或新建对话。错误码：conversation_cyber_locked。",
           "type": "invalid_request_error"
         }
       }
@@ -544,7 +516,7 @@
         "accepted": true,
         "conversation_locked": false,
         "delegated": true,
-        "message": "此内容因可能存在网络安全风险而被标记，本次已记录。请重新表述请求；再次触发可能会停用账号。如果确认是误判，请联系管理员。",
+        "message": "此内容因可能存在网络安全风险被上游拒绝。请调整内容后重试。",
         "reason_code": "upstream_cyber_policy",
         "strike_eligible": true
       }
@@ -591,7 +563,7 @@
         "accepted": true,
         "conversation_locked": true,
         "delegated": true,
-        "message": "此内容因可能存在网络安全风险而被标记，本次已记录并锁定当前对话。请新建对话后继续；再次触发可能会停用账号。如果确认是误判，请联系管理员解锁。",
+        "message": "此内容因可能存在网络安全风险被上游拒绝，当前对话已暂停一段时间，请稍后重试或新建对话。",
         "reason_code": "upstream_cyber_policy",
         "strike_eligible": true
       }
