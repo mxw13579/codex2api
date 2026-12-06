@@ -301,6 +301,7 @@ func recordAndCheckBan(
 	var outRaw []byte
 	switch {
 	case outBodyStable:
+		// Handed over by reference up to MaxRetainedBodyBytes (64 MB).
 		outRaw = bancapture.RetainBody(outBody)
 	case inFromFallback && sameBanCaptureBytes(outBody, fallbackInBody):
 		// Both sides fell back to the same caller slice: share its one copy.

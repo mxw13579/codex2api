@@ -11,10 +11,14 @@ import (
 )
 
 const (
-	// MaxCapturedBodyBytes caps each side (inbound / outbound) body stored per
-	// request record so a single huge upload cannot starve the ring buffer while
-	// still preserving full multi-turn Codex prompts (typically 50KB - 4MB).
+	// MaxCapturedBodyBytes caps the private copy CopyBody makes of a body on
+	// the request path (bodies whose owners may still rewrite them).
 	MaxCapturedBodyBytes = 8 * 1024 * 1024
+
+	// MaxRetainedBodyBytes caps a body RetainBody hands over by reference (no
+	// copy on the request path). The worker stores at most this many bytes of
+	// one side, so request bodies sent upstream are practically never cut.
+	MaxRetainedBodyBytes = 64 * 1024 * 1024
 
 	// MaxCapturedErrorBodyBytes caps upstream error bodies captured on failures.
 	MaxCapturedErrorBodyBytes = 64 * 1024
@@ -24,6 +28,16 @@ type HeaderEntry struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 }
+
+// Body integrity values set when a stored record is read back.
+const (
+	IntegrityOK               = "ok"
+	IntegrityMismatch         = "mismatch"
+	IntegrityMissingFragments = "missing_fragments"
+	// IntegrityReadError marks the placeholder of a stored record that could
+	// not be read at all (damaged frame); its bodies are empty.
+	IntegrityReadError = "read_error"
+)
 
 type PacketSide struct {
 	Method          string        `json:"method,omitempty"`
@@ -35,35 +49,43 @@ type PacketSide struct {
 	BodyTruncated   bool          `json:"body_truncated,omitempty"`
 	ContentEncoding string        `json:"content_encoding,omitempty"`
 
+	// Filled by the worker when the record is stored. Body read back from a
+	// stored record is the slimmed body: base64 image payloads and
+	// encrypted_content values replaced by placeholders, everything else as
+	// received. BodyBytes stays the original body length.
+	//
+	// RawSHA256 covers the RawSHA256Bytes bytes the worker received; when the
+	// body was truncated (BodyTruncated) that is a prefix of the body.
+	RawSHA256      string `json:"raw_sha256,omitempty"`
+	RawSHA256Bytes int    `json:"raw_sha256_bytes,omitempty"`
+	// SlimBytes / SlimSHA256 describe the slimmed body; reading a stored
+	// record recomputes the SHA-256 of the rebuilt body against SlimSHA256.
+	SlimBytes             int    `json:"slim_bytes,omitempty"`
+	SlimSHA256            string `json:"slim_sha256,omitempty"`
+	OmittedImages         int    `json:"omitted_images,omitempty"`
+	OmittedImageBytes     int64  `json:"omitted_image_bytes,omitempty"`
+	OmittedEncrypted      int    `json:"omitted_encrypted,omitempty"`
+	OmittedEncryptedBytes int64  `json:"omitted_encrypted_bytes,omitempty"`
+	// Integrity is set on read: IntegrityOK, IntegrityMismatch (rebuilt body
+	// does not match SlimSHA256), IntegrityMissingFragments (some stored
+	// fragments were gone; their places hold "[missing-fragment ...]") or
+	// IntegrityReadError (the record itself could not be read).
+	Integrity string `json:"integrity,omitempty"`
+
 	// RawBody lets the request goroutine hand over body bytes without
-	// converting them: the background worker fills Body / BodyTruncated from
-	// RawBody (the first MaxCapturedBodyBytes or more of the body) and
-	// BodyBytes (the full body length) exactly as BoundBody would, then drops
+	// converting them: the background worker reads RawBody (a CopyBody prefix
+	// of at most MaxCapturedBodyBytes, or a RetainBody slice of at most
+	// MaxRetainedBodyBytes) and BodyBytes (the full body length), then drops
 	// RawBody. Never serialized. The slice must not be modified after Record.
 	RawBody []byte `json:"-"`
 }
 
-// materializeRawBody converts RawBody into the serialized Body fields. It runs
-// on the worker goroutine so the request path does not pay for the string copy.
-func (s *PacketSide) materializeRawBody() {
-	if s.RawBody == nil {
-		return
-	}
-	raw := s.RawBody
-	s.RawBody = nil
-	total := s.BodyBytes
-	if total < len(raw) {
-		total = len(raw)
-	}
-	s.Body, s.BodyBytes, s.BodyTruncated = boundBodyPrefix(raw, total, MaxCapturedBodyBytes)
-}
-
-// RetainBody returns what a record needs to keep of raw without copying when
-// raw fits in MaxCapturedBodyBytes. Larger bodies are cut to a private copy of
-// the first MaxCapturedBodyBytes so the queue never pins a huge buffer. Only
-// use it when raw is provably not modified until the worker has run.
+// RetainBody returns raw itself (no copy) when it fits in
+// MaxRetainedBodyBytes. Larger bodies are cut to a private copy of the first
+// MaxCapturedBodyBytes so the queue never pins a huge buffer. Only use it when
+// raw is provably not modified until the worker has run.
 func RetainBody(raw []byte) []byte {
-	if len(raw) <= MaxCapturedBodyBytes {
+	if len(raw) <= MaxRetainedBodyBytes {
 		if len(raw) == 0 {
 			return nil
 		}

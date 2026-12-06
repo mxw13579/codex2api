@@ -2867,7 +2867,6 @@
       "settingsTitle": "抓包與保留策略設定",
       "enabledLabel": "啟用封號行車記錄器",
       "rollingWindowLabel": "單號滾動視窗（分鐘）",
-      "perAccountMaxLabel": "單號緩衝上限（MB）",
       "globalMaxLabel": "全域滾動上限（GB）",
       "retentionDaysLabel": "歸檔自動銷毀（天）",
       "autoArmLabel": "封號時自動開啟定向抓包視窗",
@@ -2915,6 +2914,13 @@
       "headers": "請求標頭 / 回應標頭",
       "body": "正文內容",
       "noBody": "（空正文）",
+      "bodyTruncatedPrefix": "已截斷：原始 {{bytes}} 位元組，僅保存前綴",
+      "integrityOk": "校驗通過",
+      "integrityMismatch": "校驗不符：還原內容與記錄的摘要不一致",
+      "integrityMissing": "片段缺失：部分內容已無法還原",
+      "integrityReadError": "記錄無法讀取",
+      "omittedImages": "省略圖片 {{n}} 張（{{size}}）",
+      "omittedEncrypted": "省略密文 {{n}} 段（{{size}}）",
       "loadingRecords": "正在解壓並讀取歸檔記錄..."
     }
   }

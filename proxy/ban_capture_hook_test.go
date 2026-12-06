@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -105,10 +107,13 @@ func newBanCaptureIngressContext(t *testing.T, headers http.Header, inBody []byt
 	return c
 }
 
-// B2: moving body conversion to the worker must not change a single stored
-// byte. Expected lines are built with the original request-path formula
-// (BoundBody on the full slices) around the fields the record actually got.
-func TestBanCaptureStoredRecordMatchesBoundBodyEncoding(t *testing.T) {
+// B2: the stored body is exactly what the request path handed over: bodies
+// copied on the request path (ingress, HTTP outbound, WS fallback) keep their
+// first MaxCapturedBodyBytes, the WebSocket frame retained by reference keeps
+// up to MaxRetainedBodyBytes. These bodies hold no images or ciphertext, so
+// the slimmed body equals the received bytes. Expected lines are built around
+// the fields the record actually got.
+func TestBanCaptureStoredRecordMatchesHandedOverBody(t *testing.T) {
 	big := bancapture.MaxCapturedBodyBytes + 777
 	cases := []struct {
 		name        string
@@ -119,6 +124,7 @@ func TestBanCaptureStoredRecordMatchesBoundBodyEncoding(t *testing.T) {
 		outBody     []byte // http only
 		wantIn      []byte
 		wantOut     []byte
+		wantOutKeep int // bytes of wantOut kept (copy or retain limit)
 	}{
 		{name: "http_small", transport: "http", ingressBody: patternedBanCaptureBody(3000, 1), outBody: patternedBanCaptureBody(4000, 2)},
 		{name: "http_oversized", transport: "http", ingressBody: patternedBanCaptureBody(big, 3), outBody: patternedBanCaptureBody(big+5, 4)},
@@ -130,6 +136,7 @@ func TestBanCaptureStoredRecordMatchesBoundBodyEncoding(t *testing.T) {
 	}
 	for i := range cases {
 		tc := &cases[i]
+		tc.wantOutKeep = bancapture.MaxCapturedBodyBytes
 		if tc.transport == "http" {
 			tc.wantIn, tc.wantOut = tc.ingressBody, tc.outBody
 		} else {
@@ -140,6 +147,8 @@ func TestBanCaptureStoredRecordMatchesBoundBodyEncoding(t *testing.T) {
 			tc.wantOut = tc.frameBody
 			if tc.wantOut == nil {
 				tc.wantOut = tc.rawBody
+			} else {
+				tc.wantOutKeep = bancapture.MaxRetainedBodyBytes
 			}
 		}
 	}
@@ -171,16 +180,35 @@ func TestBanCaptureStoredRecordMatchesBoundBodyEncoding(t *testing.T) {
 				t.Fatalf("archived lines = %d, want 1", len(lines))
 			}
 			want := decodeBanCaptureLine(t, lines[0])
-			want.Inbound.Body, want.Inbound.BodyBytes, want.Inbound.BodyTruncated = bancapture.BoundBody(tc.wantIn, bancapture.MaxCapturedBodyBytes)
-			want.Outbound.Body, want.Outbound.BodyBytes, want.Outbound.BodyTruncated = bancapture.BoundBody(tc.wantOut, bancapture.MaxCapturedBodyBytes)
+			setHandedOverSide(&want.Inbound, tc.wantIn, bancapture.MaxCapturedBodyBytes)
+			setHandedOverSide(&want.Outbound, tc.wantOut, tc.wantOutKeep)
 			wantLine, err := json.Marshal(want)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(lines[0], wantLine) {
-				t.Fatalf("stored record differs from the BoundBody encoding (got %d bytes, want %d)", len(lines[0]), len(wantLine))
+				t.Fatalf("stored record differs from the handed-over bodies (got %d bytes, want %d)", len(lines[0]), len(wantLine))
 			}
 		})
+	}
+}
+
+// setHandedOverSide fills the body fields a side gets when full was handed
+// over and its first keep bytes were stored (no images or ciphertext).
+func setHandedOverSide(side *bancapture.PacketSide, full []byte, keep int) {
+	kept := full[:min(len(full), keep)]
+	sum := sha256.Sum256(kept)
+	side.Body = string(kept)
+	side.BodyBytes = len(full)
+	side.BodyTruncated = len(full) > len(kept)
+	side.RawSHA256 = hex.EncodeToString(sum[:])
+	side.RawSHA256Bytes = len(kept)
+	side.SlimBytes = len(kept)
+	side.SlimSHA256 = side.RawSHA256
+	side.OmittedImages, side.OmittedImageBytes, side.OmittedEncrypted, side.OmittedEncryptedBytes = 0, 0, 0, 0
+	side.Integrity = bancapture.IntegrityOK
+	if len(full) == 0 {
+		side.RawSHA256, side.SlimSHA256 = "", ""
 	}
 }
 
@@ -550,7 +578,11 @@ func TestBanCaptureFreezesOnlyOnConfirmedBan(t *testing.T) {
 		{"account_deactivated_401", "http", 401, `{"error":{"message":"Your OpenAI account has been deactivated","type":"invalid_request_error","code":"account_deactivated"}}`, "account_deactivated"},
 		{"deactivated_workspace_402", "http", 402, `{"detail":{"code":"deactivated_workspace","message":"synthetic workspace deactivated"}}`, "deactivated_workspace"},
 		{"deactivated_workspace_ws_handshake", "ws", 402, `{"detail":{"code":"deactivated_workspace"}}`, "deactivated_workspace"},
+		{"token_revoked_401", "http", 401, `{"error":{"message":"Encountered invalidated oauth token for user, failing request","type":"invalid_request_error","code":"token_revoked"}}`, "token_revoked"},
+		{"token_revoked_ws_handshake", "ws", 401, `{"error":{"code":"token_revoked","message":"synthetic"}}`, "token_revoked"},
 		{"token_expired_401", "http", 401, `{"error":{"code":"token_expired","message":"Provided authentication token is expired."}}`, ""},
+		{"token_invalidated_401", "http", 401, `{"error":{"code":"token_invalidated","message":"Your authentication token has been invalidated."}}`, ""},
+		{"refresh_token_revoked_401", "http", 401, `{"error":{"code":"refresh_token_revoked","message":"synthetic"}}`, ""},
 		{"empty_401", "http", 401, ``, ""},
 		{"empty_401_ws", "ws", 401, ``, ""},
 		{"usage_limit_429", "http", 429, `{"error":{"code":"usage_limit_reached","message":"synthetic"}}`, ""},
@@ -589,6 +621,61 @@ func TestBanCaptureFreezesOnlyOnConfirmedBan(t *testing.T) {
 				t.Fatalf("ban archive = %+v, want code %q status %d with the triggering record", bans[0], tc.wantCode, tc.status)
 			}
 		})
+	}
+}
+
+// A token_revoked error frame in the middle of a WebSocket stream freezes
+// the account's window like the HTTP and handshake paths.
+func TestObserveCodexWebsocketErrorFrameTokenRevoked(t *testing.T) {
+	cfg := bancapture.DefaultSettings()
+	mgr := installBanCaptureTestManager(t, cfg)
+	account := banCaptureTestAccount(960)
+	c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"synthetic"}}, []byte(`{"model":"gpt-5-codex","input":"synthetic"}`))
+	ctx := c.Request.Context()
+	req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/responses", nil)
+	ok := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
+	observeUpstreamHTTPBanCapture(ctx, account, req, [][]byte{[]byte(`{"model":"gpt-5-codex"}`)}, ok, nil, time.Millisecond)
+
+	ObserveCodexWebsocketErrorFrame(ctx, account, []byte(`{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"token_revoked","message":"Encountered invalidated oauth token for user"}}}`))
+	bans := banCaptureBanArchives(t, mgr)
+	if len(bans) != 1 || bans[0].BanCode != "token_revoked" || bans[0].AccountID != 960 || bans[0].RecordCount != 1 {
+		t.Fatalf("token_revoked error frame must freeze once, got %+v", bans)
+	}
+	if st := mgr.Status(); st.Armed.Active {
+		t.Fatalf("token_revoked must not arm a conditional capture")
+	}
+}
+
+// With "auto clean 401" on, a token_revoked 401 removes the account from the
+// pool at once; its rolling records are still saved (the freeze event is
+// queued before the removal and the recorder keys records by account id).
+func TestBanCaptureTokenRevokedAutoCleanStillSavesWindow(t *testing.T) {
+	cfg := bancapture.DefaultSettings()
+	mgr := installBanCaptureTestManager(t, cfg)
+	store := auth.NewStore(nil, nil, nil)
+	store.SetAutoCleanUnauthorized(true)
+	account := &auth.Account{DBID: 970, Email: "seat@example.invalid", PlanType: "pro", AccountID: "ws-synthetic",
+		AccessToken: "synthetic-token", Status: auth.StatusReady, HealthTier: auth.HealthTierHealthy}
+	store.AddAccount(account)
+	handler := &Handler{store: store}
+
+	c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"synthetic"}}, []byte(`{"model":"gpt-5-codex","input":"synthetic"}`))
+	req := httptest.NewRequest(http.MethodPost, "https://upstream.example.invalid/responses", nil)
+	for i := 0; i < 2; i++ {
+		ok := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
+		observeUpstreamHTTPBanCapture(c.Request.Context(), account, req, [][]byte{[]byte(`{"model":"gpt-5-codex"}`)}, ok, nil, time.Millisecond)
+	}
+	body := []byte(`{"error":{"message":"Encountered invalidated oauth token for user, failing request","type":"invalid_request_error","code":"token_revoked"}}`)
+	handler.applyCooldownForModel(account, http.StatusUnauthorized, body, &http.Response{Header: make(http.Header)}, "gpt-5-codex")
+	if store.FindByID(970) != nil {
+		t.Fatalf("auto clean did not remove the account")
+	}
+	bans := banCaptureBanArchives(t, mgr)
+	if len(bans) != 1 || bans[0].BanCode != "token_revoked" || bans[0].AccountID != 970 || bans[0].RecordCount != 2 {
+		t.Fatalf("ban archives = %+v, want the account's 2 records saved as token_revoked", bans)
+	}
+	if st := mgr.Status(); st.Armed.Active {
+		t.Fatalf("token_revoked must not arm a conditional capture")
 	}
 }
 

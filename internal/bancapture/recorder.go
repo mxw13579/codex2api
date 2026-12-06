@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +31,11 @@ const (
 	freezeQueueCapacity = 256
 	banFreezeDedupTTL   = 30 * time.Minute
 
+	// BanCodeTokenRevoked is the reason code of an upstream 401 token_revoked
+	// ("Encountered invalidated oauth token for user"). It saves the rolling
+	// window but never auto-arms a conditional capture.
+	BanCodeTokenRevoked = "token_revoked"
+
 	ArchiveKindBanFreeze   = "ban_freeze"
 	ArchiveKindConditional = "conditional"
 
@@ -45,6 +50,13 @@ const (
 	// 判断：超过最大滚动窗口后对任何进程都已无用，才删除。
 	rollingLegacySegmentStaleAfter = time.Duration(MaxRollingWindowMinutes+5) * time.Minute
 )
+
+// maxQueuedBodyBytes bounds the request-body bytes referenced by records
+// waiting for the worker. Bodies handed over by reference can be up to
+// MaxRetainedBodyBytes; when the worker falls behind, new records are dropped
+// (dropped_records) instead of pinning more memory. A variable only so tests
+// can lower it.
+var maxQueuedBodyBytes int64 = 2 << 30
 
 var (
 	ErrArchiveNotFound  = errors.New("archive not found")
@@ -67,10 +79,14 @@ type BanEvent struct {
 	OccurredAt       time.Time `json:"occurred_at"`
 }
 
-// ArchiveMeta is persisted alongside every .jsonl.zst archive as <id>.meta.json.
+// ArchiveMeta is persisted alongside every archive as <id>.meta.json. Archives
+// are <id>.bcap (Format "bcap1", see frame.go) or legacy <id>.jsonl.zst
+// (Format "jsonl.zst"). RawBytes is the raw request bytes the records stand
+// for; CompressedBytes is the archive file size.
 type ArchiveMeta struct {
 	ID               string    `json:"id"`
 	Kind             string    `json:"kind"` // "ban_freeze" or "conditional"
+	Format           string    `json:"format,omitempty"`
 	AccountID        int64     `json:"account_id,omitempty"`
 	AccountEmail     string    `json:"account_email,omitempty"`
 	PlanType         string    `json:"plan_type,omitempty"`
@@ -115,6 +131,11 @@ type RuntimeStats struct {
 	DroppedRecords          uint64 `json:"dropped_records"`
 	TotalRecorded           uint64 `json:"total_recorded"`
 	TotalBanFreezes         uint64 `json:"total_ban_freezes"`
+	// Fragment store counters (not shown by the panel).
+	IndexEntries      int   `json:"index_entries"`
+	OmittedBytesTotal int64 `json:"omitted_bytes_total"`
+	ReusedBytesTotal  int64 `json:"reused_bytes_total"`
+	QueuedBodyBytes   int64 `json:"queued_body_bytes"`
 }
 
 type StatusSnapshot struct {
@@ -131,14 +152,14 @@ type RecordsPage struct {
 	Records   []PacketRecord `json:"records"`
 }
 
+// rollingEntry locates one record frame in this instance's rolling segments.
 type rollingEntry struct {
-	segMinute     int64
-	segPath       string
-	offset        int64
-	compressedLen uint32
-	rawBytes      int64
-	capturedAt    time.Time
-	accountID     int64
+	segMinute  int64
+	offset     int64 // record frame start
+	frameLen   uint32
+	rawBytes   int64
+	capturedAt time.Time
+	accountID  int64
 }
 
 type accountBuffer struct {
@@ -162,6 +183,18 @@ type activeArmedArchive struct {
 	armedAt       time.Time
 	armedUntil    time.Time
 	autoTriggered bool
+	// size is the archive file length; written maps the fragments already in
+	// the archive to their frame offsets; records/frags feed the index
+	// written when the capture closes.
+	size    int64
+	written map[fingerprint]int64
+	records []int64
+	frags   []fragOffset
+}
+
+type queuedRecord struct {
+	rec       PacketRecord
+	bodyBytes int64
 }
 
 type workerCommand struct {
@@ -186,32 +219,52 @@ type Manager struct {
 	banDedup map[string]time.Time
 
 	// Snapshot updated by worker for lock-free/cheap Status() reads.
-	statsMu         sync.RWMutex
-	trackedAccounts int
-	rollingRecords  int
-	rollingRawBytes int64
-	rollingDisk     int64
-	armedSnapshot   ArmedState
+	statsMu          sync.RWMutex
+	trackedAccounts  int
+	rollingRecords   int
+	rollingRawBytes  int64
+	rollingDisk      int64
+	armedSnapshot    ArmedState
+	indexEntriesSnap int
+	omittedSnap      int64
+	reusedSnap       int64
 
 	// Worker-owned state.
 	accounts map[int64]*accountBuffer
 	segments map[int64]*segmentFile
-	armed    *activeArmedArchive
-	encoder  *zstd.Encoder
-	decoder  *zstd.Decoder
+	// index maps a fragment fingerprint to its newest frame in segments.
+	// Entries are dropped together with their segment.
+	index     map[fingerprint]fragLoc
+	indexPeak int
+	builder   *recordBuilder
+	// lastWindow is the rolling window the worker last pruned with. After the
+	// window is lowered, segments are still kept for the larger window
+	// (holdWindow) until holdUntil: records written before the change reuse
+	// fragments up to the old window back.
+	lastWindow   int
+	holdWindow   int
+	holdUntil    time.Time
+	stats        minuteStats
+	omittedTotal int64
+	reusedTotal  int64
+	armed        *activeArmedArchive
+	encoder      *zstd.Encoder
 
-	recCh    chan PacketRecord
+	recCh    chan queuedRecord
 	freezeCh chan BanEvent
 	cmdCh    chan workerCommand
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 
-	closed          atomic.Bool
-	droppedRecords  atomic.Uint64
-	totalRecorded   atomic.Uint64
-	totalBanFreezes atomic.Uint64
+	closed           atomic.Bool
+	droppedRecords   atomic.Uint64
+	totalRecorded    atomic.Uint64
+	totalBanFreezes  atomic.Uint64
+	pendingBodyBytes atomic.Int64
 
 	nowFunc func() time.Time
+	// rollingCapBytes overrides GlobalRollingMaxGB in tests when > 0.
+	rollingCapBytes int64
 }
 
 func NewManager(baseDir string, settings Settings) (*Manager, error) {
@@ -240,19 +293,15 @@ func newManager(baseDir string, settings Settings) (*Manager, error) {
 		return nil, fmt.Errorf("create ban capture archives dir: %w", err)
 	}
 
-	// 编解码器只在单个写协程 run() 里使用，并发度设 1 即可。默认等于 GOMAXPROCS，
-	// 池里每个编码器压过大包后常驻约 16 MB 历史缓冲，96 核下会涨到 1.5 GB。
+	// 编码器只在单个写协程 run() 里使用（压记录帧的元数据和骨架，片段用 S2），
+	// 并发度设 1 即可。默认等于 GOMAXPROCS，池里每个编码器常驻历史缓冲，
+	// 96 核下会涨到 GB 级。
 	enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedFastest),
 		zstd.WithEncoderConcurrency(1),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("init zstd encoder: %w", err)
-	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
-	if err != nil {
-		enc.Close()
-		return nil, fmt.Errorf("init zstd decoder: %w", err)
 	}
 
 	m := &Manager{
@@ -265,9 +314,11 @@ func newManager(baseDir string, settings Settings) (*Manager, error) {
 		banDedup:    make(map[string]time.Time),
 		accounts:    make(map[int64]*accountBuffer),
 		segments:    make(map[int64]*segmentFile),
+		index:       make(map[fingerprint]fragLoc),
+		builder:     newRecordBuilder(),
+		lastWindow:  NormalizeSettings(settings).RollingWindowMinutes,
 		encoder:     enc,
-		decoder:     dec,
-		recCh:       make(chan PacketRecord, recordQueueCapacity),
+		recCh:       make(chan queuedRecord, recordQueueCapacity),
 		freezeCh:    make(chan BanEvent, freezeQueueCapacity),
 		cmdCh:       make(chan workerCommand, 32),
 		stopCh:      make(chan struct{}),
@@ -340,11 +391,29 @@ func (m *Manager) Record(rec PacketRecord) {
 	if rec.ID == "" {
 		rec.ID = fmt.Sprintf("pkt-%d-%s", rec.CapturedAt.UnixNano(), randomHex(3))
 	}
+	n := recordBodyBytes(&rec)
+	if m.pendingBodyBytes.Add(n) > maxQueuedBodyBytes {
+		m.pendingBodyBytes.Add(-n)
+		m.droppedRecords.Add(1)
+		return
+	}
 	select {
-	case m.recCh <- rec:
+	case m.recCh <- queuedRecord{rec: rec, bodyBytes: n}:
 	default:
+		m.pendingBodyBytes.Add(-n)
 		m.droppedRecords.Add(1)
 	}
+}
+
+// recordBodyBytes is the body memory a queued record keeps alive; a body
+// shared by both sides counts once.
+func recordBodyBytes(rec *PacketRecord) int64 {
+	in, out := rec.Inbound.RawBody, rec.Outbound.RawBody
+	n := int64(len(in)) + int64(len(out))
+	if len(in) > 0 && len(out) > 0 && &in[0] == &out[0] {
+		n = int64(max(len(in), len(out)))
+	}
+	return n + int64(len(rec.Inbound.Body)) + int64(len(rec.Outbound.Body))
 }
 
 // TriggerBanFreeze schedules freezing the last RollingWindowMinutes of rolling
@@ -497,9 +566,6 @@ func (m *Manager) run() {
 		if m.encoder != nil {
 			m.encoder.Close()
 		}
-		if m.decoder != nil {
-			m.decoder.Close()
-		}
 	}()
 
 	pruneTicker := time.NewTicker(30 * time.Second)
@@ -507,8 +573,8 @@ func (m *Manager) run() {
 
 	for {
 		select {
-		case rec := <-m.recCh:
-			m.handleRecord(rec)
+		case q := <-m.recCh:
+			m.handleQueuedRecord(q)
 		case ev := <-m.freezeCh:
 			// Drain already queued records so the triggering request itself is included.
 			m.drainPendingRecords()
@@ -521,6 +587,7 @@ func (m *Manager) run() {
 				cmd.done <- res
 			}
 		case <-pruneTicker.C:
+			m.rollStats(m.now().Unix() / 60)
 			m.pruneRolling()
 			m.checkArmedExpiry()
 			m.refreshRuntimeSnapshot()
@@ -535,12 +602,17 @@ func (m *Manager) run() {
 func (m *Manager) drainPendingRecords() {
 	for {
 		select {
-		case rec := <-m.recCh:
-			m.handleRecord(rec)
+		case q := <-m.recCh:
+			m.handleQueuedRecord(q)
 		default:
 			return
 		}
 	}
+}
+
+func (m *Manager) handleQueuedRecord(q queuedRecord) {
+	defer m.pendingBodyBytes.Add(-q.bodyBytes)
+	m.handleRecord(q.rec)
 }
 
 func (m *Manager) drainPendingFreezes() {
@@ -576,29 +648,60 @@ func (m *Manager) handleCommand(cmd workerCommand) int {
 	}
 }
 
+// handleRecord stores one record: slim both bodies, split them into
+// fragments, write the fragments the rolling index cannot serve plus the
+// record frame, then feed the conditional capture. A failure only loses this
+// record; nothing here may stop the worker.
 func (m *Manager) handleRecord(rec PacketRecord) {
 	cfg := m.Settings()
 	if !cfg.Enabled {
 		return
 	}
-	// Body string conversion and truncation happen here, off the request path.
-	rec.Inbound.materializeRawBody()
-	rec.Outbound.materializeRawBody()
-	rawJSON, err := json.Marshal(rec)
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[ban-capture] record dropped after internal error: %v", r)
+			m.builder = newRecordBuilder()
+		}
+	}()
+	m.rollStats(m.now().Unix() / 60)
+	b := m.builder
+	defer b.release()
+
+	var idx map[fingerprint]fragLoc
+	if rec.AccountID > 0 {
+		idx = m.index
+	}
+	rawBytes, fallbacks, err := b.build(&rec, m.encoder, idx)
 	if err != nil {
+		log.Printf("[ban-capture] encode record failed: %v", err)
 		return
 	}
-	compressed := m.encoder.EncodeAll(rawJSON, nil)
+	st := &m.stats
+	st.records++
+	st.rawBytes += int64(rec.Inbound.BodyBytes) + int64(rec.Outbound.BodyBytes)
+	st.fallbacks += int64(fallbacks)
+	st.inlined += int64(b.inlined)
+	st.inlinedBytes += b.inlinedBytes
+	for k := range b.sides {
+		st.omittedImage += b.sides[k].stats.ImageBytes
+		st.omittedEnc += b.sides[k].stats.EncryptedBytes
+		m.omittedTotal += b.sides[k].stats.omittedBytes()
+	}
 
 	if rec.AccountID > 0 {
-		if entry, err := m.appendToRollingSegment(rec, compressed, int64(len(rawJSON))); err == nil {
+		res, err := m.appendRecordToRolling(&rec, rawBytes, cfg)
+		st.diskBytes += res.diskBytes
+		if err == nil {
+			st.newFrags += int64(res.newFrags)
+			st.reusedFrags += int64(res.reusedFrags)
+			m.reusedTotal += res.reusedBytes
 			buf := m.accounts[rec.AccountID]
 			if buf == nil {
 				buf = &accountBuffer{}
 				m.accounts[rec.AccountID] = buf
 			}
-			buf.entries = append(buf.entries, entry)
-			buf.rawBytes += entry.rawBytes
+			buf.entries = append(buf.entries, res.entry)
+			buf.rawBytes += res.entry.rawBytes
 			m.evictAccountBuffer(rec.AccountID, buf, cfg, m.now())
 		} else {
 			log.Printf("[ban-capture] append rolling segment failed: %v", err)
@@ -609,76 +712,22 @@ func (m *Manager) handleRecord(rec PacketRecord) {
 
 	// Conditional armed capture window.
 	m.checkArmedExpiry()
-	if m.armed != nil && cfg.Filter.Matches(rec) {
-		m.appendToArmedArchive(rec, rawJSON, cfg)
+	if m.armed != nil && cfg.Filter.matchesBodies(&rec, b.sides[0].slim, b.sides[1].slim) {
+		st.diskBytes += m.appendToArmedArchive(&rec, rawBytes, cfg)
 	}
 	m.refreshRuntimeSnapshot()
 }
 
-func (m *Manager) appendToRollingSegment(rec PacketRecord, compressed []byte, rawBytes int64) (rollingEntry, error) {
-	minute := rec.CapturedAt.UTC().Unix() / 60
-	seg := m.segments[minute]
-	if seg == nil {
-		segPath := filepath.Join(m.rollingDir, fmt.Sprintf("seg-%d.seg", minute))
-		f, err := os.OpenFile(segPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-		if errors.Is(err, fs.ErrNotExist) {
-			// 本实例目录被别的槽误判为残留删掉了（例如固化耗时过长导致心跳过期）：
-			// 重建目录和心跳后重试一次。
-			if hbErr := m.touchRollingHeartbeat(); hbErr == nil {
-				f, err = os.OpenFile(segPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
-			}
-		}
-		if err != nil {
-			return rollingEntry{}, err
-		}
-		var size int64
-		if fi, statErr := f.Stat(); statErr == nil {
-			size = fi.Size()
-		}
-		seg = &segmentFile{
-			minute: minute,
-			path:   segPath,
-			file:   f,
-			size:   size,
-		}
-		m.segments[minute] = seg
-	}
-
-	offset := seg.size
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(compressed)))
-	if _, err := seg.file.Write(lenBuf[:]); err != nil {
-		return rollingEntry{}, err
-	}
-	if _, err := seg.file.Write(compressed); err != nil {
-		return rollingEntry{}, err
-	}
-	seg.size += int64(4 + len(compressed))
-
-	return rollingEntry{
-		segMinute:     minute,
-		segPath:       seg.path,
-		offset:        offset + 4,
-		compressedLen: uint32(len(compressed)),
-		rawBytes:      rawBytes,
-		capturedAt:    rec.CapturedAt.UTC(),
-		accountID:     rec.AccountID,
-	}, nil
-}
-
+// evictAccountBuffer drops records older than the rolling window. Only time
+// counts: Settings.PerAccountMaxMB is kept for stored settings but no longer
+// limits an account (slimmed, deduplicated records are small).
 func (m *Manager) evictAccountBuffer(accountID int64, buf *accountBuffer, cfg Settings, now time.Time) {
 	cutoff := now.Add(-time.Duration(cfg.RollingWindowMinutes) * time.Minute)
-	maxBytes := int64(cfg.PerAccountMaxMB) * 1024 * 1024
 
 	dropCount := 0
-	for dropCount < len(buf.entries) {
-		e := buf.entries[dropCount]
-		if e.capturedAt.Before(cutoff) || (buf.rawBytes > maxBytes && len(buf.entries)-dropCount > 1) {
-			buf.rawBytes -= e.rawBytes
-			dropCount++
-			continue
-		}
-		break
+	for dropCount < len(buf.entries) && buf.entries[dropCount].capturedAt.Before(cutoff) {
+		buf.rawBytes -= buf.entries[dropCount].rawBytes
+		dropCount++
 	}
 	if dropCount > 0 {
 		remaining := append([]rollingEntry(nil), buf.entries[dropCount:]...)
@@ -705,18 +754,29 @@ func (m *Manager) pruneRolling() {
 		m.evictAccountBuffer(accID, buf, cfg, now)
 	}
 
-	// Unlink segment files older than rolling_window_minutes + 2 minutes.
-	minKeepMinute := (now.Unix() / 60) - int64(cfg.RollingWindowMinutes) - 2
+	// Records stay W (rolling_window_minutes) minutes, but a record may
+	// reference fragments stored up to H = W minutes before it, so segment
+	// files live W + H + 2 minutes. Index entries go with their segment.
+	// When W was lowered, records written before the change used the old H;
+	// keep segments for the old W until those records have left the window.
+	window := int64(m.keepWindow(cfg.RollingWindowMinutes, now))
+	minKeepMinute := (now.Unix() / 60) - 2*window - 2
+	expired := make(map[int64]bool)
 	for minute, seg := range m.segments {
 		if minute < minKeepMinute {
 			_ = seg.file.Close()
 			_ = os.Remove(seg.path)
 			delete(m.segments, minute)
+			expired[minute] = true
 		}
 	}
+	m.purgeIndexMinutes(expired)
 
 	// Enforce global rolling disk cap by deleting oldest segments first.
 	maxDiskBytes := int64(cfg.GlobalRollingMaxGB) * 1024 * 1024 * 1024
+	if m.rollingCapBytes > 0 {
+		maxDiskBytes = m.rollingCapBytes
+	}
 	var minutes []int64
 	var totalDisk int64
 	for minute, seg := range m.segments {
@@ -740,6 +800,9 @@ func (m *Manager) pruneRolling() {
 			delete(m.segments, minute)
 			deletedMinutes[minute] = true
 		}
+		// Records left in the window may still reference fragments of the
+		// deleted segments; reading and saving mark those sides as missing.
+		m.purgeIndexMinutes(deletedMinutes)
 		if len(deletedMinutes) > 0 {
 			for accID, buf := range m.accounts {
 				kept := buf.entries[:0]
@@ -760,6 +823,23 @@ func (m *Manager) pruneRolling() {
 			}
 		}
 	}
+}
+
+// keepWindow returns the window segment expiry is computed with: the current
+// one, or a larger window that was lowered less than that window + 2 minutes
+// ago (several decreases keep the largest).
+func (m *Manager) keepWindow(current int, now time.Time) int {
+	if m.holdWindow > 0 && !now.Before(m.holdUntil) {
+		m.holdWindow, m.holdUntil = 0, time.Time{}
+	}
+	if m.lastWindow > current {
+		m.holdWindow = max(m.holdWindow, m.lastWindow)
+		if until := now.Add(time.Duration(m.lastWindow+2) * time.Minute); until.After(m.holdUntil) {
+			m.holdUntil = until
+		}
+	}
+	m.lastWindow = current
+	return max(current, m.holdWindow)
 }
 
 func (m *Manager) handleBanFreeze(ev BanEvent) {
@@ -815,128 +895,12 @@ func (m *Manager) handleBanFreeze(ev BanEvent) {
 		}
 	}
 
-	// Auto-arm conditional capture window when configured.
-	if cfg.AutoArmOnBan {
+	// Auto-arm conditional capture window when configured. A revoked token
+	// (token_revoked) saves the window but does not arm a follow-up capture.
+	if cfg.AutoArmOnBan && !strings.EqualFold(ev.BanCode, BanCodeTokenRevoked) {
 		m.armWindow(cfg.ArmedWindowMinutes, fmt.Sprintf("ban:%s:account=%d", ev.BanCode, ev.TriggerAccountID), true)
 	}
 	m.refreshRuntimeSnapshot()
-}
-
-func (m *Manager) writeBanArchive(ev BanEvent, linkedWithData []int64, entries []rollingEntry, cfg Settings, now time.Time) error {
-	id := fmt.Sprintf("ban-acct-%d-%s-%s", ev.TriggerAccountID, now.Format("20060102-150405"), randomHex(4))
-	finalPath := filepath.Join(m.archivesDir, id+".jsonl.zst")
-	tmpPath := finalPath + ".tmp"
-	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
-
-	outFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	zWriter, err := zstd.NewWriter(outFile, zstd.WithEncoderLevel(zstd.SpeedDefault))
-	if err != nil {
-		_ = outFile.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	openSegs := make(map[string]*os.File)
-	defer func() {
-		for _, f := range openSegs {
-			_ = f.Close()
-		}
-	}()
-
-	writtenCount := 0
-	var totalRawBytes int64
-	for _, entry := range entries {
-		f := openSegs[entry.segPath]
-		if f == nil {
-			if seg := m.segments[entry.segMinute]; seg != nil && seg.file != nil {
-				// Sync buffered writes before reading.
-				_ = seg.file.Sync()
-			}
-			opened, openErr := os.Open(entry.segPath)
-			if openErr != nil {
-				continue
-			}
-			openSegs[entry.segPath] = opened
-			f = opened
-		}
-		compBuf := make([]byte, entry.compressedLen)
-		if _, readErr := f.ReadAt(compBuf, entry.offset); readErr != nil {
-			continue
-		}
-		rawJSON, decErr := m.decoder.DecodeAll(compBuf, nil)
-		if decErr != nil {
-			continue
-		}
-		if _, writeErr := zWriter.Write(rawJSON); writeErr != nil {
-			_ = zWriter.Close()
-			_ = outFile.Close()
-			_ = os.Remove(tmpPath)
-			return writeErr
-		}
-		if _, writeErr := zWriter.Write([]byte{'\n'}); writeErr != nil {
-			_ = zWriter.Close()
-			_ = outFile.Close()
-			_ = os.Remove(tmpPath)
-			return writeErr
-		}
-		writtenCount++
-		totalRawBytes += int64(len(rawJSON) + 1)
-	}
-
-	if err := zWriter.Close(); err != nil {
-		_ = outFile.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := outFile.Sync(); err != nil {
-		_ = outFile.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	fi, statErr := outFile.Stat()
-	_ = outFile.Close()
-	if writtenCount == 0 {
-		_ = os.Remove(tmpPath)
-		return nil
-	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	var compSize int64
-	if statErr == nil && fi != nil {
-		compSize = fi.Size()
-	}
-	meta := ArchiveMeta{
-		ID:               id,
-		Kind:             ArchiveKindBanFreeze,
-		AccountID:        ev.TriggerAccountID,
-		AccountEmail:     ev.AccountEmail,
-		PlanType:         ev.PlanType,
-		WorkspaceID:      ev.WorkspaceID,
-		LinkedAccountIDs: linkedWithData,
-		BanCode:          ev.BanCode,
-		BanMessage:       ev.BanMessage,
-		StatusCode:       ev.StatusCode,
-		Endpoint:         ev.Endpoint,
-		RecordCount:      writtenCount,
-		RawBytes:         totalRawBytes,
-		CompressedBytes:  compSize,
-		CreatedAt:        now,
-		UpdatedAt:        now,
-		ExpiresAt:        now.Add(time.Duration(cfg.ArchiveRetentionDays) * 24 * time.Hour),
-		TriggerReason:    ev.BanCode,
-	}
-	if err := writeMetaAtomic(metaPath, meta); err != nil {
-		return err
-	}
-	log.Printf("[ban-capture] froze ban archive %s (account=%d code=%s records=%d raw=%dB zst=%dB linked=%v)",
-		id, ev.TriggerAccountID, ev.BanCode, writtenCount, totalRawBytes, compSize, linkedWithData)
-	return nil
 }
 
 func (m *Manager) armWindow(minutes int, reason string, auto bool) {
@@ -952,7 +916,7 @@ func (m *Manager) armWindow(minutes int, reason string, auto bool) {
 
 	cfg := m.Settings()
 	id := fmt.Sprintf("triggered-%s-%s", now.Format("20060102-150405"), randomHex(4))
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
+	archivePath := filepath.Join(m.archivesDir, id+archiveExtBcap)
 	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
 
 	m.armed = &activeArmedArchive{
@@ -965,55 +929,12 @@ func (m *Manager) armWindow(minutes int, reason string, auto bool) {
 		meta: ArchiveMeta{
 			ID:            id,
 			Kind:          ArchiveKindConditional,
+			Format:        archiveFormatBcap,
 			CreatedAt:     now,
 			UpdatedAt:     now,
 			ExpiresAt:     now.Add(time.Duration(cfg.ArchiveRetentionDays) * 24 * time.Hour),
 			TriggerReason: reason,
 		},
-	}
-}
-
-func (m *Manager) appendToArmedArchive(rec PacketRecord, rawJSON []byte, cfg Settings) {
-	if m.armed == nil {
-		return
-	}
-	maxBytes := int64(cfg.ArmedMaxMB) * 1024 * 1024
-	if m.armed.meta.RecordCount >= cfg.ArmedMaxRecords || m.armed.meta.RawBytes >= maxBytes {
-		m.closeArmedLocked()
-		return
-	}
-	if m.armed.file == nil {
-		f, err := os.OpenFile(m.armed.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			log.Printf("[ban-capture] open armed archive failed: %v", err)
-			return
-		}
-		m.armed.file = f
-	}
-	line := make([]byte, len(rawJSON)+1)
-	copy(line, rawJSON)
-	line[len(rawJSON)] = '\n'
-	frame := m.encoder.EncodeAll(line, nil)
-	if _, err := m.armed.file.Write(frame); err != nil {
-		log.Printf("[ban-capture] write armed frame failed: %v", err)
-		return
-	}
-	now := m.now()
-	m.armed.meta.RecordCount++
-	m.armed.meta.RawBytes += int64(len(line))
-	m.armed.meta.CompressedBytes += int64(len(frame))
-	m.armed.meta.UpdatedAt = now
-	m.armed.meta.ExpiresAt = m.armed.meta.CreatedAt.Add(time.Duration(cfg.ArchiveRetentionDays) * 24 * time.Hour)
-	if m.armed.meta.AccountID == 0 && rec.AccountID > 0 {
-		m.armed.meta.AccountID = rec.AccountID
-		m.armed.meta.AccountEmail = rec.AccountEmail
-		m.armed.meta.PlanType = rec.PlanType
-		m.armed.meta.WorkspaceID = rec.WorkspaceID
-	}
-	_ = writeMetaAtomic(m.armed.metaPath, m.armed.meta)
-
-	if m.armed.meta.RecordCount >= cfg.ArmedMaxRecords || m.armed.meta.RawBytes >= maxBytes {
-		m.closeArmedLocked()
 	}
 }
 
@@ -1027,10 +948,19 @@ func (m *Manager) closeArmedLocked() {
 	if m.armed == nil {
 		return
 	}
-	if m.armed.file != nil {
-		_ = m.armed.file.Sync()
-		_ = m.armed.file.Close()
-		m.armed.file = nil
+	if a := m.armed; a.file != nil {
+		// Finish the archive with its index so readers need not scan it.
+		tail := appendIndexFrame(nil, a.records, a.frags)
+		tail = appendEndFrame(tail, a.size)
+		n, err := a.file.Write(tail)
+		a.size += int64(n)
+		if err != nil {
+			log.Printf("[ban-capture] finish armed archive failed: %v", err)
+		}
+		a.meta.CompressedBytes = a.size
+		_ = a.file.Sync()
+		_ = a.file.Close()
+		a.file = nil
 	}
 	if m.armed.meta.RecordCount > 0 {
 		_ = writeMetaAtomic(m.armed.metaPath, m.armed.meta)
@@ -1188,6 +1118,9 @@ func (m *Manager) refreshRuntimeSnapshot() {
 	m.rollingRawBytes = rawBytes
 	m.rollingDisk = diskBytes
 	m.armedSnapshot = armed
+	m.indexEntriesSnap = len(m.index)
+	m.omittedSnap = m.omittedTotal
+	m.reusedSnap = m.reusedTotal
 	m.statsMu.Unlock()
 }
 
@@ -1214,6 +1147,9 @@ func (m *Manager) Status() StatusSnapshot {
 	rollingRaw := m.rollingRawBytes
 	rollingDisk := m.rollingDisk
 	armed := m.armedSnapshot
+	indexEntries := m.indexEntriesSnap
+	omitted := m.omittedSnap
+	reused := m.reusedSnap
 	m.statsMu.RUnlock()
 
 	if armed.Active && armed.ArmedUntil != nil {
@@ -1243,12 +1179,17 @@ func (m *Manager) Status() StatusSnapshot {
 			DroppedRecords:          m.droppedRecords.Load(),
 			TotalRecorded:           m.totalRecorded.Load(),
 			TotalBanFreezes:         m.totalBanFreezes.Load(),
+			IndexEntries:            indexEntries,
+			OmittedBytesTotal:       omitted,
+			ReusedBytesTotal:        reused,
+			QueuedBodyBytes:         m.pendingBodyBytes.Load(),
 		},
 	}
 }
 
 // ListArchives returns all persisted archive summaries sorted newest-first,
 // dynamically reflecting the current ArchiveRetentionDays expiry calculation.
+// Both .bcap and legacy .jsonl.zst archives are listed.
 func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 	entries, err := os.ReadDir(m.archivesDir)
 	if err != nil {
@@ -1259,17 +1200,34 @@ func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 	}
 	retention := time.Duration(m.Settings().ArchiveRetentionDays) * 24 * time.Hour
 
-	out := make([]ArchiveMeta, 0, len(entries))
+	formats := make(map[string]string, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl.zst") {
+		if entry.IsDir() {
 			continue
 		}
-		id := strings.TrimSuffix(entry.Name(), ".jsonl.zst")
+		name := entry.Name()
+		var id, format string
+		switch {
+		case strings.HasSuffix(name, archiveExtBcap):
+			id, format = strings.TrimSuffix(name, archiveExtBcap), archiveFormatBcap
+		case strings.HasSuffix(name, archiveExtJSONLZst):
+			id, format = strings.TrimSuffix(name, archiveExtJSONLZst), archiveFormatJSONLZst
+		default:
+			continue
+		}
 		if !isValidArchiveID(id) {
 			continue
 		}
-		meta := m.loadArchiveMeta(id, retention)
-		out = append(out, meta)
+		if prev, ok := formats[id]; ok && prev == archiveFormatBcap {
+			continue
+		}
+		formats[id] = format
+	}
+	out := make([]ArchiveMeta, 0, len(formats))
+	for id, format := range formats {
+		if meta, ok := m.safeLoadArchiveMeta(id, format, retention); ok {
+			out = append(out, meta)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -1280,15 +1238,62 @@ func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 	return out, nil
 }
 
-func (m *Manager) loadArchiveMeta(id string, retention time.Duration) ArchiveMeta {
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
+// safeLoadArchiveMeta is loadArchiveMeta for listings: a damaged archive is
+// skipped with one log line instead of failing the listing.
+func (m *Manager) safeLoadArchiveMeta(id, format string, retention time.Duration) (meta ArchiveMeta, ok bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			logRecovered("list archives", id, p)
+			ok = false
+		}
+	}()
+	return m.loadArchiveMeta(id, format, retention), true
+}
+
+// recoverStackLogged holds the recover sites that already logged a stack.
+var recoverStackLogged sync.Map
+
+// maxPanicValueLog bounds the panic value in the log line.
+const maxPanicValueLog = 200
+
+// logRecovered logs a panic recovered at site while handling archive (an
+// archive ID or file name): the panic value and, the first time per site, the
+// stack. The read paths only panic on file structure (runtime errors such as
+// an index out of range), so the value carries no request content; it is
+// still cut to one short line.
+func logRecovered(site, archive string, p any) {
+	v := strings.Join(strings.Fields(fmt.Sprint(p)), " ")
+	if len(v) > maxPanicValueLog {
+		v = v[:maxPanicValueLog] + "..."
+	}
+	if archive == "" {
+		archive = "-"
+	}
+	if _, logged := recoverStackLogged.LoadOrStore(site, true); !logged {
+		log.Printf("[ban-capture] %s: recovered from internal error on archive %s: %s\n%s", site, archive, v, debug.Stack())
+		return
+	}
+	log.Printf("[ban-capture] %s: recovered from internal error on archive %s: %s", site, archive, v)
+}
+
+func archiveExt(format string) string {
+	if format == archiveFormatBcap {
+		return archiveExtBcap
+	}
+	return archiveExtJSONLZst
+}
+
+func (m *Manager) loadArchiveMeta(id, format string, retention time.Duration) ArchiveMeta {
+	archivePath := filepath.Join(m.archivesDir, id+archiveExt(format))
 	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
 
 	var meta ArchiveMeta
+	metaFound := false
 	if raw, err := os.ReadFile(metaPath); err == nil {
-		_ = json.Unmarshal(raw, &meta)
+		metaFound = json.Unmarshal(raw, &meta) == nil
 	}
 	meta.ID = id
+	meta.Format = format
 	if meta.Kind == "" {
 		if strings.HasPrefix(id, "ban-") {
 			meta.Kind = ArchiveKindBanFreeze
@@ -1305,21 +1310,51 @@ func (m *Manager) loadArchiveMeta(id string, retention time.Duration) ArchiveMet
 			meta.UpdatedAt = fi.ModTime().UTC()
 		}
 	}
+	if !metaFound && format == archiveFormatBcap {
+		meta.RecordCount = countBcapRecords(archivePath)
+	}
 	meta.ExpiresAt = meta.CreatedAt.Add(retention)
 	return meta
 }
 
-// PruneExpiredArchives deletes any archive older than Settings.ArchiveRetentionDays.
-func (m *Manager) PruneExpiredArchives() (int, error) {
+// archiveFile resolves an archive id to its file, preferring .bcap.
+func (m *Manager) archiveFile(id string) (path, format string, err error) {
+	if !isValidArchiveID(id) {
+		return "", "", ErrInvalidArchiveID
+	}
+	for _, format := range []string{archiveFormatBcap, archiveFormatJSONLZst} {
+		p := filepath.Join(m.archivesDir, id+archiveExt(format))
+		if _, err := os.Stat(p); err == nil {
+			return p, format, nil
+		} else if !os.IsNotExist(err) {
+			return "", "", err
+		}
+	}
+	return "", "", ErrArchiveNotFound
+}
+
+// PruneExpiredArchives deletes any archive older than Settings.ArchiveRetentionDays
+// and the leftovers of interrupted saves (see cleanArchiveLeftovers). It runs
+// at startup and from the janitor, so a damaged file must never stop it.
+func (m *Manager) PruneExpiredArchives() (pruned int, err error) {
+	var current string // the file or archive being handled, for the log
+	defer func() {
+		if p := recover(); p != nil {
+			logRecovered("archive cleanup", current, p)
+			err = errors.New("archive cleanup failed")
+		}
+	}()
+	m.cleanArchiveLeftovers(&current)
 	retentionDays := m.Settings().ArchiveRetentionDays
 	cutoff := m.now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
 
+	current = ""
 	archives, err := m.ListArchives()
 	if err != nil {
 		return 0, err
 	}
-	pruned := 0
 	for _, a := range archives {
+		current = a.ID
 		if !a.CreatedAt.IsZero() && a.CreatedAt.Before(cutoff) {
 			if delErr := m.DeleteArchive(a.ID); delErr == nil {
 				pruned++
@@ -1329,40 +1364,119 @@ func (m *Manager) PruneExpiredArchives() (int, error) {
 	return pruned, nil
 }
 
-// DeleteArchive removes an archive (.jsonl.zst and .meta.json) by validated ID.
+// archiveLeftoverAge is how old an unfinished save's file must be before it
+// is removed: two instances share the archive directory during blue/green
+// deploys and the other one may be writing it right now.
+const archiveLeftoverAge = time.Hour
+
+// cleanArchiveLeftovers removes the temporary files of interrupted saves
+// (*.bcap.tmp, *.meta.json.tmp, and *.jsonl.zst.tmp of older versions) and
+// .meta.json files whose archive does not exist, once they are older than
+// archiveLeftoverAge. current is set to the file being looked at.
+func (m *Manager) cleanArchiveLeftovers(current *string) int {
+	entries, err := os.ReadDir(m.archivesDir)
+	if err != nil {
+		return 0
+	}
+	names := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	cutoff := m.now().Add(-archiveLeftoverAge)
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		*current = name
+		switch {
+		case strings.HasSuffix(name, archiveExtBcap+".tmp"),
+			strings.HasSuffix(name, ".meta.json.tmp"),
+			strings.HasSuffix(name, archiveExtJSONLZst+".tmp"):
+		case strings.HasSuffix(name, ".meta.json"):
+			id := strings.TrimSuffix(name, ".meta.json")
+			if !isValidArchiveID(id) || names[id+archiveExtBcap] || names[id+archiveExtJSONLZst] {
+				continue
+			}
+		default:
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(m.archivesDir, name)) == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		log.Printf("[ban-capture] removed %d leftover file(s) of interrupted archive saves", removed)
+	}
+	return removed
+}
+
+// DeleteArchive removes an archive (.bcap or .jsonl.zst, and .meta.json) by
+// validated ID.
 func (m *Manager) DeleteArchive(id string) error {
 	if !isValidArchiveID(id) {
 		return ErrInvalidArchiveID
 	}
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
 	metaPath := filepath.Join(m.archivesDir, id+".meta.json")
-	if _, err := os.Stat(archivePath); err != nil {
-		if os.IsNotExist(err) {
-			return ErrArchiveNotFound
+	found := false
+	for _, format := range []string{archiveFormatBcap, archiveFormatJSONLZst} {
+		p := filepath.Join(m.archivesDir, id+archiveExt(format))
+		if err := os.Remove(p); err == nil {
+			found = true
+		} else if !os.IsNotExist(err) {
+			return err
 		}
-		return err
 	}
-	if err := os.Remove(archivePath); err != nil && !os.IsNotExist(err) {
-		return err
+	if !found {
+		return ErrArchiveNotFound
 	}
 	_ = os.Remove(metaPath)
 	return nil
 }
 
-// ReadArchiveRecords streams and returns a paginated slice of PacketRecords
-// from the specified archive. If bodyPreviewLimit > 0, inbound/outbound bodies
-// are truncated to keep preview responses fast.
-func (m *Manager) ReadArchiveRecords(id string, page, pageSize, bodyPreviewLimit int) (RecordsPage, error) {
-	if !isValidArchiveID(id) {
-		return RecordsPage{}, ErrInvalidArchiveID
-	}
+func normalizePage(page, pageSize int) (int, int) {
 	if page < 1 {
 		page = 1
 	}
 	if pageSize <= 0 || pageSize > 200 {
 		pageSize = 50
 	}
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
+	return page, pageSize
+}
+
+// ReadArchiveRecords returns a paginated slice of PacketRecords from the
+// specified archive. If bodyPreviewLimit > 0, inbound/outbound bodies are
+// truncated to keep preview responses fast.
+func (m *Manager) ReadArchiveRecords(id string, page, pageSize, bodyPreviewLimit int) (RecordsPage, error) {
+	path, format, err := m.archiveFile(id)
+	if err != nil {
+		return RecordsPage{}, err
+	}
+	page, pageSize = normalizePage(page, pageSize)
+	if format == archiveFormatBcap {
+		r, err := openBcapReader(path)
+		if err != nil {
+			return RecordsPage{}, err
+		}
+		defer r.Close()
+		startIdx := (page - 1) * pageSize
+		out := make([]PacketRecord, 0, pageSize)
+		for i := startIdx; i < startIdx+pageSize && i < len(r.records); i++ {
+			if rec, err := r.readRecord(i, bodyPreviewLimit); err == nil {
+				out = append(out, rec)
+			}
+		}
+		return RecordsPage{ArchiveID: id, Total: len(r.records), Page: page, PageSize: pageSize, Records: out}, nil
+	}
+	return readLegacyArchiveRecords(path, id, page, pageSize, bodyPreviewLimit)
+}
+
+func readLegacyArchiveRecords(archivePath, id string, page, pageSize, bodyPreviewLimit int) (RecordsPage, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1418,14 +1532,22 @@ func (m *Manager) ReadArchiveRecords(id string, page, pageSize, bodyPreviewLimit
 
 // ReadArchiveRecord returns one complete, untruncated PacketRecord by 0-based index.
 func (m *Manager) ReadArchiveRecord(id string, index int) (PacketRecord, error) {
-	if !isValidArchiveID(id) {
-		return PacketRecord{}, ErrInvalidArchiveID
+	path, format, err := m.archiveFile(id)
+	if err != nil {
+		return PacketRecord{}, err
 	}
 	if index < 0 {
 		return PacketRecord{}, ErrArchiveNotFound
 	}
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
-	f, err := os.Open(archivePath)
+	if format == archiveFormatBcap {
+		r, err := openBcapReader(path)
+		if err != nil {
+			return PacketRecord{}, err
+		}
+		defer r.Close()
+		return r.readRecord(index, 0)
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return PacketRecord{}, ErrArchiveNotFound
@@ -1464,14 +1586,26 @@ func (m *Manager) ReadArchiveRecord(id string, index int) (PacketRecord, error) 
 	return PacketRecord{}, ErrArchiveNotFound
 }
 
-// OpenArchiveDownload opens an archive stream for HTTP download either as raw
-// zstd (.jsonl.zst) or on-the-fly decompressed NDJSON (.jsonl).
+// OpenArchiveDownload streams an archive for HTTP download as NDJSON
+// (decompress=true, <id>.jsonl) or zstd-compressed NDJSON (<id>.jsonl.zst).
+// Legacy archives are served from their file; .bcap archives are rebuilt
+// record by record while streaming.
 func (m *Manager) OpenArchiveDownload(id string, decompress bool) (rc io.ReadCloser, filename string, contentType string, err error) {
-	if !isValidArchiveID(id) {
-		return nil, "", "", ErrInvalidArchiveID
+	path, format, err := m.archiveFile(id)
+	if err != nil {
+		return nil, "", "", err
 	}
-	archivePath := filepath.Join(m.archivesDir, id+".jsonl.zst")
-	f, err := os.Open(archivePath)
+	if format == archiveFormatBcap {
+		rc, err := openBcapDownload(path, !decompress)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if decompress {
+			return rc, id + ".jsonl", "application/x-ndjson; charset=utf-8", nil
+		}
+		return rc, id + ".jsonl.zst", "application/zstd", nil
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, "", "", ErrArchiveNotFound

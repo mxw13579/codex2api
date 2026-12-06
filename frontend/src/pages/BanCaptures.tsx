@@ -391,7 +391,7 @@ export default function BanCaptures() {
                     count: status.armed.captured_count,
                     mb: status.armed.captured_raw_mb.toFixed(1),
                   })
-                : `${status?.settings.rolling_window_minutes ?? 10}m · ${status?.settings.per_account_max_mb ?? 512} MB/acct`
+                : `${status?.settings.rolling_window_minutes ?? 10}m`
             }
             icon={<Play className="size-4" />}
             tone={status?.armed.active ? 'warning' : 'neutral'}
@@ -467,16 +467,6 @@ export default function BanCaptures() {
                     max={60}
                     value={form.rolling_window_minutes}
                     onChange={(e) => setForm({ ...form, rolling_window_minutes: Number(e.target.value) || 10 })}
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
-                  {t('ops.banCaptures.perAccountMaxLabel')}
-                  <Input
-                    type="number"
-                    min={16}
-                    max={4096}
-                    value={form.per_account_max_mb}
-                    onChange={(e) => setForm({ ...form, per_account_max_mb: Number(e.target.value) || 512 })}
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
@@ -863,6 +853,53 @@ export default function BanCaptures() {
                               <span className="break-all">{side.url || activeRecord.endpoint || '-'}</span>
                               <span>({formatBytes(side.body_bytes)})</span>
                             </div>
+                            {(side.integrity ||
+                              side.body_truncated ||
+                              (side.omitted_images ?? 0) > 0 ||
+                              (side.omitted_encrypted ?? 0) > 0) && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                {side.integrity === 'ok' && (
+                                  <span className="text-muted-foreground">{t('ops.banCaptures.integrityOk')}</span>
+                                )}
+                                {side.integrity && side.integrity !== 'ok' && (
+                                  <Badge variant="destructive">
+                                    {side.integrity === 'mismatch'
+                                      ? t('ops.banCaptures.integrityMismatch')
+                                      : side.integrity === 'missing_fragments'
+                                        ? t('ops.banCaptures.integrityMissing')
+                                        : side.integrity === 'read_error'
+                                          ? t('ops.banCaptures.integrityReadError')
+                                          : side.integrity}
+                                  </Badge>
+                                )}
+                                {side.body_truncated && (
+                                  <Badge
+                                    variant="outline"
+                                    className="border-amber-500/50 text-amber-700 dark:text-amber-300"
+                                  >
+                                    {t('ops.banCaptures.bodyTruncatedPrefix', {
+                                      bytes: side.body_bytes.toLocaleString(),
+                                    })}
+                                  </Badge>
+                                )}
+                                {(side.omitted_images ?? 0) > 0 && (
+                                  <span className="text-muted-foreground">
+                                    {t('ops.banCaptures.omittedImages', {
+                                      n: side.omitted_images,
+                                      size: formatBytes(side.omitted_image_bytes ?? 0),
+                                    })}
+                                  </span>
+                                )}
+                                {(side.omitted_encrypted ?? 0) > 0 && (
+                                  <span className="text-muted-foreground">
+                                    {t('ops.banCaptures.omittedEncrypted', {
+                                      n: side.omitted_encrypted,
+                                      size: formatBytes(side.omitted_encrypted_bytes ?? 0),
+                                    })}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             <div>
                               <div className="mb-1 font-semibold text-muted-foreground">{t('ops.banCaptures.headers')}</div>
                               <pre className="max-h-44 overflow-auto rounded-md bg-muted/50 p-2.5 font-geist-mono text-[11px]">
