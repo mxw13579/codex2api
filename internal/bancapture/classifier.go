@@ -11,7 +11,10 @@ import (
 //
 // Plain 401 unauthorized/expired-token errors (token_expired, invalid_api_key,
 // missing_scope, refresh_token_expired/reused, bare 401) intentionally return
-// banned=false so only real bans trigger disk archive dumps.
+// banned=false so only real bans trigger disk archive dumps. A revoked OAuth
+// token (code token_revoked, "Encountered invalidated oauth token for user")
+// is how a banned account shows up upstream, so it does trigger, with reason
+// token_revoked.
 func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail string, banned bool) {
 	if len(body) == 0 {
 		return "", "", false
@@ -44,6 +47,8 @@ func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail 
 	}
 
 	switch lowerCode {
+	case BanCodeTokenRevoked:
+		return BanCodeTokenRevoked, truncateDetail(msg, body), true
 	case "account_deactivated":
 		return "account_deactivated", truncateDetail(msg, body), true
 	case "deactivated_workspace":
@@ -77,6 +82,8 @@ func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail 
 			return "account_suspended", truncateDetail(msg, body), true
 		case strings.Contains(lowerMsg, "agent runtime has been deleted"):
 			return "agent_runtime_deleted", truncateDetail(msg, body), true
+		case strings.Contains(lowerMsg, "invalidated oauth token"):
+			return BanCodeTokenRevoked, truncateDetail(msg, body), true
 		}
 	}
 
@@ -88,6 +95,15 @@ func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail 
 	}
 	if strings.Contains(lowerRaw, `"account_deactivated"`) {
 		return "account_deactivated", truncateDetail(msg, body), true
+	}
+	if strings.Contains(lowerRaw, `"token_revoked"`) {
+		return BanCodeTokenRevoked, truncateDetail(msg, body), true
+	}
+	// Non-JSON wrappers (e.g. a WebSocket handshake failure text) carrying the
+	// revoked-token message. Structured frames are not searched as raw text
+	// so model output quoting the message cannot trigger.
+	if msg == "" && !gjson.ValidBytes(body) && strings.Contains(lowerRaw, "invalidated oauth token") {
+		return BanCodeTokenRevoked, truncateDetail(msg, body), true
 	}
 
 	_ = statusCode

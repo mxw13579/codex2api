@@ -391,7 +391,7 @@ export default function BanCaptures() {
                     count: status.armed.captured_count,
                     mb: status.armed.captured_raw_mb.toFixed(1),
                   })
-                : `${status?.settings.rolling_window_minutes ?? 10}m · ${status?.settings.per_account_max_mb ?? 512} MB/acct`
+                : `${status?.settings.rolling_window_minutes ?? 10}m`
             }
             icon={<Play className="size-4" />}
             tone={status?.armed.active ? 'warning' : 'neutral'}
@@ -467,16 +467,6 @@ export default function BanCaptures() {
                     max={60}
                     value={form.rolling_window_minutes}
                     onChange={(e) => setForm({ ...form, rolling_window_minutes: Number(e.target.value) || 10 })}
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">
-                  {t('ops.banCaptures.perAccountMaxLabel')}
-                  <Input
-                    type="number"
-                    min={16}
-                    max={4096}
-                    value={form.per_account_max_mb}
-                    onChange={(e) => setForm({ ...form, per_account_max_mb: Number(e.target.value) || 512 })}
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-[12px] text-muted-foreground">

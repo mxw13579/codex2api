@@ -43,9 +43,9 @@ func newWorkerBenchManager(b *testing.B) *Manager {
 		b.Fatalf("newManager: %v", err)
 	}
 	b.Cleanup(func() {
+		m.closeArmedLocked()
 		m.closeAllSegments()
 		m.encoder.Close()
-		m.decoder.Close()
 		_ = os.RemoveAll(m.rollingDir)
 	})
 	return m
@@ -69,7 +69,9 @@ func workerBenchHeaders() []HeaderEntry {
 }
 
 // BenchmarkWorkerHandleRecord measures the background worker processing one
-// record (body materialization, JSON encoding, zstd and the segment append).
+// record (slimming, splitting, hashing, fragment compression and the segment
+// append). Every iteration repeats the same bodies, so after the first one all
+// fragments are served by the rolling index.
 func BenchmarkWorkerHandleRecord(b *testing.B) {
 	for _, sz := range workerBenchSizes {
 		b.Run(sz.name, func(b *testing.B) {
@@ -92,7 +94,7 @@ func BenchmarkWorkerHandleRecord(b *testing.B) {
 
 func benchWorkerRecordTemplate(in, out []byte) PacketRecord {
 	h := workerBenchHeaders()
-	// Bodies arrive as RawBody; the worker converts and truncates them.
+	// Bodies arrive as RawBody; the worker slims and stores them.
 	return PacketRecord{
 		AccountID: 4242, AccountEmail: "bench@example.invalid", Endpoint: "/v1/responses", Transport: "http", Model: "gpt-5-codex",
 		Inbound:  PacketSide{Method: "POST", URL: "/v1/responses", Headers: h, RawBody: RetainBody(in), BodyBytes: len(in)},

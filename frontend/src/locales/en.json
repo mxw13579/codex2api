@@ -2459,7 +2459,6 @@
       "settingsTitle": "Capture & Retention Settings",
       "enabledLabel": "Enable Ban Flight Recorder",
       "rollingWindowLabel": "Rolling Window (minutes)",
-      "perAccountMaxLabel": "Per-Account Limit (MB)",
       "globalMaxLabel": "Global Rolling Limit (GB)",
       "retentionDaysLabel": "Archive Auto-Destroy (days)",
       "autoArmLabel": "Auto-arm targeted capture when a ban occurs",

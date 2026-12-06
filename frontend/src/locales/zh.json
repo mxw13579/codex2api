@@ -2459,7 +2459,6 @@
       "settingsTitle": "抓包与保留策略配置",
       "enabledLabel": "启用封号行车记录仪",
       "rollingWindowLabel": "单号滚动窗口（分钟）",
-      "perAccountMaxLabel": "单号缓冲上限（MB）",
       "globalMaxLabel": "全局滚动上限（GB）",
       "retentionDaysLabel": "归档自动销毁（天）",
       "autoArmLabel": "封号时自动开启定向抓包窗口",

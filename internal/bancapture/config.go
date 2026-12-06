@@ -1,6 +1,7 @@
 package bancapture
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -51,8 +52,11 @@ type CaptureFilter struct {
 // Settings holds runtime-configurable parameters for the ban flight recorder
 // and conditional packet capture panel.
 type Settings struct {
-	Enabled              bool          `json:"enabled"`
-	RollingWindowMinutes int           `json:"rolling_window_minutes"`
+	Enabled              bool `json:"enabled"`
+	RollingWindowMinutes int  `json:"rolling_window_minutes"`
+	// PerAccountMaxMB no longer limits anything: each account keeps exactly
+	// its last RollingWindowMinutes of records. The field stays so stored
+	// settings and the admin API remain compatible.
 	PerAccountMaxMB      int           `json:"per_account_max_mb"`
 	GlobalRollingMaxGB   int           `json:"global_rolling_max_gb"`
 	ArchiveRetentionDays int           `json:"archive_retention_days"`
@@ -229,6 +233,12 @@ func MarshalSettingsJSON(cfg Settings) (string, error) {
 // Matches reports whether a PacketRecord satisfies all configured conditional
 // capture filter clauses. An empty clause matches everything.
 func (f CaptureFilter) Matches(rec PacketRecord) bool {
+	return f.matchesBodies(&rec, []byte(rec.Inbound.Body), []byte(rec.Outbound.Body))
+}
+
+// matchesBodies is Matches with the bodies given as bytes (the worker passes
+// the slimmed bodies; the record's Body strings are empty there).
+func (f CaptureFilter) matchesBodies(rec *PacketRecord, inBody, outBody []byte) bool {
 	if f.Transport != "" && f.Transport != "all" {
 		if !strings.EqualFold(rec.Transport, f.Transport) {
 			return false
@@ -289,12 +299,12 @@ func (f CaptureFilter) Matches(rec PacketRecord) bool {
 		}
 	}
 	if len(f.BodyKeywords) > 0 {
-		inBody := strings.ToLower(rec.Inbound.Body)
-		outBody := strings.ToLower(rec.Outbound.Body)
+		inLower := bytes.ToLower(inBody)
+		outLower := bytes.ToLower(outBody)
 		matched := false
 		for _, kw := range f.BodyKeywords {
-			k := strings.ToLower(kw)
-			if strings.Contains(inBody, k) || strings.Contains(outBody, k) {
+			k := []byte(strings.ToLower(kw))
+			if bytes.Contains(inLower, k) || bytes.Contains(outLower, k) {
 				matched = true
 				break
 			}
