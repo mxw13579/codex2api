@@ -233,8 +233,16 @@ type Manager struct {
 	segments map[int64]*segmentFile
 	// index maps a fragment fingerprint to its newest frame in segments.
 	// Entries are dropped together with their segment.
-	index        map[fingerprint]fragLoc
-	builder      *recordBuilder
+	index     map[fingerprint]fragLoc
+	indexPeak int
+	builder   *recordBuilder
+	// lastWindow is the rolling window the worker last pruned with. After the
+	// window is lowered, segments are still kept for the larger window
+	// (holdWindow) until holdUntil: records written before the change reuse
+	// fragments up to the old window back.
+	lastWindow   int
+	holdWindow   int
+	holdUntil    time.Time
 	stats        minuteStats
 	omittedTotal int64
 	reusedTotal  int64
@@ -307,6 +315,7 @@ func newManager(baseDir string, settings Settings) (*Manager, error) {
 		segments:    make(map[int64]*segmentFile),
 		index:       make(map[fingerprint]fragLoc),
 		builder:     newRecordBuilder(),
+		lastWindow:  NormalizeSettings(settings).RollingWindowMinutes,
 		encoder:     enc,
 		recCh:       make(chan queuedRecord, recordQueueCapacity),
 		freezeCh:    make(chan BanEvent, freezeQueueCapacity),
@@ -657,7 +666,11 @@ func (m *Manager) handleRecord(rec PacketRecord) {
 	b := m.builder
 	defer b.release()
 
-	rawBytes, fallbacks, err := b.build(&rec, m.encoder)
+	var idx map[fingerprint]fragLoc
+	if rec.AccountID > 0 {
+		idx = m.index
+	}
+	rawBytes, fallbacks, err := b.build(&rec, m.encoder, idx)
 	if err != nil {
 		log.Printf("[ban-capture] encode record failed: %v", err)
 		return
@@ -666,6 +679,8 @@ func (m *Manager) handleRecord(rec PacketRecord) {
 	st.records++
 	st.rawBytes += int64(rec.Inbound.BodyBytes) + int64(rec.Outbound.BodyBytes)
 	st.fallbacks += int64(fallbacks)
+	st.inlined += int64(b.inlined)
+	st.inlinedBytes += b.inlinedBytes
 	for k := range b.sides {
 		st.omittedImage += b.sides[k].stats.ImageBytes
 		st.omittedEnc += b.sides[k].stats.EncryptedBytes
@@ -741,7 +756,9 @@ func (m *Manager) pruneRolling() {
 	// Records stay W (rolling_window_minutes) minutes, but a record may
 	// reference fragments stored up to H = W minutes before it, so segment
 	// files live W + H + 2 minutes. Index entries go with their segment.
-	window := int64(cfg.RollingWindowMinutes)
+	// When W was lowered, records written before the change used the old H;
+	// keep segments for the old W until those records have left the window.
+	window := int64(m.keepWindow(cfg.RollingWindowMinutes, now))
 	minKeepMinute := (now.Unix() / 60) - 2*window - 2
 	expired := make(map[int64]bool)
 	for minute, seg := range m.segments {
@@ -805,6 +822,23 @@ func (m *Manager) pruneRolling() {
 			}
 		}
 	}
+}
+
+// keepWindow returns the window segment expiry is computed with: the current
+// one, or a larger window that was lowered less than that window + 2 minutes
+// ago (several decreases keep the largest).
+func (m *Manager) keepWindow(current int, now time.Time) int {
+	if m.holdWindow > 0 && !now.Before(m.holdUntil) {
+		m.holdWindow, m.holdUntil = 0, time.Time{}
+	}
+	if m.lastWindow > current {
+		m.holdWindow = max(m.holdWindow, m.lastWindow)
+		if until := now.Add(time.Duration(m.lastWindow+2) * time.Minute); until.After(m.holdUntil) {
+			m.holdUntil = until
+		}
+	}
+	m.lastWindow = current
+	return max(current, m.holdWindow)
 }
 
 func (m *Manager) handleBanFreeze(ev BanEvent) {
@@ -1190,7 +1224,9 @@ func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 	}
 	out := make([]ArchiveMeta, 0, len(formats))
 	for id, format := range formats {
-		out = append(out, m.loadArchiveMeta(id, format, retention))
+		if meta, ok := m.safeLoadArchiveMeta(id, format, retention); ok {
+			out = append(out, meta)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -1199,6 +1235,18 @@ func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
 	return out, nil
+}
+
+// safeLoadArchiveMeta is loadArchiveMeta for listings: a damaged archive is
+// skipped with one log line instead of failing the listing.
+func (m *Manager) safeLoadArchiveMeta(id, format string, retention time.Duration) (meta ArchiveMeta, ok bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("[ban-capture] skipped unreadable archive %s", id)
+			ok = false
+		}
+	}()
+	return m.loadArchiveMeta(id, format, retention), true
 }
 
 func archiveExt(format string) string {
@@ -1258,8 +1306,17 @@ func (m *Manager) archiveFile(id string) (path, format string, err error) {
 	return "", "", ErrArchiveNotFound
 }
 
-// PruneExpiredArchives deletes any archive older than Settings.ArchiveRetentionDays.
-func (m *Manager) PruneExpiredArchives() (int, error) {
+// PruneExpiredArchives deletes any archive older than Settings.ArchiveRetentionDays
+// and the leftovers of interrupted saves (see cleanArchiveLeftovers). It runs
+// at startup and from the janitor, so a damaged file must never stop it.
+func (m *Manager) PruneExpiredArchives() (pruned int, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Printf("[ban-capture] archive cleanup stopped by an internal error")
+			err = errors.New("archive cleanup failed")
+		}
+	}()
+	m.cleanArchiveLeftovers()
 	retentionDays := m.Settings().ArchiveRetentionDays
 	cutoff := m.now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
 
@@ -1267,7 +1324,6 @@ func (m *Manager) PruneExpiredArchives() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	pruned := 0
 	for _, a := range archives {
 		if !a.CreatedAt.IsZero() && a.CreatedAt.Before(cutoff) {
 			if delErr := m.DeleteArchive(a.ID); delErr == nil {
@@ -1276,6 +1332,53 @@ func (m *Manager) PruneExpiredArchives() (int, error) {
 		}
 	}
 	return pruned, nil
+}
+
+// archiveLeftoverAge is how old an unfinished save's file must be before it
+// is removed: two instances share the archive directory during blue/green
+// deploys and the other one may be writing it right now.
+const archiveLeftoverAge = time.Hour
+
+// cleanArchiveLeftovers removes *.bcap.tmp files and .meta.json files whose
+// archive does not exist, once they are older than archiveLeftoverAge.
+func (m *Manager) cleanArchiveLeftovers() int {
+	entries, err := os.ReadDir(m.archivesDir)
+	if err != nil {
+		return 0
+	}
+	names := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	cutoff := m.now().Add(-archiveLeftoverAge)
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, archiveExtBcap+".tmp"):
+		case strings.HasSuffix(name, ".meta.json"):
+			id := strings.TrimSuffix(name, ".meta.json")
+			if !isValidArchiveID(id) || names[id+archiveExtBcap] || names[id+archiveExtJSONLZst] {
+				continue
+			}
+		default:
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(m.archivesDir, name)) == nil {
+			removed++
+		}
+	}
+	if removed > 0 {
+		log.Printf("[ban-capture] removed %d leftover file(s) of interrupted archive saves", removed)
+	}
+	return removed
 }
 
 // DeleteArchive removes an archive (.bcap or .jsonl.zst, and .meta.json) by

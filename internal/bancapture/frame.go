@@ -82,10 +82,12 @@ const (
 )
 
 var (
-	errBadFrame  = errors.New("ban capture: malformed frame")
-	errBadFile   = errors.New("ban capture: not a bcap file")
-	crc32cTable  = crc32.MakeTable(crc32.Castagnoli)
-	fileMagicStr = []byte("BCAP")
+	errBadFrame = errors.New("ban capture: malformed frame")
+	errBadFile  = errors.New("ban capture: not a bcap file")
+	// errSkeletonStopped: a walkSkeleton callback asked to stop.
+	errSkeletonStopped = errors.New("ban capture: skeleton walk stopped")
+	crc32cTable        = crc32.MakeTable(crc32.Castagnoli)
+	fileMagicStr       = []byte("BCAP")
 )
 
 type fingerprint [fpSize]byte
@@ -374,8 +376,9 @@ func encodeSkeleton(dst, body []byte, pieces []skeletonPiece) []byte {
 }
 
 // walkSkeleton calls lit for literal bytes and ref for table references in
-// order. It stops at the first malformed op.
-func walkSkeleton(ops []byte, nTable int, lit func([]byte), ref func(int)) error {
+// order. It stops at the first malformed op (errBadFrame) or when a callback
+// returns false (errSkeletonStopped).
+func walkSkeleton(ops []byte, nTable int, lit func([]byte) bool, ref func(int) bool) error {
 	uv := func() (uint64, bool) {
 		v, k := binary.Uvarint(ops)
 		if k <= 0 {
@@ -393,14 +396,18 @@ func walkSkeleton(ops []byte, nTable int, lit func([]byte), ref func(int)) error
 			if !ok || n > uint64(len(ops)) {
 				return errBadFrame
 			}
-			lit(ops[:n])
+			if !lit(ops[:n]) {
+				return errSkeletonStopped
+			}
 			ops = ops[n:]
 		case opRef:
 			i, ok := uv()
 			if !ok || i >= uint64(nTable) {
 				return errBadFrame
 			}
-			ref(int(i))
+			if !ref(int(i)) {
+				return errSkeletonStopped
+			}
 		case opRun:
 			start, ok1 := uv()
 			count, ok2 := uv()
@@ -412,10 +419,12 @@ func walkSkeleton(ops []byte, nTable int, lit func([]byte), ref func(int)) error
 			sep := ops[:n]
 			ops = ops[n:]
 			for c := uint64(0); c < count; c++ {
-				if c > 0 {
-					lit(sep)
+				if c > 0 && !lit(sep) {
+					return errSkeletonStopped
 				}
-				ref(int(start + c))
+				if !ref(int(start + c)) {
+					return errSkeletonStopped
+				}
 			}
 		default:
 			return errBadFrame
@@ -470,7 +479,7 @@ func parseIndexBody(body []byte) (archiveIndex, error) {
 		return idx, errBadFrame
 	}
 	body = body[k:]
-	idx.records = make([]int64, 0, n)
+	// No preallocation from the declared counts: they come from the file.
 	prev := int64(0)
 	for i := uint64(0); i < n; i++ {
 		d, k := binary.Uvarint(body)
@@ -486,7 +495,7 @@ func parseIndexBody(body []byte) (archiveIndex, error) {
 		return idx, errBadFrame
 	}
 	body = body[k:]
-	idx.frags = make(map[fingerprint]int64, nf)
+	idx.frags = make(map[fingerprint]int64)
 	prev = 0
 	for i := uint64(0); i < nf; i++ {
 		if len(body) < fpSize {

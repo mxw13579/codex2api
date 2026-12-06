@@ -65,18 +65,45 @@ type recordBuilder struct {
 	armedBuf []byte
 	staged   []stagedLoc
 	sides    [2]sideResult
+	remap    []int32
+	// armedSeen holds the fingerprints queued for the conditional capture
+	// archive while one record is appended.
+	armedSeen map[fingerprint]struct{}
+	// inlined / inlinedBytes count the fragments of the last record kept in
+	// its own frame because the rolling index was full.
+	inlined      int
+	inlinedBytes int64
 }
 
 // scratchKeepBytes: scratch buffers grown past this by one huge record are
-// released instead of being kept for the next record.
-const scratchKeepBytes = 8 << 20
+// released instead of being kept for the next record. scratchKeepEntries is
+// the same for per-fragment tables and maps.
+const (
+	scratchKeepBytes   = 8 << 20
+	scratchKeepEntries = 2 * maxSideFragments
+)
+
+// maxIndexEntries caps the rolling index. When it is full, fragments the
+// index does not hold are kept inside their record's frame instead (less
+// dedupe, nothing lost). A variable only so tests can lower it.
+var maxIndexEntries = 3_000_000
 
 func newRecordBuilder() *recordBuilder {
 	return &recordBuilder{
-		slim:     newSlimmer(),
-		seed:     maphash.MakeSeed(),
-		tableMap: make(map[uint64]int32),
+		slim:      newSlimmer(),
+		seed:      maphash.MakeSeed(),
+		tableMap:  make(map[uint64]int32),
+		armedSeen: make(map[fingerprint]struct{}),
 	}
+}
+
+// trimEntries keeps a per-fragment scratch slice for the next record unless
+// one record grew it past scratchKeepEntries.
+func trimEntries[T any](s []T) []T {
+	if cap(s) > scratchKeepEntries {
+		return nil
+	}
+	return s[:0]
 }
 
 func trimScratch(b []byte) []byte {
@@ -89,16 +116,29 @@ func trimScratch(b []byte) []byte {
 // release drops references to the last record's bodies and oversized scratch.
 func (b *recordBuilder) release() {
 	b.slim.reset()
-	clear(b.tableMap)
+	if len(b.tableMap) > scratchKeepEntries {
+		b.tableMap = make(map[uint64]int32)
+	} else {
+		clear(b.tableMap)
+	}
+	if len(b.armedSeen) > scratchKeepEntries {
+		b.armedSeen = make(map[fingerprint]struct{})
+	} else {
+		clear(b.armedSeen)
+	}
 	for i := range b.table {
 		b.table[i].data = nil
 	}
-	b.table = b.table[:0]
-	b.tableFPs = b.tableFPs[:0]
+	b.table = trimEntries(b.table)
+	b.tableFPs = trimEntries(b.tableFPs)
+	b.remap = trimEntries(b.remap)
+	b.inlined, b.inlinedBytes = 0, 0
 	for k := range b.sides {
 		b.sides[k] = sideResult{}
 		b.slimBuf[k] = trimScratch(b.slimBuf[k])
 		b.skel[k] = trimScratch(b.skel[k])
+		b.spans[k] = trimEntries(b.spans[k])
+		b.pieces[k] = trimEntries(b.pieces[k])
 	}
 	b.payload = trimScratch(b.payload)
 	b.recFrame = trimScratch(b.recFrame)
@@ -162,9 +202,11 @@ func (b *recordBuilder) lookupOrAdd(data []byte) int {
 
 // build slims and splits both sides of rec, fills the side metadata and
 // leaves the record's 'R' frame in b.recFrame and its fragments in b.table.
-// It returns the raw bytes the record represents and the number of sides
-// that fell back to a single whole-body fragment.
-func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder) (rawBytes int64, fallbacks int, err error) {
+// idx is the rolling index the record will be written against (nil: none);
+// when it cannot take the record's new fragments, those stay inline (see
+// inlineForFullIndex). It returns the raw bytes the record represents and the
+// number of sides that fell back to a single whole-body fragment.
+func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder, idx map[fingerprint]fragLoc) (rawBytes int64, fallbacks int, err error) {
 	sides := [2]*PacketSide{&rec.Inbound, &rec.Outbound}
 	res := &b.sides
 	for k, side := range sides {
@@ -217,6 +259,9 @@ func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder) (rawBytes in
 		}
 		b.pieces[k] = pieces
 	}
+	if idx != nil && len(idx)+len(b.table) > maxIndexEntries {
+		b.inlineForFullIndex(idx)
+	}
 	var skeletons [2][]byte
 	for k := range res {
 		b.skel[k] = encodeSkeleton(b.skel[k][:0], res[k].slim, b.pieces[k])
@@ -248,6 +293,45 @@ func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder) (rawBytes in
 	b.recFrame = appendRecordFrame(b.recFrame[:0], b.tableFPs, b.payload, enc)
 	rawBytes = int64(res[0].total) + int64(res[1].total) + int64(len(meta))
 	return rawBytes, fallbacks, nil
+}
+
+// inlineForFullIndex keeps the fragments the full rolling index cannot take
+// inside the record: fragments already indexed stay references, as many new
+// ones as the index has room for become fragments, the rest turn into
+// literal skeleton pieces and leave the table.
+func (b *recordBuilder) inlineForFullIndex(idx map[fingerprint]fragLoc) {
+	slots := maxIndexEntries - len(idx)
+	remap := b.remap[:0]
+	kept := 0
+	for j := range b.table {
+		e := b.table[j]
+		if _, ok := idx[e.fp]; !ok {
+			if slots <= 0 {
+				remap = append(remap, -1)
+				b.inlined++
+				b.inlinedBytes += int64(len(e.data))
+				continue
+			}
+			slots--
+		}
+		remap = append(remap, int32(kept))
+		b.table[kept] = e
+		b.tableFPs[kept] = e.fp
+		kept++
+	}
+	for j := kept; j < len(b.table); j++ {
+		b.table[j].data = nil
+	}
+	b.table = b.table[:kept]
+	b.tableFPs = b.tableFPs[:kept]
+	b.remap = remap
+	for k := range b.pieces {
+		for i := range b.pieces[k] {
+			if r := b.pieces[k][i].ref; r >= 0 {
+				b.pieces[k][i].ref = int(remap[r])
+			}
+		}
+	}
 }
 
 // rollingWriteResult reports what one record added to the rolling segments.
@@ -344,6 +428,9 @@ func (m *Manager) appendRecordToRolling(rec *PacketRecord, rawBytes int64, cfg S
 	for _, s := range staged {
 		m.index[s.fp] = s.loc
 	}
+	if len(m.index) > m.indexPeak {
+		m.indexPeak = len(m.index)
+	}
 	res.newFrags = len(staged)
 	res.entry = rollingEntry{
 		segMinute:  minute,
@@ -357,16 +444,30 @@ func (m *Manager) appendRecordToRolling(rec *PacketRecord, rawBytes int64, cfg S
 }
 
 // purgeIndexMinutes drops index entries that point into deleted segments.
+// A map never returns memory by deleting, so once the index has shrunk far
+// below its peak it is copied into a fresh map.
 func (m *Manager) purgeIndexMinutes(deleted map[int64]bool) {
 	if len(deleted) == 0 || len(m.index) == 0 {
 		return
 	}
+	m.indexPeak = max(m.indexPeak, len(m.index))
 	for fp, loc := range m.index {
 		if deleted[int64(loc.minute)] {
 			delete(m.index, fp)
 		}
 	}
+	if m.indexPeak > indexShrinkPeak && len(m.index) < m.indexPeak/4 {
+		fresh := make(map[fingerprint]fragLoc, len(m.index))
+		for fp, loc := range m.index {
+			fresh[fp] = loc
+		}
+		m.index = fresh
+		m.indexPeak = len(fresh)
+	}
 }
+
+// indexShrinkPeak: an index whose peak stayed below this is never rebuilt.
+const indexShrinkPeak = 500_000
 
 // minuteStats accumulates the worker's per-minute counters for the stats log.
 type minuteStats struct {
@@ -379,6 +480,8 @@ type minuteStats struct {
 	newFrags     int64
 	reusedFrags  int64
 	fallbacks    int64
+	inlined      int64
+	inlinedBytes int64
 	droppedMark  uint64
 }
 
@@ -396,9 +499,9 @@ func (m *Manager) rollStats(nowMinute int64) {
 		for _, seg := range m.segments {
 			rollingBytes += seg.size
 		}
-		log.Printf("[ban-capture] stats records=%d raw_body_bytes=%d disk_bytes=%d omitted_image_bytes=%d omitted_encrypted_bytes=%d new_fragments=%d reused_fragments=%d whole_body_fallbacks=%d dropped=%d index_entries=%d rolling_bytes=%d queued_bytes=%d",
+		log.Printf("[ban-capture] stats records=%d raw_body_bytes=%d disk_bytes=%d omitted_image_bytes=%d omitted_encrypted_bytes=%d new_fragments=%d reused_fragments=%d inlined_fragments=%d inlined_bytes=%d whole_body_fallbacks=%d dropped=%d index_entries=%d rolling_bytes=%d queued_bytes=%d",
 			st.records, st.rawBytes, st.diskBytes, st.omittedImage, st.omittedEnc, st.newFrags, st.reusedFrags,
-			st.fallbacks, dropped-st.droppedMark, len(m.index), rollingBytes, m.pendingBodyBytes.Load())
+			st.inlined, st.inlinedBytes, st.fallbacks, dropped-st.droppedMark, len(m.index), rollingBytes, m.pendingBodyBytes.Load())
 		*st = minuteStats{droppedMark: dropped}
 	}
 	st.minute = nowMinute

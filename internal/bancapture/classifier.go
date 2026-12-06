@@ -12,9 +12,15 @@ import (
 // Plain 401 unauthorized/expired-token errors (token_expired, invalid_api_key,
 // missing_scope, refresh_token_expired/reused, bare 401) intentionally return
 // banned=false so only real bans trigger disk archive dumps. A revoked OAuth
-// token (code token_revoked, "Encountered invalidated oauth token for user")
-// is how a banned account shows up upstream, so it does trigger, with reason
-// token_revoked.
+// token is how a banned account shows up upstream, so it does trigger, with
+// reason token_revoked, but only from server-controlled places (request
+// content echoed back must not trigger it and take the 30-minute dedupe):
+//   - a JSON body whose structured error code (error.code, detail.code, code,
+//     response.error.code) is token_revoked, at any status;
+//   - an HTTP 401 JSON body without a structured error code whose structured
+//     message contains "invalidated oauth token";
+//   - a body that is not JSON (a WebSocket handshake failure wrapping the
+//     upstream response) containing "token_revoked" in quotes.
 func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail string, banned bool) {
 	if len(body) == 0 {
 		return "", "", false
@@ -82,7 +88,7 @@ func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail 
 			return "account_suspended", truncateDetail(msg, body), true
 		case strings.Contains(lowerMsg, "agent runtime has been deleted"):
 			return "agent_runtime_deleted", truncateDetail(msg, body), true
-		case strings.Contains(lowerMsg, "invalidated oauth token"):
+		case statusCode == 401 && lowerCode == "" && strings.Contains(lowerMsg, "invalidated oauth token"):
 			return BanCodeTokenRevoked, truncateDetail(msg, body), true
 		}
 	}
@@ -96,17 +102,12 @@ func ClassifyAccountBan(statusCode int, body []byte) (reasonCode string, detail 
 	if strings.Contains(lowerRaw, `"account_deactivated"`) {
 		return "account_deactivated", truncateDetail(msg, body), true
 	}
-	if strings.Contains(lowerRaw, `"token_revoked"`) {
-		return BanCodeTokenRevoked, truncateDetail(msg, body), true
-	}
-	// Non-JSON wrappers (e.g. a WebSocket handshake failure text) carrying the
-	// revoked-token message. Structured frames are not searched as raw text
-	// so model output quoting the message cannot trigger.
-	if msg == "" && !gjson.ValidBytes(body) && strings.Contains(lowerRaw, "invalidated oauth token") {
+	// token_revoked is searched as raw text only outside JSON (handshake
+	// failure wrappers); in JSON only the structured code above counts.
+	if strings.Contains(lowerRaw, `"token_revoked"`) && !gjson.ValidBytes(body) {
 		return BanCodeTokenRevoked, truncateDetail(msg, body), true
 	}
 
-	_ = statusCode
 	return "", "", false
 }
 

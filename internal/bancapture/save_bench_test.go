@@ -109,10 +109,85 @@ func BenchmarkBanArchiveSave4000(b *testing.B) {
 	})
 }
 
+// BenchmarkBanArchiveSaveManySmallFragments saves a 4,000-record window whose
+// records each reference hundreds of fragments: 40 conversations x 100 turns,
+// starting from 200 items of 300-800 bytes and adding 3 per turn.
+func BenchmarkBanArchiveSaveManySmallFragments(b *testing.B) {
+	const (
+		sessions = 40
+		turns    = 100
+		initial  = 200
+	)
+	start := time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC)
+	now := start
+	cfg := DefaultSettings()
+	cfg.AutoArmOnBan = false
+	m := newStoreTestManager(b, cfg, &now)
+	rng := rand.New(rand.NewPCG(4001, 2))
+	item := func() string {
+		return `{"type":"message","role":"user","content":[{"type":"input_text","text":"` + fastText(rng, 300+rng.IntN(500)) + `"}]}`
+	}
+	hist := make([][]string, sessions)
+	for s := range hist {
+		for range initial {
+			hist[s] = append(hist[s], item())
+		}
+	}
+	step := 9 * time.Minute / (sessions * turns)
+	buildStart := time.Now()
+	var refs int64
+	for turn := 0; turn < turns; turn++ {
+		for s := 0; s < sessions; s++ {
+			hist[s] = append(hist[s], item(), item(), item())
+			items := strings.Join(hist[s], ",")
+			in := []byte(`{"model":"gpt-5-codex","instructions":"short","input":[` + items + `],"stream":true}`)
+			out := []byte(`{"type":"response.create","model":"gpt-5-codex","instructions":"short","input":[` + items + `]}`)
+			refs += int64(len(hist[s]))
+			m.handleRecord(storeTestRecord(fmt.Sprintf("s%02d-t%03d", s, turn), now, 78, in, out))
+			now = now.Add(step)
+		}
+	}
+	buildTook := time.Since(buildStart)
+	b.Logf("window: %d records, %.0f fragment refs/record, rolling segments %.0f MB, index %d entries, built in %v (%.2f ms/record)",
+		sessions*turns, float64(refs)/float64(sessions*turns), float64(rollingDiskBytes(m))/(1<<20), len(m.index), buildTook,
+		float64(buildTook.Microseconds())/1000/float64(sessions*turns))
+
+	var lastID string
+	b.Run("save", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			if lastID != "" {
+				_ = m.DeleteArchive(lastID)
+			}
+			b.StartTimer()
+			m.handleBanFreeze(BanEvent{TriggerAccountID: 78, BanCode: "account_deactivated"})
+			b.StopTimer()
+			archives, err := m.ListArchives()
+			if err != nil || len(archives) != 1 || archives[0].RecordCount != sessions*turns {
+				b.Fatalf("archives = %+v err %v", archives, err)
+			}
+			lastID = archives[0].ID
+			b.ReportMetric(float64(archives[0].CompressedBytes)/(1<<20), "archive_MB")
+			b.StartTimer()
+		}
+	})
+	b.Run("first_page", func(b *testing.B) {
+		if lastID == "" {
+			b.Skip("no archive")
+		}
+		for i := 0; i < b.N; i++ {
+			p, err := m.ReadArchiveRecords(lastID, 1, 50, 8192)
+			if err != nil || len(p.Records) != 50 || p.Records[0].Inbound.Integrity != IntegrityOK {
+				b.Fatalf("page: %d records err %v", len(p.Records), err)
+			}
+		}
+	})
+}
+
 // BenchmarkRollingIndexMemory measures the resident bytes per rolling index
 // entry, for the memory estimate.
 func BenchmarkRollingIndexMemory(b *testing.B) {
-	for _, n := range []int{1_000_000, 5_500_000} {
+	for _, n := range []int{1_000_000, 3_000_000, 5_500_000} {
 		b.Run(fmt.Sprintf("%d", n), func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				runtime.GC()

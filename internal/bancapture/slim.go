@@ -95,8 +95,12 @@ func newSlimmer() *slimmer {
 }
 
 func (s *slimmer) reset() {
-	clear(s.cache)
-	s.spans = s.spans[:0]
+	if len(s.cache) > scratchKeepEntries {
+		s.cache = make(map[uint64]slimCacheEntry)
+	} else {
+		clear(s.cache)
+	}
+	s.spans = trimEntries(s.spans)
 }
 
 // slimBody returns body with every qualifying image payload and
@@ -261,6 +265,10 @@ func scanImagePayloads(b []byte, spans []omitSpan) []omitSpan {
 		if r < len(imageMarker) || !bytes.Equal(b[r-len(imageMarker):r], imageMarker) {
 			continue
 		}
+		// "data:" must start a token: not "metadata:image/...".
+		if m := r - len(imageMarker); m > 0 && isWordByte(b[m-1]) {
+			continue
+		}
 		pe := scanBase64Run(b, ps, &base64Std)
 		if pe-ps >= minOmitImagePayloadBytes {
 			spans = append(spans, omitSpan{start: ps, end: pe, kind: omitImage})
@@ -268,6 +276,11 @@ func scanImagePayloads(b []byte, spans []omitSpan) []omitSpan {
 		pos = pe
 	}
 	return spans
+}
+
+// isWordByte reports letters, digits, '_' and '-'.
+func isWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 }
 
 // quoteTokenAt reports whether b[i:] starts with k backslashes followed by a

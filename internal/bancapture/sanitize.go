@@ -34,6 +34,9 @@ const (
 	IntegrityOK               = "ok"
 	IntegrityMismatch         = "mismatch"
 	IntegrityMissingFragments = "missing_fragments"
+	// IntegrityReadError marks the placeholder of a stored record that could
+	// not be read at all (damaged frame); its bodies are empty.
+	IntegrityReadError = "read_error"
 )
 
 type PacketSide struct {
@@ -64,8 +67,9 @@ type PacketSide struct {
 	OmittedEncrypted      int    `json:"omitted_encrypted,omitempty"`
 	OmittedEncryptedBytes int64  `json:"omitted_encrypted_bytes,omitempty"`
 	// Integrity is set on read: IntegrityOK, IntegrityMismatch (rebuilt body
-	// does not match SlimSHA256) or IntegrityMissingFragments (some stored
-	// fragments were gone; their places hold "[missing-fragment ...]").
+	// does not match SlimSHA256), IntegrityMissingFragments (some stored
+	// fragments were gone; their places hold "[missing-fragment ...]") or
+	// IntegrityReadError (the record itself could not be read).
 	Integrity string `json:"integrity,omitempty"`
 
 	// RawBody lets the request goroutine hand over body bytes without

@@ -4924,6 +4924,18 @@ export interface BanCapturePacketSide {
   body_bytes: number
   body_truncated?: boolean
   content_encoding?: string
+  /** SHA-256 of the received bytes (a prefix when body_truncated). */
+  raw_sha256?: string
+  raw_sha256_bytes?: number
+  /** The stored body is the slimmed body: images and encrypted_content replaced by placeholders. */
+  slim_bytes?: number
+  slim_sha256?: string
+  omitted_images?: number
+  omitted_image_bytes?: number
+  omitted_encrypted?: number
+  omitted_encrypted_bytes?: number
+  /** Set when a stored record is read back. */
+  integrity?: 'ok' | 'mismatch' | 'missing_fragments' | 'read_error' | string
 }
 
 export interface BanCapturePacketResponse {

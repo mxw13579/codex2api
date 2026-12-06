@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -267,11 +268,18 @@ func (m *Manager) appendToArmedArchive(rec *PacketRecord, rawBytes int64, cfg Se
 	b := m.builder
 	buf := b.armedBuf[:0]
 	newFrags := make([]fragOffset, 0, 8)
+	seen := b.armedSeen
+	clear(seen)
 	for j := range b.table {
 		e := &b.table[j]
 		if _, ok := a.written[e.fp]; ok {
 			continue
 		}
+		// Within one record a duplicate fingerprint is written once.
+		if _, dup := seen[e.fp]; dup {
+			continue
+		}
+		seen[e.fp] = struct{}{}
 		start := len(buf)
 		if e.frameStart >= 0 {
 			buf = append(buf, b.frameBuf[e.frameStart:e.frameEnd]...)
@@ -279,8 +287,6 @@ func (m *Manager) appendToArmedArchive(rec *PacketRecord, rawBytes int64, cfg Se
 			buf = appendFragmentFrame(buf, e.fp, e.data)
 		}
 		newFrags = append(newFrags, fragOffset{fp: e.fp, off: a.size + int64(start)})
-		// Within one record a duplicate fingerprint is written once.
-		a.written[e.fp] = -1
 	}
 	recOff := a.size + int64(len(buf))
 	buf = append(buf, b.recFrame...)
@@ -288,9 +294,8 @@ func (m *Manager) appendToArmedArchive(rec *PacketRecord, rawBytes int64, cfg Se
 	n, err := a.file.Write(buf)
 	a.size += int64(n)
 	if err != nil {
-		for _, f := range newFrags {
-			delete(a.written, f.fp)
-		}
+		// Nothing is marked as written: the next record writes these
+		// fragments again.
 		log.Printf("[ban-capture] write armed frames failed: %v", err)
 		m.closeArmedLocked()
 		return int64(n)
@@ -338,7 +343,7 @@ type bcapReader struct {
 	bodyBuf    []byte
 }
 
-func openBcapReader(path string) (*bcapReader, error) {
+func openBcapReader(path string) (_ *bcapReader, retErr error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -352,6 +357,12 @@ func openBcapReader(path string) (*bcapReader, error) {
 		return nil, err
 	}
 	r := &bcapReader{f: f, size: fi.Size(), cache: make(map[fingerprint][]byte)}
+	defer func() {
+		if p := recover(); p != nil {
+			_ = f.Close()
+			retErr = errBadFile
+		}
+	}()
 	hdr := make([]byte, fileHeaderSize)
 	if _, err := f.ReadAt(hdr, 0); err != nil || checkFileHeader(hdr) != nil {
 		_ = f.Close()
@@ -387,11 +398,14 @@ func (r *bcapReader) loadIndex() bool {
 	if err != nil || len(body) != 8 {
 		return false
 	}
-	idxOff := int64(binary.BigEndian.Uint64(body))
+	// Compare as unsigned without adding to the stored offset, so a crafted
+	// offset cannot overflow.
+	idxOff64 := binary.BigEndian.Uint64(body)
 	idxEnd := r.size - endFrameSize
-	if idxOff < fileHeaderSize || idxOff+frameHeaderSize > idxEnd {
+	if idxEnd < fileHeaderSize+frameHeaderSize || idxOff64 < fileHeaderSize || idxOff64 > uint64(idxEnd-frameHeaderSize) {
 		return false
 	}
+	idxOff := int64(idxOff64)
 	frame := make([]byte, idxEnd-idxOff)
 	if _, err := r.f.ReadAt(frame, idxOff); err != nil {
 		return false
@@ -499,26 +513,61 @@ func appendMissingPlaceholder(dst []byte, fp fingerprint) []byte {
 	return append(dst, `]"`...)
 }
 
+// maxRebuildBytes bounds a rebuilt body whatever the record claims: the
+// largest stored side plus room for missing-fragment placeholders.
+const maxRebuildBytes = MaxRetainedBodyBytes + rebuildSlackBytes
+
+// rebuildSlackBytes covers placeholders longer than the fragments they stand
+// for (at most maxSideFragments of them).
+const rebuildSlackBytes = 1 << 20
+
 // rebuild concatenates a skeleton's literals and fragments into r.bodyBuf.
-func (r *bcapReader) rebuild(ops []byte, fps []fingerprint) (body []byte, missing bool, err error) {
+// It stops with errRebuildTooLarge once the body would pass limit, so a
+// skeleton repeating a large fragment cannot build an oversized body.
+func (r *bcapReader) rebuild(ops []byte, fps []fingerprint, limit int) (body []byte, missing bool, err error) {
 	out := r.bodyBuf[:0]
+	tooLarge := false
+	add := func(b []byte) bool {
+		if len(out)+len(b) > limit {
+			tooLarge = true
+			return false
+		}
+		out = append(out, b...)
+		return true
+	}
+	var placeholder []byte
 	err = walkSkeleton(ops, len(fps),
-		func(lit []byte) { out = append(out, lit...) },
-		func(i int) {
+		add,
+		func(i int) bool {
 			data, ok := r.fragment(fps[i])
 			if !ok {
 				missing = true
-				out = appendMissingPlaceholder(out, fps[i])
-				return
+				placeholder = appendMissingPlaceholder(placeholder[:0], fps[i])
+				return add(placeholder)
 			}
-			out = append(out, data...)
+			return add(data)
 		})
 	r.bodyBuf = out
+	if tooLarge {
+		err = errRebuildTooLarge
+	}
 	return out, missing, err
+}
+
+var errRebuildTooLarge = errors.New("rebuilt body exceeds its recorded size")
+
+// rebuildLimit is the largest body a side may rebuild to.
+func rebuildLimit(side *PacketSide) int {
+	if side.SlimSHA256 != "" && side.SlimBytes >= 0 && side.SlimBytes <= MaxRetainedBodyBytes {
+		return side.SlimBytes + rebuildSlackBytes
+	}
+	return maxRebuildBytes
 }
 
 func sideIntegrity(side *PacketSide, body []byte, missing bool, err error) string {
 	switch {
+	case errors.Is(err, errRebuildTooLarge):
+		return IntegrityMismatch
 	case missing:
 		return IntegrityMissingFragments
 	case err != nil:
@@ -537,33 +586,39 @@ func sideIntegrity(side *PacketSide, body []byte, missing bool, err error) strin
 }
 
 // readRecord rebuilds record i. previewLimit > 0 cuts each body after
-// verification, like the legacy preview.
-func (r *bcapReader) readRecord(i, previewLimit int) (PacketRecord, error) {
-	var rec PacketRecord
+// verification, like the legacy preview. Only an index out of range is an
+// error: a record that cannot be read comes back as a placeholder (see
+// unreadableRecord) so positions keep matching the archive.
+func (r *bcapReader) readRecord(i, previewLimit int) (rec PacketRecord, retErr error) {
 	if i < 0 || i >= len(r.records) {
 		return rec, ErrArchiveNotFound
 	}
+	defer func() {
+		if p := recover(); p != nil {
+			rec, retErr = unreadableRecord(rec, i), nil
+		}
+	}()
 	h, body, err := r.readFrameAt(r.records[i], frameRecord, &r.frameBuf)
 	if err != nil {
-		return rec, err
+		return unreadableRecord(rec, i), nil
 	}
 	fps, coded, err := recordFrameFingerprints(body)
 	if err != nil {
-		return rec, err
+		return unreadableRecord(rec, i), nil
 	}
 	payload, err := r.dec.decode(h.codec, coded)
 	if err != nil {
-		return rec, err
+		return unreadableRecord(rec, i), nil
 	}
 	meta, skeletons, err := decodeRecordPayload(payload)
 	if err != nil {
-		return rec, err
+		return unreadableRecord(rec, i), nil
 	}
 	if err := json.Unmarshal(meta, &rec); err != nil {
-		return rec, err
+		return unreadableRecord(rec, i), nil
 	}
 	for k, side := range [2]*PacketSide{&rec.Inbound, &rec.Outbound} {
-		rebuilt, missing, rerr := r.rebuild(skeletons[k], fps)
+		rebuilt, missing, rerr := r.rebuild(skeletons[k], fps, rebuildLimit(side))
 		side.Integrity = sideIntegrity(side, rebuilt, missing, rerr)
 		if previewLimit > 0 && len(rebuilt) > previewLimit {
 			side.Body = string(rebuilt[:previewLimit]) + "\n...[PREVIEW TRUNCATED]"
@@ -577,7 +632,22 @@ func (r *bcapReader) readRecord(i, previewLimit int) (PacketRecord, error) {
 	return rec, nil
 }
 
-// writeNDJSON streams every readable record as one JSON line.
+// unreadableRecord is the placeholder for record i of an archive when it
+// cannot be read: the metadata decoded so far, no bodies, both sides marked
+// IntegrityReadError.
+func unreadableRecord(rec PacketRecord, i int) PacketRecord {
+	if rec.ID == "" {
+		rec.ID = fmt.Sprintf("unreadable-%d", i)
+	}
+	for _, side := range [2]*PacketSide{&rec.Inbound, &rec.Outbound} {
+		side.Body = ""
+		side.Integrity = IntegrityReadError
+	}
+	return rec
+}
+
+// writeNDJSON streams every record as one JSON line (unreadable records as
+// their placeholder).
 func (r *bcapReader) writeNDJSON(w io.Writer) error {
 	bw := bufio.NewWriterSize(w, 256<<10)
 	for i := range r.records {
@@ -609,6 +679,11 @@ func openBcapDownload(path string, compress bool) (io.ReadCloser, error) {
 	pr, pw := io.Pipe()
 	go func() {
 		defer r.Close()
+		defer func() {
+			if p := recover(); p != nil {
+				_ = pw.CloseWithError(errBadFile)
+			}
+		}()
 		var out io.Writer = pw
 		var zw *zstd.Encoder
 		if compress {

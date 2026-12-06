@@ -847,7 +847,7 @@ func TestStatsLogLineNumbersOnly(t *testing.T) {
 	}
 	line := lines[0][strings.Index(lines[0], "[ban-capture]"):]
 	fields := strings.Fields(strings.TrimPrefix(line, "[ban-capture] stats "))
-	if !strings.HasPrefix(line, "[ban-capture] stats records=2 ") || len(fields) != 12 {
+	if !strings.HasPrefix(line, "[ban-capture] stats records=2 ") || len(fields) != 14 {
 		t.Fatalf("stats line = %q", line)
 	}
 	for _, f := range fields {
@@ -856,7 +856,7 @@ func TestStatsLogLineNumbersOnly(t *testing.T) {
 			t.Fatalf("stats field %q is not a number", f)
 		}
 	}
-	if strings.Contains(out, secret) || !strings.Contains(line, "omitted_image_bytes=16000 ") || !strings.Contains(line, " reused_fragments=2 ") {
+	if strings.Contains(out, secret) || !strings.Contains(line, "omitted_image_bytes=16000 ") || !strings.Contains(line, " reused_fragments=1 ") || !strings.Contains(line, " inlined_fragments=0 ") {
 		t.Fatalf("stats line = %q", line)
 	}
 	if st := m.Status(); st.Stats.IndexEntries != len(m.index) || st.Stats.OmittedBytesTotal != 16000 || st.Stats.ReusedBytesTotal == 0 {
@@ -935,7 +935,7 @@ func TestCorruptedArchiveReadsDoNotPanic(t *testing.T) {
 		for i := range ops {
 			ops[i] = byte(rng.Uint32())
 		}
-		_ = walkSkeleton(ops, rng.IntN(5), func([]byte) {}, func(int) {})
+		_ = walkSkeleton(ops, rng.IntN(5), func([]byte) bool { return true }, func(int) bool { return true })
 		_, _, _ = decodeRecordPayload(ops)
 		_, _, _ = recordFrameFingerprints(ops)
 		_, _ = parseIndexBody(ops)

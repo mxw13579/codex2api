@@ -3,6 +3,7 @@ package bancapture
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -36,7 +37,7 @@ func roundTrip(t *testing.T, body []byte) ([]byte, [][]byte, bool) {
 	}
 	ops := encodeSkeleton(nil, body, pieces)
 	var out []byte
-	if err := walkSkeleton(ops, len(table), func(l []byte) { out = append(out, l...) }, func(i int) { out = append(out, table[i]...) }); err != nil {
+	if err := walkSkeleton(ops, len(table), func(l []byte) bool { out = append(out, l...); return true }, func(i int) bool { out = append(out, table[i]...); return true }); err != nil {
 		t.Fatalf("walkSkeleton: %v", err)
 	}
 	return out, table, fallback
@@ -61,9 +62,10 @@ func TestSplitResponsesBodyRoundTrip(t *testing.T) {
 	if !bytes.Equal(got, body) || fallback {
 		t.Fatalf("round trip differs (fallback=%v)", fallback)
 	}
+	// The three small input items form one group fragment.
 	frags := fragmentsOf(body)
-	if len(frags) != 4 || frags[0] != `"`+long+`"` || frags[1] != `{"type":"message","content":"hi"}` ||
-		!strings.HasPrefix(frags[3], `{"type":"function_call"`) || len(table) != 4 {
+	if len(frags) != 2 || frags[0] != `"`+long+`"` || !strings.HasPrefix(frags[1], `{"type":"message","content":"hi"}, {"type":"reasoning"`) ||
+		!strings.HasSuffix(frags[1], `"}`) || !strings.Contains(frags[1], `{"type":"function_call"`) || len(table) != 2 {
 		t.Fatalf("fragments = %q", frags)
 	}
 }
@@ -74,8 +76,8 @@ func TestSplitWebsocketResponseCreateRoundTrip(t *testing.T) {
 	if !bytes.Equal(got, body) || fallback {
 		t.Fatalf("round trip differs")
 	}
-	if frags := fragmentsOf(body); len(frags) != 2 {
-		t.Fatalf("want the two input items as fragments, got %q", frags)
+	if frags := fragmentsOf(body); len(frags) != 1 || !strings.HasPrefix(frags[0], `{"type":"message","role":"user"`) || !strings.HasSuffix(frags[0], `"two"}]}`) {
+		t.Fatalf("want the two small input items as one group fragment, got %q", frags)
 	}
 }
 
@@ -85,7 +87,7 @@ func TestSplitChatMessagesRoundTrip(t *testing.T) {
 	if !bytes.Equal(got, body) || fallback {
 		t.Fatalf("round trip differs")
 	}
-	if frags := fragmentsOf(body); len(frags) != 2 || frags[0] != `{"role":"system","content":"s"}` {
+	if frags := fragmentsOf(body); len(frags) != 1 || !strings.HasPrefix(frags[0], `{"role":"system","content":"s"} , {"role":"user"`) || !strings.HasSuffix(frags[0], `}}]}`) {
 		t.Fatalf("fragments = %q", frags)
 	}
 }
@@ -125,8 +127,17 @@ func TestSplitTruncatedBodyKeepsCompleteItems(t *testing.T) {
 	}
 	cut := bytes.Index(full, []byte(`{"type":"message","content":"third`)) + 10
 	frags := fragmentsOf(full[:cut])
-	if len(frags) != 2 || frags[1] != `{"type":"message","content":"second"}` {
+	if len(frags) != 1 || frags[0] != `{"type":"message","content":"first"},{"type":"message","content":"second"}` {
 		t.Fatalf("truncated body fragments = %q", frags)
+	}
+	// With large items, each complete item is a fragment and the cut item
+	// stays literal.
+	pad := strings.Repeat("p", smallGroupBytes)
+	big := []byte(`{"input":[{"c":"1` + pad + `"},{"c":"2` + pad + `"},{"c":"3` + pad + `"}]}`)
+	cut = bytes.Index(big, []byte(`{"c":"3`)) + 20
+	frags = fragmentsOf(big[:cut])
+	if len(frags) != 2 || frags[1] != `{"c":"2`+pad+`"}` {
+		t.Fatalf("truncated large-item fragments = %q", frags)
 	}
 }
 
@@ -163,14 +174,15 @@ func TestSplitRandomBodiesRoundTrip(t *testing.T) {
 
 func TestSkeletonSharesReferenceRunsAcrossSides(t *testing.T) {
 	items := make([]string, 200)
+	pad := strings.Repeat("q", smallGroupBytes) // each item is its own fragment
 	for i := range items {
-		items[i] = `{"type":"message","content":"item ` + strings.Repeat("z", i%7) + string(rune('a'+i%26)) + `"}`
+		items[i] = `{"type":"message","content":"item ` + pad + strings.Repeat("z", i%7) + string(rune('a'+i%26)) + `"}`
 	}
 	in := []byte(`{"model":"m","input":[` + strings.Join(items, ",") + `],"stream":true}`)
 	out := []byte(`{"type":"response.create","model":"m","input":[` + strings.Join(items, ",") + `],"store":false}`)
 	b := newRecordBuilder()
 	rec := PacketRecord{Inbound: PacketSide{RawBody: in, BodyBytes: len(in)}, Outbound: PacketSide{RawBody: out, BodyBytes: len(out)}}
-	if _, _, err := b.build(&rec, nil); err != nil {
+	if _, _, err := b.build(&rec, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	distinct := map[string]bool{}
@@ -185,5 +197,80 @@ func TestSkeletonSharesReferenceRunsAcrossSides(t *testing.T) {
 		if len(b.skel[k]) > 600 {
 			t.Fatalf("side %d skeleton is %d bytes; the reference list was not compressed", k, len(b.skel[k]))
 		}
+	}
+}
+
+// Small array elements are grouped from the start of the array; the grouping
+// only depends on the prefix, so later turns reuse the earlier groups.
+func TestSplitGroupsSmallElementsStablyAcrossTurns(t *testing.T) {
+	rng := rand.New(rand.NewPCG(31, 32))
+	var items []string
+	for i := 0; i < 400; i++ {
+		switch {
+		case i%37 == 5:
+			items = append(items, `{"type":"message","content":"`+randomText(rng, 300+rng.IntN(500))+`"}`)
+		default:
+			items = append(items, `{"type":"function_call_output","output":"`+randomText(rng, rng.IntN(120))+`"}`)
+		}
+	}
+	body := func(n int) []byte {
+		return []byte(`{"model":"m","input":[` + strings.Join(items[:n], ",") + `],"stream":true}`)
+	}
+	prev := fragmentsOf(body(100))
+	for n := 103; n <= 400; n += 3 {
+		b := body(n)
+		if got, _, _ := roundTrip(t, b); !bytes.Equal(got, b) {
+			t.Fatalf("round trip differs at %d items", n)
+		}
+		cur := fragmentsOf(b)
+		// Every fragment of the previous turn except its last one (a group
+		// that may still have been open) is a fragment of this turn too.
+		for i := 0; i+1 < len(prev); i++ {
+			if i >= len(cur) || cur[i] != prev[i] {
+				t.Fatalf("%d items: fragment %d changed from the previous turn", n, i)
+			}
+		}
+		for i, f := range cur {
+			isLast := i == len(cur)-1
+			// A group is closed by reaching smallGroupBytes or by a large
+			// element after it; only the last fragment may be short and
+			// followed by nothing.
+			if len(f) < smallGroupBytes && !isLast {
+				next := cur[i+1]
+				if len(next) < smallGroupBytes || !strings.HasPrefix(next, `{"type":"message"`) {
+					t.Fatalf("%d items: short group %d (%d bytes) not closed by a large element", n, i, len(f))
+				}
+			}
+		}
+		prev = cur
+	}
+}
+
+// A side never has more than maxSideFragments fragments; the last one runs
+// to the end of the body.
+func TestSplitCapsFragmentsPerSide(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{"instructions":"` + strings.Repeat("i", minFragmentValueBytes) + `","input":[`)
+	for i := 0; i < maxSideFragments+500; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"n":%d,"t":"%s"}`, i, strings.Repeat("x", smallGroupBytes))
+	}
+	sb.WriteString(`],"stream":true}`)
+	body := []byte(sb.String())
+	spans, fallback := splitBody(body, nil)
+	nfrag := 0
+	for _, sp := range spans {
+		if sp.frag {
+			nfrag++
+		}
+	}
+	last := spans[len(spans)-1]
+	if fallback || nfrag != maxSideFragments || !last.frag || last.end != len(body) {
+		t.Fatalf("fragments = %d (fallback %v), last span %+v of %d bytes", nfrag, fallback, last, len(body))
+	}
+	if got, _, _ := roundTrip(t, body); !bytes.Equal(got, body) {
+		t.Fatalf("capped body does not round trip")
 	}
 }

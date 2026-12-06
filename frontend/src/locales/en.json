@@ -2506,6 +2506,13 @@
       "headers": "Headers",
       "body": "Body Payload",
       "noBody": "(empty body)",
+      "bodyTruncatedPrefix": "Truncated: original {{bytes}} bytes, only the prefix was kept",
+      "integrityOk": "Verified",
+      "integrityMismatch": "Checksum mismatch: rebuilt body differs from the recorded digest",
+      "integrityMissing": "Fragments missing: part of the body could not be rebuilt",
+      "integrityReadError": "Record could not be read",
+      "omittedImages": "Omitted {{n}} image(s) ({{size}})",
+      "omittedEncrypted": "Omitted {{n}} encrypted value(s) ({{size}})",
       "loadingRecords": "Decompressing archive records..."
     },
     "loadingTitle": "Loading Operations",
