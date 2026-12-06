@@ -265,8 +265,9 @@ func scanImagePayloads(b []byte, spans []omitSpan) []omitSpan {
 		if r < len(imageMarker) || !bytes.Equal(b[r-len(imageMarker):r], imageMarker) {
 			continue
 		}
-		// "data:" must start a token: not "metadata:image/...".
-		if m := r - len(imageMarker); m > 0 && isWordByte(b[m-1]) {
+		// "data:" must start a token: not "metadata:image/...". A word byte
+		// that ends a JSON escape (\n, \u00a0, ...) is a boundary.
+		if m := r - len(imageMarker); m > 0 && isWordByte(b[m-1]) && !escapeEndsAt(b, m-1) {
 			continue
 		}
 		pe := scanBase64Run(b, ps, &base64Std)
@@ -276,6 +277,26 @@ func scanImagePayloads(b []byte, spans []omitSpan) []omitSpan {
 		pos = pe
 	}
 	return spans
+}
+
+// escapeEndsAt reports whether b[i] is the last byte of a JSON escape
+// \n, \r, \t, \b, \f or \uXXXX. Like the escaped slashes scanBase64Run
+// accepts, any backslash run in front counts: k = 2^a*odd backslashes are an
+// escape of the string nested a levels inside this one (odd: this level;
+// 2: \\n is the \n of a JSON string inside a string; ...).
+func escapeEndsAt(b []byte, i int) bool {
+	switch b[i] {
+	case 'n', 'r', 't', 'b', 'f':
+		if i >= 1 && b[i-1] == '\\' {
+			return true
+		}
+	}
+	return i >= 5 && b[i-5] == '\\' && b[i-4] == 'u' &&
+		isHexByte(b[i-3]) && isHexByte(b[i-2]) && isHexByte(b[i-1]) && isHexByte(b[i])
+}
+
+func isHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 // isWordByte reports letters, digits, '_' and '-'.

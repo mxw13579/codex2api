@@ -88,6 +88,13 @@ const (
 // dedupe, nothing lost). A variable only so tests can lower it.
 var maxIndexEntries = 3_000_000
 
+// maxRecordNewIndexEntries caps the index entries one record may add (both
+// sides together); its other new fragments stay inline like with a full
+// index. A few pathological requests (up to 2x16384 fragments each) cannot
+// fill the index for every other conversation; a normal request (a couple
+// of thousand input items at most) stays well below.
+const maxRecordNewIndexEntries = 4096
+
 func newRecordBuilder() *recordBuilder {
 	return &recordBuilder{
 		slim:      newSlimmer(),
@@ -203,8 +210,8 @@ func (b *recordBuilder) lookupOrAdd(data []byte) int {
 // build slims and splits both sides of rec, fills the side metadata and
 // leaves the record's 'R' frame in b.recFrame and its fragments in b.table.
 // idx is the rolling index the record will be written against (nil: none);
-// when it cannot take the record's new fragments, those stay inline (see
-// inlineForFullIndex). It returns the raw bytes the record represents and the
+// new fragments past what it can take, or past maxRecordNewIndexEntries,
+// stay inline (see inlineBeyondIndexLimits). It returns the raw bytes the record represents and the
 // number of sides that fell back to a single whole-body fragment.
 func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder, idx map[fingerprint]fragLoc) (rawBytes int64, fallbacks int, err error) {
 	sides := [2]*PacketSide{&rec.Inbound, &rec.Outbound}
@@ -259,8 +266,9 @@ func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder, idx map[fing
 		}
 		b.pieces[k] = pieces
 	}
-	if idx != nil && len(idx)+len(b.table) > maxIndexEntries {
-		b.inlineForFullIndex(idx)
+	// Only a record with that many fragments can pass either limit.
+	if idx != nil && (len(idx)+len(b.table) > maxIndexEntries || len(b.table) > maxRecordNewIndexEntries) {
+		b.inlineBeyondIndexLimits(idx)
 	}
 	var skeletons [2][]byte
 	for k := range res {
@@ -295,12 +303,25 @@ func (b *recordBuilder) build(rec *PacketRecord, enc *zstd.Encoder, idx map[fing
 	return rawBytes, fallbacks, nil
 }
 
-// inlineForFullIndex keeps the fragments the full rolling index cannot take
-// inside the record: fragments already indexed stay references, as many new
-// ones as the index has room for become fragments, the rest turn into
-// literal skeleton pieces and leave the table.
-func (b *recordBuilder) inlineForFullIndex(idx map[fingerprint]fragLoc) {
-	slots := maxIndexEntries - len(idx)
+// inlineBeyondIndexLimits keeps the new fragments the rolling index must not
+// take inside the record: fragments already indexed stay references, new ones
+// become fragments while the index has room and the record has added fewer
+// than maxRecordNewIndexEntries, the rest turn into literal skeleton pieces
+// and leave the table.
+func (b *recordBuilder) inlineBeyondIndexLimits(idx map[fingerprint]fragLoc) {
+	slots := min(maxIndexEntries-len(idx), maxRecordNewIndexEntries)
+	if len(b.table) <= slots {
+		return
+	}
+	newFrags := 0
+	for j := range b.table {
+		if _, ok := idx[b.table[j].fp]; !ok {
+			newFrags++
+		}
+	}
+	if newFrags <= slots {
+		return // the new fragments fit: nothing to inline
+	}
 	remap := b.remap[:0]
 	kept := 0
 	for j := range b.table {

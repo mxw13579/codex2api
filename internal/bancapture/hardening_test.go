@@ -283,14 +283,18 @@ func TestArchiveLeftoversRemovedAfterAnHour(t *testing.T) {
 	m := newStoreTestManager(t, DefaultSettings(), &now)
 	old, recent := now.Add(-2*time.Hour), now.Add(-10*time.Minute)
 	files := map[string]time.Time{
-		"ban-acct-1-20261206-210000-aaaa0001.bcap.tmp":  old,
-		"ban-acct-2-20261206-232000-aaaa0002.bcap.tmp":  recent,
-		"ban-acct-3-20261206-210000-aaaa0003.meta.json": old,    // orphan
-		"ban-acct-4-20261206-232000-aaaa0004.meta.json": recent, // orphan, may be mid-save
-		"ban-acct-5-20261206-210000-aaaa0005.meta.json": old,    // has its archive
-		"ban-acct-5-20261206-210000-aaaa0005.bcap":      old,
-		"ban-acct-6-20261206-210000-aaaa0006.meta.json": old, // legacy archive
-		"ban-acct-6-20261206-210000-aaaa0006.jsonl.zst": old,
+		"ban-acct-1-20261206-210000-aaaa0001.bcap.tmp":      old,
+		"ban-acct-2-20261206-232000-aaaa0002.bcap.tmp":      recent,
+		"ban-acct-3-20261206-210000-aaaa0003.meta.json":     old,    // orphan
+		"ban-acct-4-20261206-232000-aaaa0004.meta.json":     recent, // orphan, may be mid-save
+		"ban-acct-5-20261206-210000-aaaa0005.meta.json":     old,    // has its archive
+		"ban-acct-5-20261206-210000-aaaa0005.bcap":          old,
+		"ban-acct-6-20261206-210000-aaaa0006.meta.json":     old, // legacy archive
+		"ban-acct-6-20261206-210000-aaaa0006.jsonl.zst":     old,
+		"ban-acct-7-20261206-210000-aaaa0007.meta.json.tmp": old,
+		"ban-acct-8-20261206-232000-aaaa0008.meta.json.tmp": recent,
+		"ban-acct-9-20261206-210000-aaaa0009.jsonl.zst.tmp": old, // older versions
+		"ban-acct-9-20261206-232000-aaaa0010.jsonl.zst.tmp": recent,
 		"notes.txt": old,
 	}
 	for name, mt := range files {
@@ -306,8 +310,10 @@ func TestArchiveLeftoversRemovedAfterAnHour(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone := map[string]bool{
-		"ban-acct-1-20261206-210000-aaaa0001.bcap.tmp":  true,
-		"ban-acct-3-20261206-210000-aaaa0003.meta.json": true,
+		"ban-acct-1-20261206-210000-aaaa0001.bcap.tmp":      true,
+		"ban-acct-3-20261206-210000-aaaa0003.meta.json":     true,
+		"ban-acct-7-20261206-210000-aaaa0007.meta.json.tmp": true,
+		"ban-acct-9-20261206-210000-aaaa0009.jsonl.zst.tmp": true,
 	}
 	for name := range files {
 		_, err := os.Stat(filepath.Join(m.archivesDir, name))
@@ -368,6 +374,35 @@ func TestSlimImageNeedsTokenBoundary(t *testing.T) {
 	}
 }
 
+// G2: a word byte that ends a JSON escape is a boundary, at any nesting
+// level; word bytes that do not end one still are not.
+func TestSlimImageAfterJSONEscape(t *testing.T) {
+	img := synthBase64(4000, 78)
+	for _, lead := range []string{
+		`\n`, `\t`, `\r`, `\b`, `\f`, // escapes in this string
+		`\u00e9`, `\u003E`, `\uABCD`, `x\u0020`,
+		`\\\n`,      // an escaped backslash, then \n
+		`\\n`,       // \n of a JSON string inside this one
+		`\\\\u00a0`, // \u00a0 two strings down
+		`text\n\n`,
+	} {
+		body := `{"x":"` + lead + `data:image/png;base64,` + img + `"}`
+		if _, st := slimForTest(t, body); st.Images != 1 {
+			t.Fatalf("image after %s not replaced", lead)
+		}
+	}
+	// Leads that end in a word byte which is not the end of an escape.
+	for _, lead := range []string{
+		"meta", `\nmeta`, "n", "b", "u00e9", `\x`, `\u`, `\u12g`,
+		`\u00e`, // \u00ed followed by "ata:", not "data:"
+	} {
+		body := `{"x":"` + lead + `data:image/png;base64,` + img + `"}`
+		if got, st := slimForTest(t, body); got != body || st.Images != 0 {
+			t.Fatalf("image after %s was replaced", lead)
+		}
+	}
+}
+
 // Reading a garbage .bcap in the archive directory neither breaks listing
 // nor the cleanup.
 func TestGarbageArchiveFileIsSkipped(t *testing.T) {
@@ -406,4 +441,48 @@ func newTestEncoder(t *testing.T) *zstd.Encoder {
 	}
 	t.Cleanup(func() { _ = enc.Close() })
 	return enc
+}
+
+// G3: a panic recovered while reading is logged with its value and the
+// archive's file name, the stack only the first time per site, and never
+// with request content.
+func TestRecoveredPanicIsLogged(t *testing.T) {
+	_, id, path, _ := buildSmallArchive(t)
+	var logBuf bytes.Buffer
+	captureLog(t, &logBuf)
+	recoverStackLogged.Delete("read record")
+	for round := 0; round < 2; round++ {
+		r, err := openBcapReader(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.cache = nil // the first fragment read panics
+		rec, err := r.readRecord(1, 0)
+		r.Close()
+		if err != nil || rec.Inbound.Integrity != IntegrityReadError {
+			t.Fatalf("round %d: err %v integrity %q", round, err, rec.Inbound.Integrity)
+		}
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "read record: recovered from internal error on archive "+id+archiveExtBcap+" record 1: assignment to entry in nil map") {
+		t.Fatalf("log line lacks site, archive or panic value:\n%s", out)
+	}
+	if n := strings.Count(out, "recovered from internal error"); n != 2 {
+		t.Fatalf("%d log lines, want 2", n)
+	}
+	if n := strings.Count(out, "runtime/debug.Stack"); n != 1 {
+		t.Fatalf("stack logged %d times, want once", n)
+	}
+	// Synthetic bodies of buildSmallArchive: neither text nor base64 shows up.
+	if strings.Contains(out, "input_text") || strings.Contains(out, "base64") || strings.Contains(out, `"type"`) {
+		t.Fatalf("log carries request content:\n%s", out)
+	}
+
+	logBuf.Reset()
+	recoverStackLogged.Store("archive cleanup", true)
+	logRecovered("archive cleanup", "", strings.Repeat("v", 500)+"\nsecond line")
+	line := strings.TrimSuffix(logBuf.String(), "\n")
+	if strings.Contains(line, "\n") || len(line) > 300 || !strings.Contains(line, "archive -: ") {
+		t.Fatalf("panic value not cut to one short line: %q", line)
+	}
 }

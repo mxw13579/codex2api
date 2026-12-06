@@ -331,6 +331,7 @@ func (m *Manager) appendToArmedArchive(rec *PacketRecord, rawBytes int64, cfg Se
 // being written, or a process that exited midway). Not safe for concurrent use.
 type bcapReader struct {
 	f          *os.File
+	name       string // file name, for logs
 	size       int64
 	records    []int64
 	frags      map[fingerprint]int64
@@ -356,9 +357,10 @@ func openBcapReader(path string) (_ *bcapReader, retErr error) {
 		_ = f.Close()
 		return nil, err
 	}
-	r := &bcapReader{f: f, size: fi.Size(), cache: make(map[fingerprint][]byte)}
+	r := &bcapReader{f: f, name: filepath.Base(path), size: fi.Size(), cache: make(map[fingerprint][]byte)}
 	defer func() {
 		if p := recover(); p != nil {
+			logRecovered("open archive", r.name, p)
 			_ = f.Close()
 			retErr = errBadFile
 		}
@@ -595,6 +597,7 @@ func (r *bcapReader) readRecord(i, previewLimit int) (rec PacketRecord, retErr e
 	}
 	defer func() {
 		if p := recover(); p != nil {
+			logRecovered("read record", fmt.Sprintf("%s record %d", r.name, i), p)
 			rec, retErr = unreadableRecord(rec, i), nil
 		}
 	}()
@@ -681,6 +684,7 @@ func openBcapDownload(path string, compress bool) (io.ReadCloser, error) {
 		defer r.Close()
 		defer func() {
 			if p := recover(); p != nil {
+				logRecovered("download archive", r.name, p)
 				_ = pw.CloseWithError(errBadFile)
 			}
 		}()

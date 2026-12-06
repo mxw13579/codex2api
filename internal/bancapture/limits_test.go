@@ -62,12 +62,14 @@ func TestPathologicalTinyElementBodiesStayBounded(t *testing.T) {
 				took := time.Since(started)
 				grown := heapAfterGC() - base
 				t.Logf("worker %v, index %d entries, heap +%.1f MB, rolling %d MB", took.Round(time.Millisecond), len(m.index), float64(grown)/(1<<20), rollingDiskBytes(m)>>20)
-				if len(m.index) > 2*maxSideFragments {
-					t.Fatalf("index holds %d entries, want at most %d", len(m.index), 2*maxSideFragments)
+				if len(m.index) > maxRecordNewIndexEntries {
+					t.Fatalf("index holds %d entries, want at most %d", len(m.index), maxRecordNewIndexEntries)
 				}
-				// Index entries plus kept scratch; before the limits this was
-				// hundreds of MB to GBs.
-				if grown > 32<<20 {
+				// Index entries plus kept scratch (fragments past the
+				// per-record cap are inline, so skeleton and payload buffers
+				// up to scratchKeepBytes each stay for reuse); before the
+				// limits this was hundreds of MB to GBs.
+				if grown > 6*scratchKeepBytes+8<<20 {
 					t.Fatalf("heap grew by %d MB after one record", grown>>20)
 				}
 				b := m.builder
@@ -181,6 +183,55 @@ func TestIndexRebuiltAfterShrinking(t *testing.T) {
 	if before-after < 16<<20 {
 		t.Fatalf("index memory not returned: heap %d MB -> %d MB", before>>20, after>>20)
 	}
+}
+
+// G1: one record adds at most maxRecordNewIndexEntries index entries; its
+// other new fragments stay inline, it reads back byte for byte, and the
+// inlined fragments are counted. A normal first turn of 2,000 items is not
+// affected.
+func TestRecordNewIndexEntriesCapped(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 30, 0, 0, time.UTC)
+	cfg := DefaultSettings()
+	cfg.AutoArmOnBan = false
+
+	t.Run("pathological", func(t *testing.T) {
+		m := newStoreTestManager(t, cfg, &now)
+		out := pathologicalBody("small_messages", 8<<20)
+		in := out[:len(out)/2]
+		m.handleRecord(storeTestRecord("p", now, 1, in, out))
+		if len(m.index) > maxRecordNewIndexEntries {
+			t.Fatalf("one record added %d index entries, cap %d", len(m.index), maxRecordNewIndexEntries)
+		}
+		if m.stats.inlined == 0 || m.stats.inlinedBytes == 0 {
+			t.Fatalf("nothing inlined: %+v", m.stats)
+		}
+		t.Logf("index %d entries, inlined %d fragments (%d KB)", len(m.index), m.stats.inlined, m.stats.inlinedBytes>>10)
+		m.handleBanFreeze(BanEvent{TriggerAccountID: 1, BanCode: "account_deactivated"})
+		meta := onlyArchive(t, m)
+		want := map[string]expectedRecord{"p": {in: string(in), out: string(out), inRaw: in, outRaw: out}}
+		checkArchiveRecords(t, m, meta.ID, want, IntegrityOK)
+	})
+
+	t.Run("normal_2000_items", func(t *testing.T) {
+		m := newStoreTestManager(t, cfg, &now)
+		rng := rand.New(rand.NewPCG(2000, 1))
+		s := newTestSession(rng)
+		for range 2000 {
+			s.items = append(s.items, textItem(rng, 300+rng.IntN(500)))
+		}
+		in, out := s.bodies()
+		m.handleRecord(storeTestRecord("n", now, 2, in, out))
+		if m.stats.inlined != 0 {
+			t.Fatalf("a normal 2,000-item request inlined %d fragments", m.stats.inlined)
+		}
+		if len(m.index) < 2000 {
+			t.Fatalf("index holds %d entries, want every item indexed", len(m.index))
+		}
+		m.handleBanFreeze(BanEvent{TriggerAccountID: 2, BanCode: "account_deactivated"})
+		meta := onlyArchive(t, m)
+		want := map[string]expectedRecord{"n": {in: slimOf(in), out: slimOf(out), inRaw: in, outRaw: out}}
+		checkArchiveRecords(t, m, meta.ID, want, IntegrityOK)
+	})
 }
 
 // builderScratchBytes estimates the memory the builder keeps between records.

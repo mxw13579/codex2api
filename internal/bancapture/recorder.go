@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -1242,11 +1243,37 @@ func (m *Manager) ListArchives() ([]ArchiveMeta, error) {
 func (m *Manager) safeLoadArchiveMeta(id, format string, retention time.Duration) (meta ArchiveMeta, ok bool) {
 	defer func() {
 		if p := recover(); p != nil {
-			log.Printf("[ban-capture] skipped unreadable archive %s", id)
+			logRecovered("list archives", id, p)
 			ok = false
 		}
 	}()
 	return m.loadArchiveMeta(id, format, retention), true
+}
+
+// recoverStackLogged holds the recover sites that already logged a stack.
+var recoverStackLogged sync.Map
+
+// maxPanicValueLog bounds the panic value in the log line.
+const maxPanicValueLog = 200
+
+// logRecovered logs a panic recovered at site while handling archive (an
+// archive ID or file name): the panic value and, the first time per site, the
+// stack. The read paths only panic on file structure (runtime errors such as
+// an index out of range), so the value carries no request content; it is
+// still cut to one short line.
+func logRecovered(site, archive string, p any) {
+	v := strings.Join(strings.Fields(fmt.Sprint(p)), " ")
+	if len(v) > maxPanicValueLog {
+		v = v[:maxPanicValueLog] + "..."
+	}
+	if archive == "" {
+		archive = "-"
+	}
+	if _, logged := recoverStackLogged.LoadOrStore(site, true); !logged {
+		log.Printf("[ban-capture] %s: recovered from internal error on archive %s: %s\n%s", site, archive, v, debug.Stack())
+		return
+	}
+	log.Printf("[ban-capture] %s: recovered from internal error on archive %s: %s", site, archive, v)
 }
 
 func archiveExt(format string) string {
@@ -1310,21 +1337,24 @@ func (m *Manager) archiveFile(id string) (path, format string, err error) {
 // and the leftovers of interrupted saves (see cleanArchiveLeftovers). It runs
 // at startup and from the janitor, so a damaged file must never stop it.
 func (m *Manager) PruneExpiredArchives() (pruned int, err error) {
+	var current string // the file or archive being handled, for the log
 	defer func() {
 		if p := recover(); p != nil {
-			log.Printf("[ban-capture] archive cleanup stopped by an internal error")
+			logRecovered("archive cleanup", current, p)
 			err = errors.New("archive cleanup failed")
 		}
 	}()
-	m.cleanArchiveLeftovers()
+	m.cleanArchiveLeftovers(&current)
 	retentionDays := m.Settings().ArchiveRetentionDays
 	cutoff := m.now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
 
+	current = ""
 	archives, err := m.ListArchives()
 	if err != nil {
 		return 0, err
 	}
 	for _, a := range archives {
+		current = a.ID
 		if !a.CreatedAt.IsZero() && a.CreatedAt.Before(cutoff) {
 			if delErr := m.DeleteArchive(a.ID); delErr == nil {
 				pruned++
@@ -1339,9 +1369,11 @@ func (m *Manager) PruneExpiredArchives() (pruned int, err error) {
 // deploys and the other one may be writing it right now.
 const archiveLeftoverAge = time.Hour
 
-// cleanArchiveLeftovers removes *.bcap.tmp files and .meta.json files whose
-// archive does not exist, once they are older than archiveLeftoverAge.
-func (m *Manager) cleanArchiveLeftovers() int {
+// cleanArchiveLeftovers removes the temporary files of interrupted saves
+// (*.bcap.tmp, *.meta.json.tmp, and *.jsonl.zst.tmp of older versions) and
+// .meta.json files whose archive does not exist, once they are older than
+// archiveLeftoverAge. current is set to the file being looked at.
+func (m *Manager) cleanArchiveLeftovers(current *string) int {
 	entries, err := os.ReadDir(m.archivesDir)
 	if err != nil {
 		return 0
@@ -1357,8 +1389,11 @@ func (m *Manager) cleanArchiveLeftovers() int {
 			continue
 		}
 		name := e.Name()
+		*current = name
 		switch {
-		case strings.HasSuffix(name, archiveExtBcap+".tmp"):
+		case strings.HasSuffix(name, archiveExtBcap+".tmp"),
+			strings.HasSuffix(name, ".meta.json.tmp"),
+			strings.HasSuffix(name, archiveExtJSONLZst+".tmp"):
 		case strings.HasSuffix(name, ".meta.json"):
 			id := strings.TrimSuffix(name, ".meta.json")
 			if !isValidArchiveID(id) || names[id+archiveExtBcap] || names[id+archiveExtJSONLZst] {

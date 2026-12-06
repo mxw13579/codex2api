@@ -343,11 +343,13 @@ func TestSharedArchivesConcurrentPruneAndFreeze(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Another instance is midway through writing an archive and its meta.
+	// Another instance is midway through writing an archive and its meta
+	// (temporary files older than an hour are leftovers and get removed).
+	writingAt := time.Now().UTC().Add(-5 * time.Minute)
 	inProgress := filepath.Join(archivesDir, "ban-acct-42-20261204-000000-0000beef.jsonl.zst.tmp")
-	writeFileWithMtime(t, inProgress, expiredAt)
+	writeFileWithMtime(t, inProgress, writingAt)
 	inProgressMeta := filepath.Join(archivesDir, "ban-acct-42-20261204-000000-0000beef.meta.json.tmp")
-	writeFileWithMtime(t, inProgressMeta, expiredAt)
+	writeFileWithMtime(t, inProgressMeta, writingAt)
 
 	at := time.Now().UTC()
 	first.Record(sharedDirTestRecord(at, 5, "first", 0))
