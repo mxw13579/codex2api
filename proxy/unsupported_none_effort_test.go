@@ -54,6 +54,10 @@ func TestUnsupportedNoneEffortFromUsageMessage(t *testing.T) {
 		{"错误码不是 unsupported_value", "invalid_value · invalid_request_error · " + effortNoneAstraMessage, false, ""},
 		{"没有错误码", "invalid_request_error · " + effortNoneAstraMessage, false, ""},
 		{"句式不在报文开头", effortNoneUsageSummary("note: " + effortNoneAstraMessage), false, ""},
+		{"句式藏在被拒的值里", "unsupported_value · invalid_request_error · Unsupported value: 'x · Unsupported value: 'none' is not supported with the 'gpt-6-luna' model' is not supported with the 'gpt-6.2-astra' model.", false, ""},
+		{"类型之后又隔一段", "unsupported_value · invalid_request_error · Bad thing · Unsupported value: 'none' is not supported with the 'gpt-6-luna' model.", false, ""},
+		{"类型字段含 ·", "unsupported_value · a·b · " + effortNoneAstraMessage, false, ""},
+		{"空类型字段", "unsupported_value ·  · " + effortNoneAstraMessage, false, ""},
 		{"缺少 model 结尾", effortNoneUsageSummary("Unsupported value: 'none' is not supported with the 'gpt-6.2-astra'"), false, ""},
 		{"空模型名", effortNoneUsageSummary("Unsupported value: 'none' is not supported with the '' model."), false, ""},
 		{"空摘要", "", false, ""},
@@ -171,6 +175,7 @@ func TestUnsupportedNoneEffortMemoConcurrent(t *testing.T) {
 }
 
 func TestKnownUnsupportedNoneEffortBody(t *testing.T) {
+	useEffortNonePayloadRules(t, ``)
 	h := &Handler{}
 	h.unsupportedNoneEfforts.remember("gpt-6.2-astra", effortNoneAstraMessage)
 	noneBody := []byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"none"}}`)
@@ -208,20 +213,103 @@ func TestKnownUnsupportedNoneEffortBody(t *testing.T) {
 	if _, ok := h.knownUnsupportedNoneEffortBody("none", "gpt-6.2-astra", nil); ok {
 		t.Fatal("missing upstream body must pass")
 	}
+	// 有规则可能改写 reasoning 时放行；规则只写 instructions 时照常拦截。
+	useEffortNonePayloadRules(t, `{"override":[{"headers":{"X-Effort-Rewrite":"on"},"params":{"reasoning.effort":"low"}}]}`)
+	if _, ok := h.knownUnsupportedNoneEffortBody("none", "gpt-6.2-astra", noneBody); ok {
+		t.Fatal("a rule that may rewrite reasoning must disable the local rejection")
+	}
+	useEffortNonePayloadRules(t, `{"default":[{"params":{"instructions":"house style"}}]}`)
+	if _, ok := h.knownUnsupportedNoneEffortBody("none", "gpt-6.2-astra", noneBody); !ok {
+		t.Fatal("instructions-only rules must keep the local rejection")
+	}
 }
 
 func TestLogUsageRemembersUnsupportedNoneEffortWithoutDB(t *testing.T) {
 	h := &Handler{}
 	h.logUsage(nil)
-	// 非 400、其他值、其他错误码都不记。
-	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusInternalServerError, ErrorMessage: effortNoneUsageSummary(effortNoneAstraMessage)})
-	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ErrorMessage: effortNoneUsageSummary("Unsupported value: 'ultra' is not supported with the 'gpt-6.2-astra' model.")})
-	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ErrorMessage: "invalid_value · invalid_request_error · " + effortNoneAstraMessage})
-	if h.unsupportedNoneEfforts.size() != 0 {
-		t.Fatal("only 400 unsupported_value rejections of 'none' may be remembered")
+	// 非 400、其他值、其他错误码、这次请求的强度不是 none，都不记。
+	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusInternalServerError, ReasoningEffort: "none", ErrorMessage: effortNoneUsageSummary(effortNoneAstraMessage)})
+	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ReasoningEffort: "none", ErrorMessage: effortNoneUsageSummary("Unsupported value: 'ultra' is not supported with the 'gpt-6.2-astra' model.")})
+	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ReasoningEffort: "none", ErrorMessage: "invalid_value · invalid_request_error · " + effortNoneAstraMessage})
+	for _, effort := range []string{"", "high", "minimal", "ultra"} {
+		h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ReasoningEffort: effort, ErrorMessage: effortNoneUsageSummary(effortNoneAstraMessage)})
 	}
-	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ErrorMessage: effortNoneUsageSummary(effortNoneAstraMessage)})
+	if h.unsupportedNoneEfforts.size() != 0 {
+		t.Fatal("only 400 unsupported_value rejections of 'none' on a none request may be remembered")
+	}
+	h.logUsage(&database.UsageLogInput{StatusCode: http.StatusBadRequest, ReasoningEffort: " None ", ErrorMessage: effortNoneUsageSummary(effortNoneAstraMessage)})
 	if message, ok := h.unsupportedNoneEfforts.lookup("gpt-6.2-astra"); !ok || message != effortNoneAstraMessage {
 		t.Fatalf("lookup = (%q, %v), want remembered upstream text", message, ok)
+	}
+}
+
+// useEffortNonePayloadRules 热更新改写规则，用例结束时恢复原规则集。
+func useEffortNonePayloadRules(t *testing.T, raw string) {
+	t.Helper()
+	previous := CurrentPayloadRules()
+	t.Cleanup(func() { currentPayloadRuleSet.Store(previous) })
+	if err := SetPayloadRulesJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPayloadRulesRewriteReasoningFlag(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules string
+		want  bool
+	}{
+		{"没有规则", ``, false},
+		{"只写 instructions（线上现状）", `{"default":[{"models":["gpt-*"],"params":{"instructions":"house style"}}]}`, false},
+		{"default 写 reasoning.summary", `{"default":[{"params":{"reasoning.summary":"auto"}}]}`, false},
+		{"default 写 reasoning.effort", `{"default":[{"params":{"reasoning.effort":"low"}}]}`, true},
+		{"default 写 reasoning 整体", `{"default":[{"params":{"reasoning":{"effort":"low"}}}]}`, true},
+		{"default_raw 写 reasoning 整体", `{"default_raw":[{"params":{"reasoning":"{\"effort\":\"low\"}"}}]}`, true},
+		{"default_raw 写 reasoning.summary", `{"default_raw":[{"params":{"reasoning.summary":"\"auto\""}}]}`, false},
+		{"override 写 reasoning.effort", `{"override":[{"models":["gpt-6.2-astra"],"params":{"reasoning.effort":"low"}}]}`, true},
+		{"override 写 reasoning 下其他字段", `{"override":[{"params":{"reasoning.summary":"auto"}}]}`, true},
+		{"override_raw 写 reasoning", `{"override_raw":[{"params":{"reasoning":"{\"effort\":\"low\"}"}}]}`, true},
+		{"append 写 reasoning 下字段", `{"append":[{"params":{"reasoning.summary":"x"}}]}`, true},
+		{"filter 删 reasoning.effort", `{"filter":[{"params":["reasoning.effort"]}]}`, true},
+		{"filter 删其他字段", `{"filter":[{"params":["text.verbosity"]}]}`, false},
+		{"override 写 service_tier", `{"override":[{"params":{"service_tier":"priority"}}]}`, false},
+		{"developer_prompt 不写 reasoning", devPromptChainRules, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, err := ParsePayloadRulesJSON(tc.rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rs.rewritesReasoning(); got != tc.want {
+				t.Fatalf("rewritesReasoning = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	var nilRules *PayloadRuleSet
+	if nilRules.rewritesReasoning() {
+		t.Fatal("nil rule set must not report reasoning rewrites")
+	}
+
+	// 标志随规则热更新一起变。
+	useEffortNonePayloadRules(t, `{"override":[{"params":{"reasoning.effort":"low"}}]}`)
+	if !CurrentPayloadRules().rewritesReasoning() {
+		t.Fatal("hot-updated reasoning override must set the flag")
+	}
+	useEffortNonePayloadRules(t, `{"default":[{"params":{"instructions":"house style"}}]}`)
+	if CurrentPayloadRules().rewritesReasoning() {
+		t.Fatal("hot-updating to instructions-only rules must clear the flag")
+	}
+	// 解析失败保持原规则集，标志不变。
+	if err := SetPayloadRulesJSON(`{"override":[{"params":{"model":"x"}}]}`); err == nil {
+		t.Fatal("protected path must be rejected")
+	}
+	if CurrentPayloadRules().rewritesReasoning() {
+		t.Fatal("a rejected update must keep the previous flag")
+	}
+	// 规范化输出不带这个标志。
+	normalized, err := NormalizePayloadRulesJSON(`{"override":[{"params":{"reasoning.effort":"low"}}]}`)
+	if err != nil || normalized != `{"override":[{"params":{"reasoning.effort":"low"}}]}` {
+		t.Fatalf("normalized = %q, %v", normalized, err)
 	}
 }

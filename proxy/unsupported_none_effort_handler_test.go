@@ -2,11 +2,13 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +36,19 @@ type effortNoneChain struct {
 	// streamReject 为 true 时上游先回 200 和额度帧，再在流内发拒绝的 error 帧；
 	// 否则直接回 HTTP 400。
 	streamReject bool
+	mu           sync.Mutex
+	// efforts 按到达顺序记下上游实际收到的 reasoning.effort。
+	efforts []string
+}
+
+func (chain *effortNoneChain) lastUpstreamEffort(t *testing.T) string {
+	t.Helper()
+	chain.mu.Lock()
+	defer chain.mu.Unlock()
+	if len(chain.efforts) == 0 {
+		t.Fatal("upstream received no request")
+	}
+	return chain.efforts[len(chain.efforts)-1]
 }
 
 func effortNoneUpstreamRejects(body []byte) bool {
@@ -54,6 +69,9 @@ func effortNoneStreamRejectSSE() string {
 
 // reply 是假上游对一次请求的应答。
 func (chain *effortNoneChain) reply(body []byte) (int, string, string) {
+	chain.mu.Lock()
+	chain.efforts = append(chain.efforts, gjson.GetBytes(body, "reasoning.effort").String())
+	chain.mu.Unlock()
 	if effortNoneUpstreamRejects(body) {
 		if chain.streamReject {
 			return http.StatusOK, "text/event-stream", effortNoneStreamRejectSSE()
@@ -85,6 +103,7 @@ func newEffortNoneChain(t *testing.T, streamReject bool) *effortNoneChain {
 	// 流内拒绝按线上配置开启前置元数据透传：额度帧先下发、200 先提交，拒绝随后才到。
 	runtime.CodexPreflightSSEPassthrough = streamReject
 	ApplyRuntimeSettings(runtime)
+	useEffortNonePayloadRules(t, ``)
 
 	chain := &effortNoneChain{streamReject: streamReject}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -131,9 +150,17 @@ type effortNoneReply struct {
 
 func (chain *effortNoneChain) post(t *testing.T, path, body string) effortNoneReply {
 	t.Helper()
+	return chain.postWithHeaders(t, path, body, nil)
+}
+
+func (chain *effortNoneChain) postWithHeaders(t *testing.T, path, body string, headers http.Header) effortNoneReply {
+	t.Helper()
 	req, err := http.NewRequest(http.MethodPost, chain.server.URL+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for name, values := range headers {
+		req.Header[name] = values
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "effort-none-test/1.0")
@@ -244,6 +271,56 @@ func TestResponsesWebsocketUpstreamRejectionIsRemembered(t *testing.T) {
 	}
 }
 
+// 改写规则在选号后才生效：有规则可能改写 reasoning 时拦截让路，请求照常发上游；
+// 规则只写 instructions（线上现状）时照常拦截；规则热更新后跟着变。
+func TestNoneEffortInterceptionYieldsToReasoningRewriteRules(t *testing.T) {
+	chain := newEffortNoneChain(t, false)
+	body := `{"model":"gpt-6.2-astra","input":"hi","reasoning":{"effort":"none"}}`
+	rewriteHeader := http.Header{"X-Effort-Rewrite": {"on"}}
+	const instructionsOnly = `{"default":[{"models":["gpt-*"],"params":{"instructions":"house style"}}]}`
+
+	chain.post(t, "/v1/responses", body)
+	chain.requireHTTPCalls(t, "learn", 1)
+	chain.requireRemembered(t)
+
+	useEffortNonePayloadRules(t, instructionsOnly)
+	requireLocalRejection(t, chain.post(t, "/v1/responses", body), "error.message", effortNoneUsageSummary(effortNoneAstraMessage))
+	chain.requireHTTPCalls(t, "instructions-only rules", 1)
+
+	// 带请求头门槛的 override：命中时把 none 改成 low，请求本来就能成功。
+	useEffortNonePayloadRules(t, `{"override":[{"models":["gpt-6.2-astra"],"headers":{"X-Effort-Rewrite":"on"},"params":{"reasoning.effort":"low"}}]}`)
+	if reply := chain.postWithHeaders(t, "/v1/responses", body, rewriteHeader); reply.status != http.StatusOK {
+		t.Fatalf("gated override: status = %d, body=%s", reply.status, reply.body)
+	}
+	chain.requireHTTPCalls(t, "gated override hit", 2)
+	if got := chain.lastUpstreamEffort(t); got != "low" {
+		t.Fatalf("upstream effort = %q, want the rule's low", got)
+	}
+	// 门槛没命中的请求同样放行，回到没有本功能时的行为（上游照旧拒绝）。
+	if reply := chain.post(t, "/v1/responses", body); reply.status != http.StatusBadRequest {
+		t.Fatalf("gated override miss: status = %d, want upstream 400; body=%s", reply.status, reply.body)
+	}
+	chain.requireHTTPCalls(t, "gated override miss", 3)
+	if got := chain.lastUpstreamEffort(t); got != "none" {
+		t.Fatalf("upstream effort = %q, want none", got)
+	}
+
+	// 记住之后管理员才加的全局 override。
+	useEffortNonePayloadRules(t, `{"override":[{"params":{"reasoning.effort":"low"}}]}`)
+	if reply := chain.post(t, "/v1/responses", body); reply.status != http.StatusOK {
+		t.Fatalf("global override: status = %d, body=%s", reply.status, reply.body)
+	}
+	chain.requireHTTPCalls(t, "global override", 4)
+	if got := chain.lastUpstreamEffort(t); got != "low" {
+		t.Fatalf("upstream effort = %q, want the rule's low", got)
+	}
+
+	// 热更新回只写 instructions：拦截恢复。
+	useEffortNonePayloadRules(t, instructionsOnly)
+	requireLocalRejection(t, chain.post(t, "/v1/responses", body), "error.message", effortNoneUsageSummary(effortNoneAstraMessage))
+	chain.requireHTTPCalls(t, "instructions-only again", 4)
+}
+
 func TestResponsesNoneEffortRechecksUpstreamAfterExpiry(t *testing.T) {
 	chain := newEffortNoneChain(t, false)
 	clock := newEffortNoneTestClock()
@@ -335,8 +412,8 @@ func TestMessagesRejectsRememberedNoneEffortLocally(t *testing.T) {
 
 func TestResponsesWebSocketRejectsRememberedNoneEffortLocally(t *testing.T) {
 	chain := newEffortNoneChain(t, false)
-	// turn 每轮新建连接：失败轮次结束后服务端会关闭连接。
-	turn := func(frame string) []byte {
+	// turn 每轮新建连接，返回终态帧；失败轮次再读出服务端随后发的关闭码。
+	turn := func(frame string) ([]byte, int) {
 		t.Helper()
 		dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
 		conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(chain.server.URL, "http")+"/v1/responses", http.Header{"User-Agent": {"effort-none-test/1.0"}})
@@ -354,8 +431,18 @@ func TestResponsesWebSocketRejectsRememberedNoneEffortLocally(t *testing.T) {
 				t.Fatalf("read: %v", err)
 			}
 			switch gjson.GetBytes(event, "type").String() {
-			case "response.completed", "error":
-				return event
+			case "response.completed":
+				return event, 0
+			case "error":
+				for {
+					if _, _, err := conn.ReadMessage(); err != nil {
+						var closeErr *websocket.CloseError
+						if !errors.As(err, &closeErr) {
+							t.Fatalf("expected a close frame after the error event, got %v", err)
+						}
+						return event, closeErr.Code
+					}
+				}
 			}
 		}
 	}
@@ -363,7 +450,10 @@ func TestResponsesWebSocketRejectsRememberedNoneEffortLocally(t *testing.T) {
 		return fmt.Sprintf(`{"type":"response.create","model":%q,"reasoning":{"effort":%q},"input":[{"role":"user","content":"hi"}]}`, model, effort)
 	}
 
-	first := turn(frame("gpt-6.2-astra", "none"))
+	first, firstClose := turn(frame("gpt-6.2-astra", "none"))
+	if firstClose != websocket.CloseTryAgainLater {
+		t.Fatalf("upstream 400 close code = %d, want %d", firstClose, websocket.CloseTryAgainLater)
+	}
 	if got := chain.wsCalls.Load(); got != 1 {
 		t.Fatalf("first turn upstream calls = %d, want 1", got)
 	}
@@ -372,7 +462,10 @@ func TestResponsesWebSocketRejectsRememberedNoneEffortLocally(t *testing.T) {
 	}
 	chain.requireRemembered(t)
 
-	second := turn(frame("gpt-6.2-astra", "none"))
+	second, secondClose := turn(frame("gpt-6.2-astra", "none"))
+	if secondClose != websocket.CloseTryAgainLater {
+		t.Fatalf("local rejection close code = %d, want %d", secondClose, websocket.CloseTryAgainLater)
+	}
 	if got := chain.wsCalls.Load(); got != 1 {
 		t.Fatalf("second turn upstream calls = %d, want 1 (local rejection)", got)
 	}
@@ -386,10 +479,10 @@ func TestResponsesWebSocketRejectsRememberedNoneEffortLocally(t *testing.T) {
 		t.Fatalf("local rejection frame differs from the upstream 400 frame:\nupstream=%s\nlocal=%s", first, second)
 	}
 
-	if event := turn(frame("gpt-6.2-astra", "high")); gjson.GetBytes(event, "type").String() != "response.completed" {
+	if event, _ := turn(frame("gpt-6.2-astra", "high")); gjson.GetBytes(event, "type").String() != "response.completed" {
 		t.Fatalf("same model with effort high must reach upstream: %s", event)
 	}
-	if event := turn(frame("gpt-6-luna", "none")); gjson.GetBytes(event, "type").String() != "response.completed" {
+	if event, _ := turn(frame("gpt-6-luna", "none")); gjson.GetBytes(event, "type").String() != "response.completed" {
 		t.Fatalf("other model with effort none must reach upstream: %s", event)
 	}
 	if got := chain.wsCalls.Load(); got != 3 {

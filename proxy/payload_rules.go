@@ -178,6 +178,9 @@ type PayloadRuleSet struct {
 	// developerPromptMarkers 是 developer_prompt 分组全部规则的标记并集（解析时算好），
 	// 判断请求里是否已有 Codex 提示词时一起用。不导出，不参与序列化。
 	developerPromptMarkers []string
+	// rewritesReasoningPaths 报告是否有规则可能改写 reasoning（解析时算好，见
+	// payloadRulesRewriteReasoning）。不导出，不参与序列化。
+	rewritesReasoningPaths bool
 }
 
 // IsEmpty 报告规则集是否没有任何规则。
@@ -246,6 +249,7 @@ func ParsePayloadRulesJSON(raw string) (*PayloadRuleSet, error) {
 	if err := finalizeDeveloperPromptRules(&rs); err != nil {
 		return nil, err
 	}
+	rs.rewritesReasoningPaths = payloadRulesRewriteReasoning(&rs)
 	return &rs, nil
 }
 

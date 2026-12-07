@@ -20,6 +20,8 @@ import (
 // 一次，就在进程内记住该模型 1 小时，期间同模型带 none 的请求不选号、不发上游，
 // 直接按上游原文返回 400。过期后放行请求去上游重新确认，仍被拒就重新记住。
 // 只认 none，其他值（ultra、minimal 等）一律不记。进程重启后记忆清空。
+// 改写规则在选号后才生效，拦截点看不到改写结果：只要有规则可能改写 reasoning，
+// 就一律放行。
 const (
 	unsupportedNoneEffortTTL        = time.Hour
 	unsupportedNoneEffortMaxEntries = 256
@@ -121,16 +123,24 @@ func (m *unsupportedNoneEffortMemo) size() int {
 // 拒绝。摘要由 usageLogErrorMessage 生成，形如
 // "unsupported_value · invalid_request_error · Unsupported value: 'none' is not
 // supported with the 'gpt-6.2-astra' model. Supported values are: …"：错误码必须是
-// unsupported_value，报文必须以固定句式开头；返回报文里的模型名和上游原文。
+// unsupported_value，固定句式必须紧跟在错误码之后，中间至多隔一段不含 · 的类型字段；
+// 返回报文里的模型名和上游原文。
 func unsupportedNoneEffortFromUsageMessage(summary string) (model, message string, ok bool) {
-	if !strings.HasPrefix(summary, unsupportedNoneEffortCode+" · ") {
+	rest, found := strings.CutPrefix(summary, unsupportedNoneEffortCode+" · ")
+	if !found {
 		return "", "", false
 	}
-	index := strings.Index(summary, unsupportedNoneEffortMarker)
-	if index < 0 || !strings.HasSuffix(summary[:index], " · ") {
+	if !strings.HasPrefix(rest, unsupportedNoneEffortMarker) {
+		errType, after, cut := strings.Cut(rest, " · ")
+		if !cut || strings.TrimSpace(errType) == "" || strings.Contains(errType, "·") {
+			return "", "", false
+		}
+		rest = after
+	}
+	if !strings.HasPrefix(rest, unsupportedNoneEffortMarker) {
 		return "", "", false
 	}
-	message = strings.TrimSpace(summary[index:])
+	message = strings.TrimSpace(rest)
 	match := unsupportedNoneEffortPattern.FindStringSubmatch(message)
 	if match == nil {
 		return "", "", false
@@ -139,9 +149,10 @@ func unsupportedNoneEffortFromUsageMessage(summary string) (model, message strin
 }
 
 // rememberUnsupportedNoneEffort 挂在 usage log 的公共入口：每次上游尝试的结果都会
-// 经过这里，HTTP 上游直接回 400 与流内 response.failed/error 帧都能学到。
+// 经过这里，HTTP 上游直接回 400 与流内 response.failed/error 帧都能学到。只在这次
+// 请求记录的推理强度也是 none 时才记。
 func (h *Handler) rememberUnsupportedNoneEffort(input *database.UsageLogInput) {
-	if input == nil || input.StatusCode != http.StatusBadRequest {
+	if input == nil || input.StatusCode != http.StatusBadRequest || !isNoneReasoningEffort(input.ReasoningEffort) {
 		return
 	}
 	model, message, ok := unsupportedNoneEffortFromUsageMessage(input.ErrorMessage)
@@ -158,16 +169,74 @@ func isNoneReasoningEffort(effort string) bool {
 	return strings.EqualFold(strings.TrimSpace(effort), "none")
 }
 
+// payloadRulesRewriteReasoning 判断规则集里是否有规则可能改写 reasoning：override /
+// override_raw / append / filter 的路径根是 reasoning 都算；default / default_raw 只在
+// 路径是 reasoning 整体或 reasoning.effort 时算。宁可多放行。developer_prompt 分组不写
+// reasoning，不算。解析规则时算一次，结果随规则集一起热更新。
+func payloadRulesRewriteReasoning(rs *PayloadRuleSet) bool {
+	if rs == nil {
+		return false
+	}
+	underReasoning := func(path string) bool {
+		return payloadPathRoot(path) == "reasoning"
+	}
+	reasoningOrEffort := func(path string) bool {
+		path = strings.TrimSpace(path)
+		return path == "reasoning" || path == "reasoning.effort"
+	}
+	anyRulePath := func(rules []PayloadRule, matches func(string) bool) bool {
+		for i := range rules {
+			for _, path := range payloadRuleParamPaths(rules[i].Params) {
+				if matches(path) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return anyRulePath(rs.Default, reasoningOrEffort) || anyRulePath(rs.DefaultRaw, reasoningOrEffort) ||
+		anyRulePath(rs.Override, underReasoning) || anyRulePath(rs.OverrideRaw, underReasoning) ||
+		anyRulePath(rs.Append, underReasoning) || anyRulePath(rs.Filter, underReasoning)
+}
+
+// payloadRuleParamPaths 取规则 params 里的路径：filter 是路径数组，其余分组是以路径为
+// 键的对象。params 已在解析时按分组校验过。
+func payloadRuleParamPaths(params json.RawMessage) []string {
+	var paths []string
+	if json.Unmarshal(params, &paths) == nil {
+		return paths
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(params, &object) != nil {
+		return nil
+	}
+	paths = make([]string, 0, len(object))
+	for path := range object {
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+// rewritesReasoning 报告当前规则集是否可能改写 reasoning（nil 安全）。
+func (rs *PayloadRuleSet) rewritesReasoning() bool {
+	return rs != nil && rs.rewritesReasoningPaths
+}
+
 // knownUnsupportedNoneEffortBody 判断本次请求是否命中已记住的拒绝。requestEffort 是
-// 入口已经取出的推理强度，不是 none 时直接返回，不查记忆也不再读请求体；命中记忆后
-// 再确认发往上游的请求体里 reasoning.effort 确实是 none。返回按上游错误体形状重建的
-// 错误体，交给各入口现成的上游错误写法。
+// 入口已经取出的推理强度，不是 none 时直接返回，不查记忆也不再读请求体。命中记忆后：
+// 改写规则在选号后的每次尝试里才生效，这里看不到改写结果，只要有规则可能改写
+// reasoning 就一律放行，回到没有本功能时的行为；否则再确认入口准备好的上游请求体
+// （改写规则生效前）里 reasoning.effort 是 none。返回按上游错误体形状重建的错误体，
+// 交给各入口现成的上游错误写法。
 func (h *Handler) knownUnsupportedNoneEffortBody(requestEffort, upstreamModel string, upstreamBody []byte) ([]byte, bool) {
 	if !isNoneReasoningEffort(requestEffort) {
 		return nil, false
 	}
 	message, ok := h.unsupportedNoneEfforts.lookup(upstreamModel)
 	if !ok {
+		return nil, false
+	}
+	if CurrentPayloadRules().rewritesReasoning() {
 		return nil, false
 	}
 	if !isNoneReasoningEffort(gjson.GetBytes(upstreamBody, "reasoning.effort").String()) {
