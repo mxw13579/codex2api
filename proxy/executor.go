@@ -604,6 +604,9 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// 继续持有本次各版本的请求体。
 	ctx, fields := ensureRequestBodyFields(ctx)
 	defer fields.Release()
+	// 管理端探测、测试连接调 ExecuteRequest 时 headers 传 nil：developer_prompt 不加给
+	// 它们。必须在 Clone 之前记下（Clone 之后 nil 会被换成空 Header）。
+	headersAbsent := headers == nil
 	headers = headers.Clone()
 	if headers == nil {
 		headers = make(http.Header)
@@ -626,10 +629,13 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	}
 	// Payload 规则改写：在 WS/HTTP 分叉前统一应用，两条上游路径共享改写结果。
 	// 生图请求跳过——其 instructions/工具由网关自行构造，改写会破坏桥接协议。
+	// developer_prompt 分组只在这里评估：每次重试、换号、WS 转 HTTP 回退都从调用方
+	// 那份未注入的请求体重新进来，注入项只会有一条（拼接时新分配缓冲区，不改调用方字节）。
 	detectorProbe := isCodexDetectorRequest(ctx)
 	if !responsesBodyRequestsImageGenerationWith(fields, requestBody) && !detectorProbe {
 		recordObservedInstructionsWith(fields, requestBody, headers)
-		requestBody = applyPayloadRulesToBodyWith(fields, requestBody, fields.Get(requestBody, "model").String(), headers, PayloadRuleIdentityFromContext(ctx))
+		requestBody = applyPayloadRulesToBodyWithOptions(fields, requestBody, fields.Get(requestBody, "model").String(), headers, PayloadRuleIdentityFromContext(ctx),
+			payloadRuleApplyOptions{developerPrompt: true, headersAbsent: headersAbsent, ctx: ctx})
 		requestBody, _, tierErr = normalizeUltrafastBodyWith(requestBody, fields)
 		if tierErr != nil {
 			return nil, tierErr

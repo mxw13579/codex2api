@@ -118,6 +118,9 @@ func (h *Handler) executeInternalResponseWithAttribution(ctx context.Context, bo
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 号池内部请求不加 developer_prompt，default 保持现状。标记挂在请求 context 上，
+	// 上游 context 经 newDrainableUpstreamContext（WithoutCancel）派生，值能传到规则引擎。
+	ctx = withPayloadDeveloperPromptSkipped(ctx)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", bytes.NewReader(body))

@@ -30,7 +30,8 @@ import (
 //	  "override":     [ {rule} ],  // 无条件覆盖（last-write-wins）
 //	  "override_raw": [ {rule} ],  // 同上，值为原始 JSON 字符串
 //	  "append":       [ {rule} ],  // 字符串字段追加（原值 + "\n\n" + 配置值）
-//	  "filter":       [ {rule} ]   // 删除字段（params 为路径数组）
+//	  "filter":       [ {rule} ],  // 删除字段（params 为路径数组）
+//	  "developer_prompt": [ {rule} ] // 非 Codex 请求在 input 开头插一条 developer 提示词（见 payload_developer_prompt.go）
 //	}
 //
 // 每条 rule 的匹配门（全部满足才应用；同一门内多值为 OR，门与门之间为 AND）：
@@ -62,7 +63,9 @@ import (
 //     service_tier=fast，路由回 pro 账号则不覆写。
 //     账号身份未解析的路径（识别 AccountResolved）下，带 account_* 门的规则同样 fail-closed。
 //
-// 应用顺序：default → default_raw → override → override_raw → append → filter。
+// 应用顺序：default → default_raw → override → override_raw → append → filter，
+// developer_prompt 最后插入（只有 ExecuteRequest 评估它；命中时 default/default_raw
+// 这一次不写 instructions，见 payload_developer_prompt.go）。
 
 // payloadProtectedRoots 是禁止改写的字段根：网关的调度、计费、会话隔离与
 // WS 帧协议依赖这些字段，规则应用又发生在选号之后，改写会造成状态错位。
@@ -92,12 +95,17 @@ type PayloadRule struct {
 	AccountGroupNames []string       `json:"account_group_names,omitempty"`
 	AccountPlans      []string       `json:"account_plans,omitempty"`
 	Match             map[string]any `json:"match,omitempty"`
-	NotMatch    map[string]any `json:"not_match,omitempty"`
-	Exist       []string       `json:"exist,omitempty"`
-	NotExist    []string       `json:"not_exist,omitempty"`
+	NotMatch          map[string]any `json:"not_match,omitempty"`
+	Exist             []string       `json:"exist,omitempty"`
+	NotExist          []string       `json:"not_exist,omitempty"`
 	// Params 动作参数：default/override/append 为 路径→值 map，
-	// default_raw/override_raw 值须为合法 JSON 字符串，filter 为路径数组。
+	// default_raw/override_raw 值须为合法 JSON 字符串，filter 为路径数组，
+	// developer_prompt 见 developerPromptParamKeys。
 	Params json.RawMessage `json:"params"`
+
+	// developerPrompt 是 developer_prompt 规则解析时编译好的结果（注入项字节、标记、
+	// 开关）。不导出，不参与 JSON 序列化：NormalizePayloadRulesJSON 的输出不带它。
+	developerPrompt *developerPromptRule
 }
 
 // PayloadRuleIdentity 承载请求的下游身份，供 api_key_* / group_* / account_* 匹配门
@@ -163,6 +171,13 @@ type PayloadRuleSet struct {
 	OverrideRaw []PayloadRule `json:"override_raw,omitempty"`
 	Append      []PayloadRule `json:"append,omitempty"`
 	Filter      []PayloadRule `json:"filter,omitempty"`
+	// DeveloperPrompt 非 Codex 请求在出站 input 开头插一条预编码的 developer 消息。
+	// 放在最后：没有这个分组的配置 Normalize 后的输出与以前逐字节相同。
+	DeveloperPrompt []PayloadRule `json:"developer_prompt,omitempty"`
+
+	// developerPromptMarkers 是 developer_prompt 分组全部规则的标记并集（解析时算好），
+	// 判断请求里是否已有 Codex 提示词时一起用。不导出，不参与序列化。
+	developerPromptMarkers []string
 }
 
 // IsEmpty 报告规则集是否没有任何规则。
@@ -171,7 +186,8 @@ func (rs *PayloadRuleSet) IsEmpty() bool {
 		return true
 	}
 	return len(rs.Default) == 0 && len(rs.DefaultRaw) == 0 && len(rs.Override) == 0 &&
-		len(rs.OverrideRaw) == 0 && len(rs.Append) == 0 && len(rs.Filter) == 0
+		len(rs.OverrideRaw) == 0 && len(rs.Append) == 0 && len(rs.Filter) == 0 &&
+		len(rs.DeveloperPrompt) == 0
 }
 
 var currentPayloadRuleSet atomic.Value // stores *PayloadRuleSet
@@ -218,6 +234,7 @@ func ParsePayloadRulesJSON(raw string) (*PayloadRuleSet, error) {
 		{"override_raw", rs.OverrideRaw, "raw"},
 		{"append", rs.Append, "append"},
 		{"filter", rs.Filter, "filter"},
+		{"developer_prompt", rs.DeveloperPrompt, "developer_prompt"},
 	}
 	for _, g := range groups {
 		for i := range g.rules {
@@ -225,6 +242,9 @@ func ParsePayloadRulesJSON(raw string) (*PayloadRuleSet, error) {
 				return nil, fmt.Errorf("%s[%d]: %w", g.name, i, err)
 			}
 		}
+	}
+	if err := finalizeDeveloperPromptRules(&rs); err != nil {
+		return nil, err
 	}
 	return &rs, nil
 }
@@ -260,6 +280,12 @@ func validatePayloadRuleParams(rule *PayloadRule, kind string) error {
 		return nil
 	}
 	switch kind {
+	case "developer_prompt":
+		compiled, err := compileDeveloperPromptRule(rule.Params)
+		if err != nil {
+			return err
+		}
+		rule.developerPrompt = compiled
 	case "filter":
 		var paths []string
 		if err := json.Unmarshal(rule.Params, &paths); err != nil {
@@ -321,12 +347,23 @@ func validatePayloadRuleParams(rule *PayloadRule, kind string) error {
 
 // isProtectedPayloadPath 判断路径根段是否命中保护清单。
 func isProtectedPayloadPath(path string) bool {
+	_, protected := payloadProtectedRoots[payloadPathRoot(path)]
+	return protected
+}
+
+// isInstructionsPayloadPath 判断路径根段是否为 instructions（developer_prompt 接管时
+// default/default_raw 跳过的就是这些路径）。
+func isInstructionsPayloadPath(path string) bool {
+	return payloadPathRoot(path) == "instructions"
+}
+
+// payloadPathRoot 取规则路径的根段（与保护清单的判定方式一致）。
+func payloadPathRoot(path string) string {
 	root := path
 	if idx := strings.IndexAny(path, ".|#("); idx >= 0 {
 		root = path[:idx]
 	}
-	_, protected := payloadProtectedRoots[strings.TrimSpace(root)]
-	return protected
+	return strings.TrimSpace(root)
 }
 
 // matchPayloadWildcard 大小写不敏感的 * 通配匹配。
@@ -498,10 +535,53 @@ func ApplyPayloadRulesToBody(body []byte, model string, headers http.Header, ide
 // （同一版本请求体只扫一遍；nil 时即 jsondepth.ValidBytes），顶层是数组等非对象的
 // 合法 JSON 照旧算合法，所以用 Valid 而不是 ValidObject。
 func applyPayloadRulesToBodyWith(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity) []byte {
+	return applyPayloadRulesToBodyWithOptions(fields, body, model, headers, identity, payloadRuleApplyOptions{})
+}
+
+// payloadRuleApplyOptions 是只有 ExecuteRequest 才会设置的请求级开关；零值即
+// applyPayloadRulesToBodyWith 的原有行为（不评估 developer_prompt 分组）。
+type payloadRuleApplyOptions struct {
+	// developerPrompt 为 true 时才评估 developer_prompt 分组。
+	developerPrompt bool
+	// headersAbsent 表示调用方传给 ExecuteRequest 的 headers 是 nil（管理端探测、
+	// 测试连接）：这类请求不加，default 保持现状。
+	headersAbsent bool
+	// ctx 只在配置了 developer_prompt 分组时才读：号池内部请求的跳过标记挂在上面。
+	ctx context.Context
+}
+
+// applyPayloadRulesToBodyWithOptions 同 applyPayloadRulesToBodyWith，另按 opts 评估
+// developer_prompt 分组。没配这个分组时只多一次长度判断，改写内容与顺序和原来一致。
+func applyPayloadRulesToBodyWithOptions(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity, opts payloadRuleApplyOptions) []byte {
 	rs := CurrentPayloadRules()
 	if rs.IsEmpty() || len(body) == 0 || !fields.Valid(body) {
 		return body
 	}
+
+	// developer_prompt 的所有权在其它分组之前判定（匹配门看的是进入规则引擎时的请求体）：
+	// 非 Codex 请求命中某条规则时，default/default_raw 这一次不写 instructions。没命中、
+	// Codex 请求、内部请求时 owner 为 nil，行为与原来逐字节一致。
+	var developerPromptOwner *developerPromptRule
+	if len(rs.DeveloperPrompt) > 0 && opts.developerPrompt {
+		developerPromptOwner = rs.matchDeveloperPromptOwner(fields, body, model, headers, identity, opts)
+	}
+	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, developerPromptOwner != nil)
+	if developerPromptOwner == nil {
+		return out
+	}
+	// 按规定不加（previous_response_id、已有提示词、客户端自带 instructions、input 不是
+	// 非空数组）时所有权照旧生效；判断不了（异常、扫描或定位失败）时所有权作废，按没配
+	// 这个分组重跑一遍，default 照常写 instructions，结果与没配时逐字节相同。
+	if injected, ok := rs.injectDeveloperPrompt(fields, body, out, developerPromptOwner); ok {
+		return injected
+	}
+	return rs.applyPayloadRuleGroups(fields, body, model, headers, identity, false)
+}
+
+// applyPayloadRuleGroups 依次应用 default → default_raw → override → override_raw →
+// append → filter。skipDefaultInstructions 为 true 时 default/default_raw 跳过
+// instructions 路径（developer_prompt 接管）。不改 body 本身，改写结果是新切片。
+func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity, skipDefaultInstructions bool) []byte {
 	out := body
 
 	applyMapRules := func(rules []PayloadRule, onlyIfMissing bool) {
@@ -516,6 +596,9 @@ func applyPayloadRulesToBodyWith(fields *jsonbody.Fields, body []byte, model str
 			}
 			for path, value := range params {
 				if isProtectedPayloadPath(path) {
+					continue
+				}
+				if onlyIfMissing && skipDefaultInstructions && isInstructionsPayloadPath(path) {
 					continue
 				}
 				if onlyIfMissing && fields.Get(out, path).Exists() {
@@ -539,6 +622,9 @@ func applyPayloadRulesToBodyWith(fields *jsonbody.Fields, body []byte, model str
 			}
 			for path, value := range params {
 				if isProtectedPayloadPath(path) || !json.Valid([]byte(value)) {
+					continue
+				}
+				if onlyIfMissing && skipDefaultInstructions && isInstructionsPayloadPath(path) {
 					continue
 				}
 				if onlyIfMissing && fields.Get(out, path).Exists() {

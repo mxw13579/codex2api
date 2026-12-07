@@ -17,6 +17,7 @@ import {
   GitBranch,
   Layers,
   ListPlus,
+  MessageSquareText,
   Pencil,
   Plus,
   RefreshCw,
@@ -38,6 +39,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import {
   Dialog,
   DialogContent,
@@ -51,113 +53,19 @@ import { useToast } from '../hooks/useToast'
 import { getErrorMessage } from '../utils/error'
 import { formatBeijingTime } from '../utils/time'
 import type { ObservedInstructionsSample } from '../types'
+import {
+  PAYLOAD_RULE_GROUPS,
+  parseRuleEntries,
+  readDeveloperPromptParams,
+  serializeRuleEntries,
+  writeDeveloperPromptParams,
+} from '@/lib/payloadRulesModel'
+import type { RuleEntry, RuleGroup } from '@/lib/payloadRulesModel'
 
 // ==================== 规则模型 ====================
+// 解析/序列化放在 lib/payloadRulesModel.ts（node --test 直接测）；这里转导出给 Settings.tsx。
 
-export const PAYLOAD_RULE_GROUPS = ['default', 'default_raw', 'override', 'override_raw', 'append', 'filter'] as const
-type RuleGroup = (typeof PAYLOAD_RULE_GROUPS)[number]
-
-export function countPayloadRules(raw: string): number {
-  try {
-    const parsed = JSON.parse(raw || '{}') as Record<string, unknown>
-    return PAYLOAD_RULE_GROUPS.reduce((sum, group) => {
-      const rules = parsed[group]
-      return sum + (Array.isArray(rules) ? rules.length : 0)
-    }, 0)
-  } catch {
-    return 0
-  }
-}
-
-interface RuleEntry {
-  group: RuleGroup
-  models: string[]
-  headers: Record<string, string>
-  match: Record<string, unknown>
-  notMatch: Record<string, unknown>
-  exist: string[]
-  notExist: string[]
-  /** 下游 API Key 身份匹配门（字符串数组，支持通配符 *，组内 OR） */
-  apiKeyIds: string[]
-  apiKeyNames: string[]
-  /** 账号分组身份匹配门（字符串数组，支持通配符 *，组内 OR）——匹配 Key 允许的组 */
-  groupIds: string[]
-  groupNames: string[]
-  /** 账号门——匹配本次实际调度选中账号的组/套餐（issue #410） */
-  accountGroupIds: string[]
-  accountGroupNames: string[]
-  accountPlans: string[]
-  /** filter 组为字段路径数组，其余组为 路径→值 */
-  params: Record<string, unknown> | string[]
-}
-
-function parseRuleEntries(raw: string): RuleEntry[] | null {
-  let parsed: Record<string, unknown>
-  try {
-    parsed = JSON.parse(raw || '{}') as Record<string, unknown>
-  } catch {
-    return null
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-  const entries: RuleEntry[] = []
-  for (const group of PAYLOAD_RULE_GROUPS) {
-    const rules = parsed[group]
-    if (rules === undefined) continue
-    if (!Array.isArray(rules)) return null
-    for (const rule of rules) {
-      if (rule === null || typeof rule !== 'object') return null
-      const r = rule as Record<string, unknown>
-      entries.push({
-        group,
-        models: Array.isArray(r.models) ? r.models.map(String) : [],
-        headers: (r.headers && typeof r.headers === 'object' && !Array.isArray(r.headers) ? r.headers : {}) as Record<string, string>,
-        match: (r.match && typeof r.match === 'object' && !Array.isArray(r.match) ? r.match : {}) as Record<string, unknown>,
-        notMatch: (r.not_match && typeof r.not_match === 'object' && !Array.isArray(r.not_match) ? r.not_match : {}) as Record<string, unknown>,
-        exist: Array.isArray(r.exist) ? r.exist.map(String) : [],
-        notExist: Array.isArray(r.not_exist) ? r.not_exist.map(String) : [],
-        apiKeyIds: Array.isArray(r.api_key_ids) ? r.api_key_ids.map(String) : [],
-        apiKeyNames: Array.isArray(r.api_key_names) ? r.api_key_names.map(String) : [],
-        groupIds: Array.isArray(r.group_ids) ? r.group_ids.map(String) : [],
-        groupNames: Array.isArray(r.group_names) ? r.group_names.map(String) : [],
-        accountGroupIds: Array.isArray(r.account_group_ids) ? r.account_group_ids.map(String) : [],
-        accountGroupNames: Array.isArray(r.account_group_names) ? r.account_group_names.map(String) : [],
-        accountPlans: Array.isArray(r.account_plans) ? r.account_plans.map(String) : [],
-        params: group === 'filter'
-          ? (Array.isArray(r.params) ? r.params.map(String) : [])
-          : ((r.params && typeof r.params === 'object' && !Array.isArray(r.params) ? r.params : {}) as Record<string, unknown>),
-      })
-    }
-  }
-  return entries
-}
-
-function serializeRuleEntries(entries: RuleEntry[]): string {
-  const out: Record<string, unknown[]> = {}
-  for (const group of PAYLOAD_RULE_GROUPS) {
-    const rules = entries
-      .filter((entry) => entry.group === group)
-      .map((entry) => {
-        const rule: Record<string, unknown> = {}
-        if (entry.models.length > 0) rule.models = entry.models
-        if (Object.keys(entry.headers).length > 0) rule.headers = entry.headers
-        if (Object.keys(entry.match).length > 0) rule.match = entry.match
-        if (Object.keys(entry.notMatch).length > 0) rule.not_match = entry.notMatch
-        if (entry.exist.length > 0) rule.exist = entry.exist
-        if (entry.notExist.length > 0) rule.not_exist = entry.notExist
-        if (entry.apiKeyIds.length > 0) rule.api_key_ids = entry.apiKeyIds
-        if (entry.apiKeyNames.length > 0) rule.api_key_names = entry.apiKeyNames
-        if (entry.groupIds.length > 0) rule.group_ids = entry.groupIds
-        if (entry.groupNames.length > 0) rule.group_names = entry.groupNames
-        if (entry.accountGroupIds.length > 0) rule.account_group_ids = entry.accountGroupIds
-        if (entry.accountGroupNames.length > 0) rule.account_group_names = entry.accountGroupNames
-        if (entry.accountPlans.length > 0) rule.account_plans = entry.accountPlans
-        rule.params = entry.params
-        return rule
-      })
-    if (rules.length > 0) out[group] = rules
-  }
-  return Object.keys(out).length === 0 ? '{}' : JSON.stringify(out, null, 2)
-}
+export { PAYLOAD_RULE_GROUPS, countPayloadRules } from '@/lib/payloadRulesModel'
 
 function formatParamValue(value: unknown): string {
   if (typeof value === 'string') return value
@@ -208,13 +116,22 @@ const GROUP_META: Record<RuleGroup, { labelKey: string; badge: string; bar: stri
     badge: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 ring-1 ring-rose-500/25',
     bar: 'bg-rose-500',
   },
+  developer_prompt: {
+    labelKey: 'payloadRules.groupDeveloperPrompt',
+    badge: 'bg-violet-500/12 text-violet-700 dark:text-violet-300 ring-1 ring-violet-500/25',
+    bar: 'bg-violet-500',
+  },
 }
 
-const GROUP_OPTIONS = PAYLOAD_RULE_GROUPS.map((group) => ({ value: group, labelKey: GROUP_META[group].labelKey }))
+// developer_prompt 有专用模板（参数只认四个键），自定义规则的分组下拉里不列它。
+const GROUP_OPTIONS = PAYLOAD_RULE_GROUPS.filter((group) => group !== 'developer_prompt').map((group) => ({
+  value: group,
+  labelKey: GROUP_META[group].labelKey,
+}))
 
 // ==================== 添加/编辑规则表单 ====================
 
-type TemplateKey = 'appendPrompt' | 'overridePrompt' | 'serviceTier' | 'effortMap' | 'fastGroup' | 'custom'
+type TemplateKey = 'appendPrompt' | 'overridePrompt' | 'serviceTier' | 'effortMap' | 'fastGroup' | 'developerPrompt' | 'custom'
 
 const TEMPLATES: Array<{ key: TemplateKey; icon: typeof Wand2; titleKey: string; descKey: string }> = [
   { key: 'appendPrompt', icon: ListPlus, titleKey: 'payloadRules.tplAppendTitle', descKey: 'payloadRules.tplAppendDesc' },
@@ -222,6 +139,7 @@ const TEMPLATES: Array<{ key: TemplateKey; icon: typeof Wand2; titleKey: string;
   { key: 'serviceTier', icon: Zap, titleKey: 'payloadRules.tplTierTitle', descKey: 'payloadRules.tplTierDesc' },
   { key: 'effortMap', icon: Gauge, titleKey: 'payloadRules.tplEffortTitle', descKey: 'payloadRules.tplEffortDesc' },
   { key: 'fastGroup', icon: Zap, titleKey: 'payloadRules.tplFastGroupTitle', descKey: 'payloadRules.tplFastGroupDesc' },
+  { key: 'developerPrompt', icon: MessageSquareText, titleKey: 'payloadRules.tplDevPromptTitle', descKey: 'payloadRules.tplDevPromptDesc' },
   { key: 'custom', icon: Braces, titleKey: 'payloadRules.tplCustomTitle', descKey: 'payloadRules.tplCustomDesc' },
 ]
 
@@ -257,16 +175,29 @@ interface RuleFormState {
   accountGroupIds: string[]
   accountGroupNames: string[]
   accountPlans: string[]
-  /** 编辑时透传表单未暴露的条件字段，避免保存后静默丢失 */
-  carry: Pick<RuleEntry, 'headers' | 'notMatch' | 'exist' | 'notExist'>
+  /** developer_prompt：识别标记；为空时后端取提示词首行 */
+  detectPrefixes: string[]
+  /** developer_prompt 的两个开关，缺省为开（与后端一致） */
+  skipWhenClientInstructions: boolean
+  codexUserAgentIsCodex: boolean
+  /** 编辑时透传表单未暴露的条件字段，避免保存后静默丢失（match 只有 developer_prompt 模板用） */
+  carry: Pick<RuleEntry, 'headers' | 'match' | 'notMatch' | 'exist' | 'notExist'>
+  /** developer_prompt：原 params，表单没展示的键保存时原样带回 */
+  paramsCarry: Record<string, unknown>
 }
 
-const EMPTY_CARRY: RuleFormState['carry'] = { headers: {}, notMatch: {}, exist: [], notExist: [] }
+const EMPTY_CARRY: RuleFormState['carry'] = { headers: {}, match: {}, notMatch: {}, exist: [], notExist: [] }
+
+function templateGroup(template: TemplateKey): RuleGroup {
+  if (template === 'appendPrompt') return 'append'
+  if (template === 'developerPrompt') return 'developer_prompt'
+  return 'override'
+}
 
 function emptyFormState(template: TemplateKey): RuleFormState {
   return {
     template,
-    group: template === 'appendPrompt' ? 'append' : 'override',
+    group: templateGroup(template),
     models: [],
     promptText: '',
     tierValue: 'priority',
@@ -284,12 +215,18 @@ function emptyFormState(template: TemplateKey): RuleFormState {
     // 按实际选中账号的组匹配，而非 Key 允许的组）
     accountGroupNames: template === 'fastGroup' ? ['fast'] : [],
     accountPlans: [],
+    detectPrefixes: [],
+    skipWhenClientInstructions: true,
+    codexUserAgentIsCodex: true,
     carry: EMPTY_CARRY,
+    paramsCarry: {},
   }
 }
 
 /** 编辑时反推规则最贴合的模板：无附加条件的单字段规则回到语义化表单，其余走 custom。 */
 function detectTemplate(entry: RuleEntry): TemplateKey {
+  // developer_prompt 不论带什么条件都走专用模板：条件和没展示的参数由 carry 透传。
+  if (entry.group === 'developer_prompt') return 'developerPrompt'
   if (Array.isArray(entry.params)) return 'custom'
   const params = entry.params
   const hasConditions =
@@ -318,11 +255,12 @@ function detectTemplate(entry: RuleEntry): TemplateKey {
 function formStateFromEntry(entry: RuleEntry): RuleFormState {
   const template = detectTemplate(entry)
   const params = Array.isArray(entry.params) ? {} : entry.params
+  const devPrompt = readDeveloperPromptParams(template === 'developerPrompt' ? params : {})
   return {
     template,
     group: entry.group,
     models: entry.models,
-    promptText: typeof params.instructions === 'string' ? params.instructions : '',
+    promptText: template === 'developerPrompt' ? devPrompt.text : typeof params.instructions === 'string' ? params.instructions : '',
     tierValue: typeof params.service_tier === 'string' ? params.service_tier : 'priority',
     effortFrom: 'medium',
     effortTo: 'high',
@@ -338,7 +276,11 @@ function formStateFromEntry(entry: RuleEntry): RuleFormState {
     accountGroupIds: entry.accountGroupIds,
     accountGroupNames: entry.accountGroupNames,
     accountPlans: entry.accountPlans,
-    carry: { headers: entry.headers, notMatch: entry.notMatch, exist: entry.exist, notExist: entry.notExist },
+    detectPrefixes: devPrompt.detectPrefixes,
+    skipWhenClientInstructions: devPrompt.skipWhenClientInstructions,
+    codexUserAgentIsCodex: devPrompt.codexUserAgentIsCodex,
+    carry: { headers: entry.headers, match: entry.match, notMatch: entry.notMatch, exist: entry.exist, notExist: entry.notExist },
+    paramsCarry: template === 'developerPrompt' ? params : {},
   }
 }
 
@@ -404,6 +346,20 @@ function formStateToEntry(form: RuleFormState): RuleEntry | null {
         group: 'override',
         accountGroupNames: accountGroupNames.length > 0 ? accountGroupNames : ['fast'],
         params: { service_tier: form.tierValue.trim() || 'priority' },
+      }
+    }
+    case 'developerPrompt': {
+      if (!form.promptText.trim()) return null
+      return {
+        ...base,
+        group: 'developer_prompt',
+        match: form.carry.match,
+        params: writeDeveloperPromptParams(form.paramsCarry, {
+          text: form.promptText,
+          detectPrefixes: form.detectPrefixes,
+          skipWhenClientInstructions: form.skipWhenClientInstructions,
+          codexUserAgentIsCodex: form.codexUserAgentIsCodex,
+        }),
       }
     }
     case 'custom': {
@@ -1044,7 +1000,14 @@ export default function PayloadRules() {
             </div>
           ) : (
             <div className="max-h-[65dvh] space-y-4 overflow-y-auto pr-1">
-              {(form.template === 'appendPrompt' || form.template === 'overridePrompt') ? (
+              {form.template === 'developerPrompt' ? (
+                <div className="flex items-start gap-2.5 rounded-xl border border-violet-500/30 bg-violet-500/[0.07] px-3.5 py-2.5">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-violet-600 dark:text-violet-400" />
+                  <p className="text-xs leading-relaxed text-violet-700 dark:text-violet-300">{t('payloadRules.devPromptNotice')}</p>
+                </div>
+              ) : null}
+
+              {(form.template === 'appendPrompt' || form.template === 'overridePrompt' || form.template === 'developerPrompt') ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-xs font-semibold text-foreground">{t('payloadRules.formText')}</label>
@@ -1055,10 +1018,52 @@ export default function PayloadRules() {
                   <textarea
                     rows={9}
                     value={form.promptText}
-                    placeholder={t('payloadRules.formTextPlaceholder')}
+                    placeholder={t(form.template === 'developerPrompt' ? 'payloadRules.devPromptTextPlaceholder' : 'payloadRules.formTextPlaceholder')}
                     onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setForm({ ...form, promptText: e.target.value })}
                     className="flex min-h-[180px] w-full resize-y rounded-xl border border-input bg-background px-3 py-2.5 text-[13px] leading-relaxed text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
                   />
+                  {form.template === 'developerPrompt' ? (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptNewlineHint')}</p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {form.template === 'developerPrompt' ? (
+                <div className="space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3.5">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-foreground">{t('payloadRules.devPromptPrefixesLabel')}</label>
+                    {/* 标记常带逗号（"You are Codex, …"）：literal 模式不按逗号切分、原样保留、区分大小写去重 */}
+                    <ChipInput
+                      literal
+                      value={form.detectPrefixes}
+                      onChange={(detectPrefixes) => setForm({ ...form, detectPrefixes })}
+                      placeholder={t('payloadRules.devPromptPrefixesPlaceholder')}
+                    />
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptPrefixesHint')}</p>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <label className="text-xs font-semibold text-foreground">{t('payloadRules.devPromptSkipClientLabel')}</label>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptSkipClientHint')}</p>
+                    </div>
+                    <Switch
+                      checked={form.skipWhenClientInstructions}
+                      onCheckedChange={(skipWhenClientInstructions) => setForm({ ...form, skipWhenClientInstructions })}
+                      aria-label={t('payloadRules.devPromptSkipClientLabel')}
+                    />
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <label className="text-xs font-semibold text-foreground">{t('payloadRules.devPromptCodexUALabel')}</label>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptCodexUAHint')}</p>
+                    </div>
+                    <Switch
+                      checked={form.codexUserAgentIsCodex}
+                      onCheckedChange={(codexUserAgentIsCodex) => setForm({ ...form, codexUserAgentIsCodex })}
+                      aria-label={t('payloadRules.devPromptCodexUALabel')}
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptGateHint')}</p>
                 </div>
               ) : null}
 
@@ -1425,6 +1430,7 @@ function PayloadRulesDocsView() {
         { title: t('payloadRules.groupFilter'), body: t('payloadRules.docs.groups.filter'), tone: 'danger' },
         { title: t('payloadRules.groupDefaultRaw'), body: t('payloadRules.docs.groups.raw'), tone: 'neutral' },
         { title: t('payloadRules.groupOverrideRaw'), body: t('payloadRules.docs.groups.raw'), tone: 'warn' },
+        { title: t('payloadRules.groupDeveloperPrompt'), body: t('payloadRules.docs.groups.developerPrompt'), tone: 'neutral' },
       ],
       callout: t('payloadRules.docs.groups.callout'),
     },

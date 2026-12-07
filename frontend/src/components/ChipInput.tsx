@@ -12,6 +12,7 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Check, ChevronDown, Search, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { appendChipValue, chipCommitKey, splitChipDraft } from '@/lib/chipInputValues'
 
 export interface ChipInputProps {
   value: string[]
@@ -31,6 +32,13 @@ export interface ChipInputProps {
    * When omitted, direction is chosen automatically from available viewport space.
    */
   dropUp?: boolean
+  /**
+   * Literal mode for free-text values that may contain commas: commas never
+   * split (only Enter adds a chip), chips are kept verbatim (no trimming) and
+   * duplicates are detected case-sensitively. Default false keeps the usual
+   * comma-separated, trimmed, case-insensitive behaviour.
+   */
+  literal?: boolean
 }
 
 interface DropdownPosition {
@@ -89,6 +97,7 @@ export default function ChipInput({
   maxVisible,
   className = '',
   dropUp,
+  literal = false,
 }: ChipInputProps) {
   const { i18n } = useTranslation()
   const isZh = (i18n.language || '').toLowerCase().startsWith('zh')
@@ -234,19 +243,16 @@ export default function ChipInput({
   }, [draft, showDropdown, availableOptions.length])
 
   const addChip = useCallback((tag: string) => {
-    const trimmed = tag.trim()
-    if (!trimmed) return
-    const current = valueRef.current
-    const lower = trimmed.toLowerCase()
-    if (current.some((v) => v.toLowerCase() === lower)) return
-    onChangeRef.current([...current, trimmed])
+    const next = appendChipValue(valueRef.current, tag, literal)
+    if (!next) return
+    onChangeRef.current(next)
     setDraft('')
     // Keep menu open for multi-select.
     requestAnimationFrame(() => {
       inputRef.current?.focus()
       computePosition()
     })
-  }, [computePosition])
+  }, [computePosition, literal])
 
   const removeChip = useCallback((index: number) => {
     const current = valueRef.current
@@ -302,7 +308,7 @@ export default function ChipInput({
         }
       }
 
-      if (e.key === 'Enter' || e.key === ',') {
+      if (chipCommitKey(e.key, literal)) {
         e.preventDefault()
         if (draft.trim()) addChip(draft)
       } else if (e.key === 'Backspace' && !draft && value.length > 0) {
@@ -312,33 +318,17 @@ export default function ChipInput({
         setShowDropdown(false)
       }
     },
-    [disabled, draft, addChip, removeChip, value.length, showDropdown, availableOptions, highlightIndex, selectOption],
+    [disabled, draft, addChip, removeChip, value.length, showDropdown, availableOptions, highlightIndex, selectOption, literal],
   )
 
   const handleChange = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
-      const v = e.target.value
-      if (v.includes(',')) {
-        const parts = v.split(',')
-        const current = valueRef.current
-        const existing = new Set(current.map((item) => item.toLowerCase()))
-        const toAdd: string[] = []
-        for (let i = 0; i < parts.length - 1; i++) {
-          const trimmed = parts[i].trim()
-          if (!trimmed) continue
-          const lowered = trimmed.toLowerCase()
-          if (existing.has(lowered)) continue
-          existing.add(lowered)
-          toAdd.push(trimmed)
-        }
-        if (toAdd.length > 0) onChangeRef.current([...current, ...toAdd])
-        setDraft(parts[parts.length - 1])
-      } else {
-        setDraft(v)
-      }
+      const { next, draft: rest } = splitChipDraft(valueRef.current, e.target.value, literal)
+      if (next) onChangeRef.current(next)
+      setDraft(rest)
       if (hasOptions) setShowDropdown(true)
     },
-    [hasOptions],
+    [hasOptions, literal],
   )
 
   const visibleChips = value.slice(0, Number.isFinite(chipLimit) ? chipLimit : value.length)
