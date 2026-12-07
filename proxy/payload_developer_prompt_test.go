@@ -244,7 +244,10 @@ func TestDeveloperPromptInsertsAfterLeadingAdditionalTools(t *testing.T) {
 	rs := mustParseRules(t, devPromptRulesJSON(""))
 	rule := rs.DeveloperPrompt[0].developerPrompt
 	body := []byte(`{"model":"gpt-6.2-sol","input":[{"type":"additional_tools","role":"developer","tools":[]} , {"type":"additional_tools","tools":[{"type":"web_search"}]},{"role":"user","content":"hi"}]}`)
-	out := rs.injectDeveloperPrompt(nil, body, body, rule)
+	out, ok := rs.injectDeveloperPrompt(nil, body, body, rule)
+	if !ok {
+		t.Fatal("injection must succeed")
+	}
 	want := `{"model":"gpt-6.2-sol","input":[{"type":"additional_tools","role":"developer","tools":[]} , {"type":"additional_tools","tools":[{"type":"web_search"}]},` + devPromptItem + `,{"role":"user","content":"hi"}]}`
 	if string(out) != want {
 		t.Fatalf("out = %s\nwant %s", out, want)
@@ -588,6 +591,72 @@ func TestDeveloperPromptOwnership(t *testing.T) {
 	legacy := applyPayloadRulesToBodyWith(nil, []byte(devPromptUserBody), devPromptModel, thirdParty, nil)
 	if gjson.GetBytes(legacy, "instructions").String() != "default prompt" || devPromptCount(t, legacy) != 0 {
 		t.Fatalf("zero options must keep the legacy behavior: %s", legacy)
+	}
+}
+
+// withDeveloperPromptSplice 临时替换拼接这一步，走"判断不了"的分支。
+func withDeveloperPromptSplice(t *testing.T, splice func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool)) {
+	t.Helper()
+	previous := developerPromptSplice
+	developerPromptSplice = splice
+	t.Cleanup(func() { developerPromptSplice = previous })
+}
+
+// 判断不了（定位失败、异常）时所有权作废：出站与没配这个分组时逐字节相同，
+// default 照常写 instructions；按规定不加的情况所有权照旧。
+func TestDeveloperPromptUndecidableFallsBackToUnconfigured(t *testing.T) {
+	// 每条规则只写一个路径（params 是 map，多路径时写入顺序不定）。
+	const groups = `"default":[{"models":["*"],"params":{"instructions":"default prompt"}},{"models":["*"],"params":{"text.verbosity":"low"}}],` +
+		`"default_raw":[{"models":["*"],"params":{"metadata":"{\"tenant\":\"t1\"}"}}],` +
+		`"override":[{"models":["*"],"params":{"reasoning.effort":"high"}}],` +
+		`"append":[{"models":["*"],"params":{"instructions":"appended"}}],` +
+		`"filter":[{"models":["*"],"params":["safety_identifier"]}]`
+	unconfigured := `{` + groups + `}`
+	configured := `{` + groups + `,` + devPromptRulesJSON("")[1:]
+	bodies := []string{
+		devPromptUserBody,
+		`{"model":"gpt-6.2-sol","safety_identifier":"u","input":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]}`,
+	}
+	want := make([][]byte, len(bodies))
+	withPayloadRules(t, unconfigured)
+	for i, body := range bodies {
+		want[i] = devPromptApply(body, devPromptThirdPartyHeaders())
+		if gjson.GetBytes(want[i], "instructions").String() != "default prompt\n\nappended" {
+			t.Fatalf("fixture: unconfigured output must carry default+append instructions: %s", want[i])
+		}
+	}
+	withPayloadRules(t, configured)
+	for _, body := range bodies {
+		if got := devPromptApply(body, devPromptThirdPartyHeaders()); devPromptCount(t, got) != 1 || gjson.GetBytes(got, "instructions").String() != "appended" {
+			t.Fatalf("fixture: configured rule must own and inject normally: %s", got)
+		}
+	}
+	failures := map[string]func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool){
+		"locate failed": func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool) { return nil, false },
+		"panic": func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool) {
+			panic("synthetic splice failure")
+		},
+	}
+	for name, splice := range failures {
+		t.Run(name, func(t *testing.T) {
+			withDeveloperPromptSplice(t, splice)
+			for i, body := range bodies {
+				got := devPromptApply(body, devPromptThirdPartyHeaders())
+				if !bytes.Equal(got, want[i]) {
+					t.Fatalf("body %d: undecidable injection must equal the unconfigured output\ngot  %s\nwant %s", i, got, want[i])
+				}
+				// 调用方的字节不变。
+				if body != bodies[i] {
+					t.Fatal("caller body modified")
+				}
+			}
+		})
+	}
+	// 按规定不加（previous_response_id）不经过拼接：所有权照旧，default 不写 instructions。
+	withDeveloperPromptSplice(t, failures["locate failed"])
+	out := devPromptApply(`{"model":"gpt-6.2-sol","previous_response_id":"resp_1","input":[{"role":"user","content":"hi"}]}`, devPromptThirdPartyHeaders())
+	if gjson.GetBytes(out, "instructions").String() != "appended" {
+		t.Fatalf("a regular skip must keep ownership: %s", out)
 	}
 }
 

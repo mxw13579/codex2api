@@ -7391,6 +7391,8 @@
     "devPromptSkipClientHint": "缺省开启。关闭后,只要请求里找不到 Codex 提示词就加。",
     "devPromptCodexUALabel": "官方 Codex UA 视为 Codex 请求",
     "devPromptCodexUAHint": "缺省开启。开启时 User-Agent / Originator 命中严格官方列表的请求也算 Codex 请求,不加。",
+    "devPromptGateHint": "这个分组的匹配条件(match、not_match、exist、not_exist 等)看的是进入规则引擎时的请求,不是其它分组改写之后的请求。",
+    "devPromptNewlineHint": "在可视化模式里编辑提示词会把换行统一成 LF;提示词字节一变,在途会话的上游缓存会失效一次。",
     "chipModels": "模型",
     "chipAllModels": "全部模型",
     "chipHeader": "头",
@@ -7454,7 +7456,7 @@
         "append": "对字符串字段做追加（如在 instructions 末尾追加文本）。",
         "filter": "删除指定字段路径。",
         "raw": "raw 变体允许把值按原始 JSON 解析后再写入，适合复杂对象。",
-        "developerPrompt": "在 input 开头加一条 developer 提示词,只对非 Codex 请求生效;官方 Codex 客户端、已带 Codex 提示词或带 previous_response_id 的请求不加。命中后同一请求的「缺失时写入」不再补 instructions。回滚到旧版本前必须先删掉这个分组,否则旧版本会忽略整份规则。",
+        "developerPrompt": "在 input 开头加一条 developer 提示词,只对非 Codex 请求生效;官方 Codex 客户端、已带 Codex 提示词或带 previous_response_id 的请求不加。命中后同一请求的「缺失时写入」不再补 instructions。回滚到旧版本前必须先删掉这个分组,否则旧版本会忽略整份规则。匹配条件看的是进入规则引擎时的请求,不是其它分组改写之后的请求。在可视化模式里编辑提示词会把换行统一成 LF,提示词字节一变,在途会话的缓存会失效一次。",
         "callout": "覆盖 instructions 会替换 Codex CLI 官方系统提示词，可能影响工具调用；也会使上游 prompt cache 失效，请保持规则文本稳定。"
       },
       "gates": {

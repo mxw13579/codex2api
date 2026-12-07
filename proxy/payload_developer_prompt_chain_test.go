@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -30,14 +31,17 @@ const devPromptChainRules = `{"developer_prompt":[{"models":["gpt-5.5"],"params"
 const devPromptChainUA = "third-party-chat/2.1"
 
 type devPromptChain struct {
-	server    *httptest.Server
-	handler   *Handler
-	store     *auth.Store
-	mu        sync.Mutex
-	http      [][]byte
-	ws        [][]byte
-	httpPaths []string
-	seq       atomic.Int32
+	server      *httptest.Server
+	handler     *Handler
+	store       *auth.Store
+	mu          sync.Mutex
+	http        [][]byte
+	httpHeaders []http.Header
+	ws          [][]byte
+	httpPaths   []string
+	seq         atomic.Int32
+	// idPrefix 让每条链路的 response id 互不相同（响应缓存是全局的，用例乱序跑也不串）。
+	idPrefix string
 	// failHTTP 让前 n 次 HTTP 上游请求返回 500（验证重试）。
 	failHTTP atomic.Int32
 }
@@ -75,11 +79,12 @@ func newDevPromptChain(t *testing.T, rules string, dbid int64, retries int, with
 		t.Fatal(err)
 	}
 
-	chain := &devPromptChain{}
+	chain := &devPromptChain{idPrefix: fmt.Sprintf("resp_dp%d", dbid)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body := readUpstreamRequestBody(r)
 		chain.mu.Lock()
 		chain.http = append(chain.http, body)
+		chain.httpHeaders = append(chain.httpHeaders, r.Header.Clone())
 		chain.httpPaths = append(chain.httpPaths, r.URL.Path)
 		chain.mu.Unlock()
 		if chain.failHTTP.Load() > 0 {
@@ -87,7 +92,7 @@ func newDevPromptChain(t *testing.T, rules string, dbid int64, retries int, with
 			http.Error(w, `{"error":{"type":"server_error","message":"synthetic upstream failure"}}`, http.StatusInternalServerError)
 			return
 		}
-		id := fmt.Sprintf("resp_dp_http_%d", chain.seq.Add(1))
+		id := chain.responseID("http", int(chain.seq.Add(1)))
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, devPromptChainSSE(id))
 	}))
@@ -100,7 +105,7 @@ func newDevPromptChain(t *testing.T, rules string, dbid int64, retries int, with
 			chain.mu.Lock()
 			chain.ws = append(chain.ws, append([]byte(nil), body...))
 			chain.mu.Unlock()
-			id := fmt.Sprintf("resp_dp_ws_%d", chain.seq.Add(1))
+			id := chain.responseID("ws", int(chain.seq.Add(1)))
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": {"text/event-stream"}},
@@ -149,16 +154,27 @@ func (c *devPromptChain) post(t *testing.T, path, body string, headers http.Head
 	return resp.StatusCode, string(raw)
 }
 
+// responseID 是模拟上游给第 n 个响应的 id。
+func (c *devPromptChain) responseID(transport string, n int) string {
+	return fmt.Sprintf("%s_%s_%d", c.idPrefix, transport, n)
+}
+
 func (c *devPromptChain) takeHTTP(t *testing.T, want int) [][]byte {
+	t.Helper()
+	bodies, _ := c.takeHTTPWithHeaders(t, want)
+	return bodies
+}
+
+func (c *devPromptChain) takeHTTPWithHeaders(t *testing.T, want int) ([][]byte, []http.Header) {
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.http) != want {
 		t.Fatalf("HTTP upstream requests = %d, want %d (paths %v)", len(c.http), want, c.httpPaths)
 	}
-	out := c.http
-	c.http, c.httpPaths = nil, nil
-	return out
+	bodies, headers := c.http, c.httpHeaders
+	c.http, c.httpHeaders, c.httpPaths = nil, nil, nil
+	return bodies, headers
 }
 
 func (c *devPromptChain) takeWS(t *testing.T, want int) [][]byte {
@@ -223,20 +239,20 @@ func TestDeveloperPromptChainHTTPResponses(t *testing.T) {
 	}
 	requireNoDevPrompt(t, "model mismatch", chain.takeHTTP(t, 1)[0])
 
-	// 响应缓存里不含这条提示词（第一轮的响应缓存了用户消息，但没有注入项）。
-	cached := getResponseCache(responseCacheOwner(0), "resp_dp_http_1")
-	if len(cached) == 0 {
-		t.Fatal("fixture did not write the first response to the response cache")
-	}
-	if !strings.Contains(string(cached[0]), "hello") {
-		t.Fatalf("first cached item should be the client's user message: %s", cached[0])
-	}
-	respCache.mu.RLock()
-	defer respCache.mu.RUnlock()
-	for key, entry := range respCache.store {
-		for _, item := range entry.items {
+	// 响应缓存里不含这条提示词：只看本用例写入的三条（id 带本链路前缀，不受其它用例影响）。
+	// 第一轮命中了规则，它的缓存里有客户端的用户消息，但没有注入项。
+	for n := 1; n <= 3; n++ {
+		id := chain.responseID("http", n)
+		cached := getResponseCache(responseCacheOwner(0), id)
+		if len(cached) == 0 {
+			t.Fatalf("fixture did not write response %s to the response cache", id)
+		}
+		if n == 1 && !strings.Contains(string(cached[0]), "hello") {
+			t.Fatalf("first cached item should be the client's user message: %s", cached[0])
+		}
+		for _, item := range cached {
 			if strings.Contains(string(item), devPromptMarker) {
-				t.Fatalf("response cache entry %s contains the injected prompt: %s", key, item)
+				t.Fatalf("response cache entry %s contains the injected prompt: %s", id, item)
 			}
 		}
 	}
@@ -333,7 +349,8 @@ func TestDeveloperPromptChainHTTPContinuation(t *testing.T) {
 	}
 	turn1 := chain.takeHTTP(t, 1)[0]
 	requireDevPromptAtFront(t, "turn 1", turn1)
-	second := `{"model":"gpt-5.5","stream":true,"previous_response_id":"resp_dp_http_1","input":[{"type":"function_call_output","call_id":"call_resp_dp_http_1","output":"42"}],` + tools + `}`
+	firstID := chain.responseID("http", 1)
+	second := `{"model":"gpt-5.5","stream":true,"previous_response_id":"` + firstID + `","input":[{"type":"function_call_output","call_id":"call_` + firstID + `","output":"42"}],` + tools + `}`
 	if status, resp := chain.post(t, "/v1/responses", second, nil); status != http.StatusOK {
 		t.Fatalf("turn 2 status %d: %.300s", status, resp)
 	}
@@ -372,27 +389,97 @@ func TestDeveloperPromptChainRetryInjectsOnce(t *testing.T) {
 	}
 }
 
+// 会话解析发生在 handler 里、注入之前的下游请求体上，所以规则开关不影响会话标识和粘性。
 func TestDeveloperPromptChainSessionIdentityUnchanged(t *testing.T) {
-	body := `{"model":"gpt-5.5","stream":true,"prompt_cache_key":"client-cache-dp","input":[{"role":"user","content":"hello"}]}`
-	headers := http.Header{"Session_id": {"0192f0a0-0000-7000-8000-00000000d00d"}}
-	if a, b := ResolveSessionID(headers, []byte(body)), ResolveSessionID(headers, []byte(body)); a == "" || a != b {
-		t.Fatalf("ResolveSessionID unstable: %q %q", a, b)
-	}
-	identity := func(rules string, dbid int64) (string, string, string) {
-		chain := newDevPromptChain(t, rules, dbid, 0, false)
-		if status, resp := chain.post(t, "/v1/responses", body, headers); status != http.StatusOK {
+	// 没有任何显式会话标识：本地粘性键由请求内容派生（deriveContentSessionSeed 会把开头的
+	// developer/system 消息算进去），所以要是会话改在注入后的请求体上解析，粘性键就会变。
+	body := `{"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"hello sticky"}]}`
+	downstream := http.Header{"User-Agent": {devPromptChainUA}, "Content-Type": {"application/json"}}
+	wantKey := sessionAffinityKey(ResolveSessionID(downstream, []byte(body)), 0)
+	for _, rules := range []string{"", devPromptChainRules} {
+		chain := newDevPromptChain(t, rules, 9207, 0, false)
+		if status, resp := chain.post(t, "/v1/responses", body, nil); status != http.StatusOK {
 			t.Fatalf("status %d: %.300s", status, resp)
 		}
 		out := chain.takeHTTP(t, 1)[0]
-		return ResolveSessionID(headers, []byte(body)), gjson.GetBytes(out, "prompt_cache_key").String(), fmt.Sprint(len(devPromptPositions(out)))
+		injected := len(devPromptPositions(out)) == 1
+		if injected != (rules != "") {
+			t.Fatalf("rules=%q: injected=%v", rules, injected)
+		}
+		if injected {
+			// 对照：注入后的请求体派生出的粘性键确实不同，这个用例才有约束力。
+			if injectedKey := sessionAffinityKey(ResolveSessionID(downstream, out), 0); injectedKey == wantKey {
+				t.Fatalf("fixture: the injected body derives the same affinity key %q", injectedKey)
+			} else if _, bound := chain.store.SessionAffinityAccountID(injectedKey); bound {
+				t.Fatalf("affinity was bound on the injected body: %q", injectedKey)
+			}
+		}
+		if accountID, bound := chain.store.SessionAffinityAccountID(wantKey); !bound || accountID != 9207 {
+			t.Fatalf("rules=%q: affinity key %q bound=%v account=%d, want account 9207", rules, wantKey, bound, accountID)
+		}
 	}
-	sidWithout, keyWithout, injectedWithout := identity("", 9207)
-	sidWith, keyWith, injectedWith := identity(devPromptChainRules, 9207)
-	if injectedWithout != "0" || injectedWith != "1" {
-		t.Fatalf("fixture did not exercise the rule: without=%s with=%s", injectedWithout, injectedWith)
+
+	// 带显式会话标识时，出站的会话头和 prompt_cache_key 在规则开关两种配置下相同。
+	explicit := `{"model":"gpt-5.5","stream":true,"prompt_cache_key":"client-cache-dp","input":[{"role":"user","content":"hello"}]}`
+	sessionHeaders := http.Header{"Session_id": {"0192f0a0-0000-7000-8000-00000000d00d"}}
+	type identity struct{ session, thread, cacheKey string }
+	observe := func(rules string) identity {
+		chain := newDevPromptChain(t, rules, 9207, 0, false)
+		if status, resp := chain.post(t, "/v1/responses", explicit, sessionHeaders); status != http.StatusOK {
+			t.Fatalf("status %d: %.300s", status, resp)
+		}
+		bodies, headers := chain.takeHTTPWithHeaders(t, 1)
+		if got := len(devPromptPositions(bodies[0])) == 1; got != (rules != "") {
+			t.Fatalf("rules=%q: injected=%v", rules, got)
+		}
+		return identity{headers[0].Get("Session-Id"), headers[0].Get("Thread-Id"), gjson.GetBytes(bodies[0], "prompt_cache_key").String()}
 	}
-	if sidWithout != sidWith || keyWithout != keyWith || keyWith == "" {
-		t.Fatalf("session identity changed with the rule: %q/%q vs %q/%q", sidWithout, keyWithout, sidWith, keyWith)
+	without, with := observe(""), observe(devPromptChainRules)
+	if without != with || with.session == "" || with.cacheKey == "" {
+		t.Fatalf("session identity changed with the rule: %+v vs %+v", without, with)
+	}
+}
+
+// 判断不了（定位失败、异常）时，经完整链路的出站与没配这个分组时逐字节相同。
+func TestDeveloperPromptChainUndecidableMatchesUnconfigured(t *testing.T) {
+	const groups = `"default":[{"models":["*"],"params":{"instructions":"default prompt"}}],"append":[{"models":["*"],"params":{"instructions":"appended"}}]`
+	// JSON 模式不会自动挂生图工具和桥接 instructions，default 的写入看得清楚。
+	body := `{"model":"gpt-5.5","stream":true,"text":{"format":{"type":"json_object"}},"input":[{"role":"system","content":"Be brief."},{"role":"user","content":"hello"}]}`
+	headers := http.Header{"Session_id": {"0192f0a0-0000-7000-8000-00000000d0de"}}
+	run := func(rules string) ([]byte, http.Header) {
+		chain := newDevPromptChain(t, rules, 9214, 0, false)
+		if status, resp := chain.post(t, "/v1/responses", body, headers); status != http.StatusOK {
+			t.Fatalf("status %d: %.300s", status, resp)
+		}
+		bodies, upstreamHeaders := chain.takeHTTPWithHeaders(t, 1)
+		return bodies[0], upstreamHeaders[0]
+	}
+	want, wantHeaders := run(`{` + groups + `}`)
+	if gjson.GetBytes(want, "instructions").String() != "default prompt\n\nappended" {
+		t.Fatalf("fixture: unconfigured outbound must carry default+append instructions: %s", want)
+	}
+	configured := `{` + groups + `,` + devPromptChainRules[1:]
+	if normal, _ := run(configured); len(devPromptPositions(normal)) != 1 || gjson.GetBytes(normal, "instructions").String() != "appended" {
+		t.Fatalf("fixture: configured rule must own and inject normally: %s", normal)
+	}
+	for name, splice := range map[string]func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool){
+		"locate failed": func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool) { return nil, false },
+		"panic": func([]byte, gjson.Result, developerPromptLeadingScan, []byte) ([]byte, bool) {
+			panic("synthetic splice failure")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			withDeveloperPromptSplice(t, splice)
+			got, gotHeaders := run(configured)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("outbound differs from the unconfigured one\ngot  %s\nwant %s", got, want)
+			}
+			for _, name := range []string{"Session-Id", "Thread-Id", "Content-Length", "X-Client-Request-Id"} {
+				if gotHeaders.Get(name) != wantHeaders.Get(name) {
+					t.Fatalf("header %s = %q, want %q", name, gotHeaders.Get(name), wantHeaders.Get(name))
+				}
+			}
+		})
 	}
 }
 

@@ -34,8 +34,9 @@ import (
 //
 // 注入项在保存（解析）规则时一次编码好，请求时直接拼接这段字节，每次逐字节相同。
 // 只有 ExecuteRequest 评估这个分组；规则命中（且请求不是 Codex 请求、不是号池内部
-// 请求或管理端探测）时，不管最后加没加，default/default_raw 这一次都不写
-// instructions。旧版本不认识这个分组（DisallowUnknownFields），回滚前必须先删掉它。
+// 请求或管理端探测）时，default/default_raw 这一次不写 instructions，按规定不加时也
+// 一样；只有判断不了（异常、扫描或定位失败）时按没配这个分组处理。
+// 旧版本不认识这个分组（DisallowUnknownFields），回滚前必须先删掉它。
 
 const (
 	developerPromptMaxTextBytes       = 256 << 10
@@ -347,35 +348,51 @@ func developerPromptInputHasAdditionalTools(fields *jsonbody.Fields, body []byte
 
 // injectDeveloperPrompt 在 out 的 input 开头（跳过开头连续的 additional_tools 项）插入
 // 注入项。original 是进入规则引擎时的请求体，用来判断客户端自带的 instructions。
-// 条件不满足或解析异常时原样返回 out；插入时新分配缓冲区，不改调用方的字节。
-func (rs *PayloadRuleSet) injectDeveloperPrompt(fields *jsonbody.Fields, original, out []byte, rule *developerPromptRule) (result []byte) {
+// 插入时新分配缓冲区，不改调用方的字节。
+//
+// ok 区分两类"没加"：按规定不加（previous_response_id、已有提示词、客户端自带
+// instructions、input 不是非空数组）返回 (out, true)，所有权照旧；判断不了（异常、
+// 扫描失败、定位失败）返回 (nil, false)，调用方按没配这个分组重跑。
+func (rs *PayloadRuleSet) injectDeveloperPrompt(fields *jsonbody.Fields, original, out []byte, rule *developerPromptRule) (result []byte, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("[payload-rules] developer_prompt 注入异常，本次不加: %v", r)
-			result = out
+			log.Printf("[payload-rules] developer_prompt 注入异常，本次不加，按没配这个分组处理: %v", r)
+			result, ok = nil, false
 		}
 	}()
 	// 带 previous_response_id 是上游连接上的续接轮，上游已有第一轮的提示词。
 	if strings.TrimSpace(developerPromptGet(fields, out, "previous_response_id").String()) != "" {
-		return out
+		return out, true
 	}
 	input := developerPromptGet(fields, out, "input")
 	if !input.IsArray() {
-		return out
+		return out, true
 	}
 	if rule.skipWhenClientInstructions && developerPromptClientHasInstructions(fields, original) {
-		return out
+		return out, true
 	}
 	markers := rs.developerPromptMarkers
 	if developerPromptInstructionsHaveMarker(fields, out, markers) {
-		return out
+		return out, true
 	}
-	scan, ok := scanDeveloperPromptLeadingItems(input.Raw, markers)
-	if !ok || scan.empty || scan.hasPrompt {
-		return out
+	scan, scanned := scanDeveloperPromptLeadingItems(input.Raw, markers)
+	if !scanned {
+		log.Printf("[payload-rules] developer_prompt 扫描 input 失败，本次不加，按没配这个分组处理")
+		return nil, false
 	}
-	return spliceDeveloperPromptItem(out, input, scan, rule.item)
+	if scan.empty || scan.hasPrompt {
+		return out, true
+	}
+	injected, spliced := developerPromptSplice(out, input, scan, rule.item)
+	if !spliced {
+		log.Printf("[payload-rules] developer_prompt 定位 input 失败，本次不加，按没配这个分组处理")
+		return nil, false
+	}
+	return injected, true
 }
+
+// developerPromptSplice 是拼接这一步的调用点；测试替换它来走"判断不了"的分支。
+var developerPromptSplice = spliceDeveloperPromptItem
 
 // developerPromptLeadingScan 是 input 开头几项的扫描结果。偏移相对 input.Raw。
 type developerPromptLeadingScan struct {
@@ -492,11 +509,11 @@ func developerPromptTextHasMarker(text string, markers []string) bool {
 
 // spliceDeveloperPromptItem 把 item 拼进 out 的 input 数组：开头没有 additional_tools
 // 时插在 0 号位，否则插在最后一个开头 additional_tools 项之后。只分配一份新缓冲区。
-func spliceDeveloperPromptItem(out []byte, input gjson.Result, scan developerPromptLeadingScan, item []byte) []byte {
+// 拿不到 input 在请求体里的确切位置时返回 false。
+func spliceDeveloperPromptItem(out []byte, input gjson.Result, scan developerPromptLeadingScan, item []byte) ([]byte, bool) {
 	start := input.Index
 	if start <= 0 || start+len(input.Raw) > len(out) || string(out[start:start+len(input.Raw)]) != input.Raw {
-		// 拿不到 input 在请求体里的确切位置，判断不了就不加。
-		return out
+		return nil, false
 	}
 	at := start + 1
 	if scan.leadingTools > 0 {
@@ -512,7 +529,7 @@ func spliceDeveloperPromptItem(out []byte, input gjson.Result, scan developerPro
 		buf = append(buf, ',')
 	}
 	buf = append(buf, out[at:]...)
-	return buf
+	return buf, true
 }
 
 // developerPromptGet 读请求体字段且不拷贝：有快照时走快照，没有时用不拷贝的视图。

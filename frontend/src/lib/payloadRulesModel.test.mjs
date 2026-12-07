@@ -86,7 +86,7 @@ test('writing developer_prompt params keeps keys the form does not show', () => 
   const original = { text: 'old', detect_prefixes: ['You are Codex, a test prompt'], future_key: { a: 1 } }
   const out = writeDeveloperPromptParams(original, {
     text: PROMPT,
-    detectPrefixes: ['  You are Codex, a test prompt  ', ''],
+    detectPrefixes: ['You are Codex, a test prompt'],
     skipWhenClientInstructions: true,
     codexUserAgentIsCodex: false,
   })
@@ -105,6 +105,18 @@ test('unchanged developer_prompt params round-trip through the form exactly', ()
     const out = writeDeveloperPromptParams(rule.params, readDeveloperPromptParams(rule.params))
     assert.deepEqual(out, rule.params)
   }
+})
+
+test('detect_prefixes with commas, case variants and edge whitespace round-trip verbatim', () => {
+  // 后端对每个标记做 strings.TrimSpace 再校验和使用；前端原样存，不多改也不少改。
+  const prefixes = ['You are Codex, a test prompt', 'you are codex, a test prompt', '  You are Codex, padded marker  ']
+  const raw = JSON.stringify({ developer_prompt: [{ params: { text: PROMPT, detect_prefixes: prefixes } }] })
+  const [entry] = parseRuleEntries(raw)
+  const fields = readDeveloperPromptParams(entry.params)
+  assert.deepEqual(fields.detectPrefixes, prefixes)
+  const saved = JSON.parse(serializeRuleEntries([{ ...entry, params: writeDeveloperPromptParams(entry.params, fields) }]))
+  assert.deepEqual(saved.developer_prompt[0].params.detect_prefixes, prefixes)
+  assert.equal(saved.developer_prompt[0].params.detect_prefixes.length, 3)
 })
 
 test('emptying detect_prefixes drops the key so the backend derives the marker', () => {
@@ -135,6 +147,8 @@ test('the rules page wires the developer_prompt template, meta and locale text',
       'devPromptSkipClientHint',
       'devPromptCodexUALabel',
       'devPromptCodexUAHint',
+      'devPromptGateHint',
+      'devPromptNewlineHint',
     ]) {
       assert.equal(typeof locale[key], 'string', `${lang}: payloadRules.${key}`)
     }

@@ -1022,6 +1022,9 @@ export default function PayloadRules() {
                     onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setForm({ ...form, promptText: e.target.value })}
                     className="flex min-h-[180px] w-full resize-y rounded-xl border border-input bg-background px-3 py-2.5 text-[13px] leading-relaxed text-foreground shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
                   />
+                  {form.template === 'developerPrompt' ? (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptNewlineHint')}</p>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -1029,7 +1032,9 @@ export default function PayloadRules() {
                 <div className="space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3.5">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-foreground">{t('payloadRules.devPromptPrefixesLabel')}</label>
+                    {/* 标记常带逗号（"You are Codex, …"）：literal 模式不按逗号切分、原样保留、区分大小写去重 */}
                     <ChipInput
+                      literal
                       value={form.detectPrefixes}
                       onChange={(detectPrefixes) => setForm({ ...form, detectPrefixes })}
                       placeholder={t('payloadRules.devPromptPrefixesPlaceholder')}
@@ -1058,6 +1063,7 @@ export default function PayloadRules() {
                       aria-label={t('payloadRules.devPromptCodexUALabel')}
                     />
                   </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">{t('payloadRules.devPromptGateHint')}</p>
                 </div>
               ) : null}
 

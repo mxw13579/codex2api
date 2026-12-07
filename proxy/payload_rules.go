@@ -557,16 +557,32 @@ func applyPayloadRulesToBodyWithOptions(fields *jsonbody.Fields, body []byte, mo
 	if rs.IsEmpty() || len(body) == 0 || !fields.Valid(body) {
 		return body
 	}
-	out := body
 
 	// developer_prompt 的所有权在其它分组之前判定（匹配门看的是进入规则引擎时的请求体）：
-	// 非 Codex 请求命中某条规则时，不管最后加没加，default/default_raw 这一次都不写
-	// instructions。没命中、Codex 请求、内部请求时 owner 为 nil，行为与原来逐字节一致。
+	// 非 Codex 请求命中某条规则时，default/default_raw 这一次不写 instructions。没命中、
+	// Codex 请求、内部请求时 owner 为 nil，行为与原来逐字节一致。
 	var developerPromptOwner *developerPromptRule
 	if len(rs.DeveloperPrompt) > 0 && opts.developerPrompt {
 		developerPromptOwner = rs.matchDeveloperPromptOwner(fields, body, model, headers, identity, opts)
 	}
-	skipDefaultInstructions := developerPromptOwner != nil
+	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, developerPromptOwner != nil)
+	if developerPromptOwner == nil {
+		return out
+	}
+	// 按规定不加（previous_response_id、已有提示词、客户端自带 instructions、input 不是
+	// 非空数组）时所有权照旧生效；判断不了（异常、扫描或定位失败）时所有权作废，按没配
+	// 这个分组重跑一遍，default 照常写 instructions，结果与没配时逐字节相同。
+	if injected, ok := rs.injectDeveloperPrompt(fields, body, out, developerPromptOwner); ok {
+		return injected
+	}
+	return rs.applyPayloadRuleGroups(fields, body, model, headers, identity, false)
+}
+
+// applyPayloadRuleGroups 依次应用 default → default_raw → override → override_raw →
+// append → filter。skipDefaultInstructions 为 true 时 default/default_raw 跳过
+// instructions 路径（developer_prompt 接管）。不改 body 本身，改写结果是新切片。
+func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity, skipDefaultInstructions bool) []byte {
+	out := body
 
 	applyMapRules := func(rules []PayloadRule, onlyIfMissing bool) {
 		for i := range rules {
@@ -677,9 +693,6 @@ func applyPayloadRulesToBodyWithOptions(fields *jsonbody.Fields, body []byte, mo
 				out = updated
 			}
 		}
-	}
-	if developerPromptOwner != nil {
-		out = rs.injectDeveloperPrompt(fields, body, out, developerPromptOwner)
 	}
 	return out
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
 	"github.com/gorilla/websocket"
+	"github.com/klauspost/compress/zstd"
 	"github.com/tidwall/gjson"
 )
 
@@ -69,9 +70,85 @@ func TestHandlerOutboundChainDeveloperPromptCodexUAEqualsBaseline(t *testing.T) 
 	checkHandlerOutboundChainDigests(t, got, order)
 }
 
+// chainDeveloperPromptCodexSignalCases 是带其它 Codex 信号、任何变体都不该加的用例：
+// metadata（client_metadata 带 Codex 键，还自带 instructions）和 input 里有
+// additional_tools 的两个。其余用例在每个 "rules" 变体里都该加。
+var chainDeveloperPromptCodexSignalCases = map[string]bool{
+	"responses-metadata":               true,
+	"responses-input-image-tools":      true,
+	"responses-input-image-tools-only": true,
+}
+
+// chainDeveloperPromptItem 是 chainDeveloperPromptText 预编码后的注入项字节。
+func chainDeveloperPromptItem(t *testing.T) string {
+	t.Helper()
+	var buf strings.Builder
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(chainDeveloperPromptText); err != nil {
+		t.Fatal(err)
+	}
+	return `{"type":"message","role":"developer","content":[{"type":"input_text","text":` + strings.TrimSuffix(buf.String(), "\n") + `}]}`
+}
+
+// chainCapturePayload 返回上游请求体（HTTP 的 zstd 先解压；WS 是帧本身）。
+func chainCapturePayload(t *testing.T, capture chainCapture) []byte {
+	t.Helper()
+	if capture.headers.Get("Content-Encoding") != "zstd" {
+		return capture.payload
+	}
+	decoder, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	decoded, err := decoder.DecodeAll(capture.payload, nil)
+	if err != nil {
+		t.Fatalf("decode %s payload: %v", capture.transport, err)
+	}
+	return decoded
+}
+
 func TestHandlerOutboundChainDeveloperPromptHit(t *testing.T) {
 	rules := chainRulesWithDeveloperPrompt(t, []string{"gpt-5.5*"}, map[string]any{"codex_user_agent_is_codex": false})
-	got, order := runHandlerOutboundChain(t, handlerOutboundChainRun{payloadRules: rules})
+	item := chainDeveloperPromptItem(t)
+	marker := chainDeveloperPromptText[:strings.Index(chainDeveloperPromptText, "\n")]
+	inspected := map[string]bool{}
+	// 逐个变体、逐个用例看出站请求本身：该加的每一步都在 input[0] 有且只有一条
+	// （带 previous_response_id 的续接步除外，它不加）；不该加的每一步都没有。
+	onCase := func(t *testing.T, key string, captures []chainCapture) {
+		if !strings.Contains(key, "/rules/") {
+			return
+		}
+		inspected[key] = true
+		name := key[strings.LastIndex(key, "/")+1:]
+		injectedSteps := 0
+		for i, capture := range captures {
+			payload := chainCapturePayload(t, capture)
+			count := strings.Count(string(payload), marker)
+			if chainDeveloperPromptCodexSignalCases[name] {
+				if count != 0 {
+					t.Errorf("%s step %d: Codex-signal case must not carry the prompt", key, i)
+				}
+				continue
+			}
+			if strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String()) != "" {
+				if count != 0 {
+					t.Errorf("%s step %d: continuation step with previous_response_id must not carry the prompt", key, i)
+				}
+				continue
+			}
+			if count != 1 || gjson.GetBytes(payload, "input.0").Raw != item {
+				t.Errorf("%s step %d: want exactly one injected item at input[0], got count=%d input[0]=%.200s", key, i, count, gjson.GetBytes(payload, "input.0").Raw)
+				continue
+			}
+			injectedSteps++
+		}
+		if !chainDeveloperPromptCodexSignalCases[name] && injectedSteps == 0 {
+			t.Errorf("%s: no step carried the developer prompt", key)
+		}
+	}
+	got, order := runHandlerOutboundChain(t, handlerOutboundChainRun{payloadRules: rules, onCase: onCase})
 	if os.Getenv("DEVELOPER_PROMPT_BASELINE_PRINT") != "" {
 		var b strings.Builder
 		for _, key := range order {
@@ -82,13 +159,17 @@ func TestHandlerOutboundChainDeveloperPromptHit(t *testing.T) {
 		t.Logf("digests:\n%s", b.String())
 		return
 	}
-	changed := map[string]bool{}
+	rulesKeys := 0
 	for _, key := range order {
 		if !strings.Contains(key, "/rules/") {
 			if got[key] != outboundChainBaselineDigests[key] {
 				t.Errorf("%s: digest %s, baseline %s", key, got[key], outboundChainBaselineDigests[key])
 			}
 			continue
+		}
+		rulesKeys++
+		if !inspected[key] {
+			t.Errorf("%s: outbound requests were not inspected", key)
 		}
 		want, ok := chainDeveloperPromptHitDigests[key]
 		if !ok {
@@ -98,21 +179,18 @@ func TestHandlerOutboundChainDeveloperPromptHit(t *testing.T) {
 		if got[key] != want {
 			t.Errorf("%s: outbound request changed: digest %s, recorded %s", key, got[key], want)
 		}
-		if want != outboundChainBaselineDigests[key] {
-			changed[key[strings.LastIndex(key, "/")+1:]] = true
+		// 逐个变体对照现有摘要：该加的用例摘要都变了，不该加的都没变。
+		name := key[strings.LastIndex(key, "/")+1:]
+		changed := got[key] != outboundChainBaselineDigests[key]
+		if chainDeveloperPromptCodexSignalCases[name] && changed {
+			t.Errorf("%s: Codex-signal case must equal the baseline digest", key)
+		}
+		if !chainDeveloperPromptCodexSignalCases[name] && !changed {
+			t.Errorf("%s: expected the developer prompt to change the outbound request", key)
 		}
 	}
-	// 带其它 Codex 信号的用例不加：metadata（client_metadata 带 Codex 键）、
-	// input 里有 additional_tools 的两个用例；metadata 还自带 instructions。
-	for _, name := range []string{"responses-metadata", "responses-input-image-tools", "responses-input-image-tools-only"} {
-		if changed[name] {
-			t.Errorf("%s: Codex-signal case must not change", name)
-		}
-	}
-	for _, name := range []string{"responses-plain", "responses-large-nonstream", "chat-plain", "responses-continuation"} {
-		if !changed[name] {
-			t.Errorf("%s: expected the developer prompt to be added", name)
-		}
+	if rulesKeys != len(chainDeveloperPromptHitDigests) {
+		t.Errorf("rules variant cases = %d, recorded %d", rulesKeys, len(chainDeveloperPromptHitDigests))
 	}
 }
 

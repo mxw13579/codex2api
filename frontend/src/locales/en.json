@@ -7396,6 +7396,8 @@
     "devPromptSkipClientHint": "On by default. When off, the prompt is added whenever the request has no Codex prompt.",
     "devPromptCodexUALabel": "Treat the official Codex UA as a Codex request",
     "devPromptCodexUAHint": "On by default. When on, requests whose User-Agent / Originator match the strict official list count as Codex requests and are left alone.",
+    "devPromptGateHint": "This group's match conditions (match, not_match, exist, not_exist, …) are evaluated on the request as it enters the rule engine, not on the request after other groups have rewritten it.",
+    "devPromptNewlineHint": "Editing the prompt in visual mode normalizes line breaks to LF; whenever the prompt bytes change, the upstream cache of in-flight conversations is invalidated once.",
     "chipModels": "models",
     "chipAllModels": "all models",
     "chipHeader": "header",
@@ -7459,7 +7461,7 @@
         "append": "Concatenate onto string fields (e.g. append text to instructions).",
         "filter": "Remove the listed field paths.",
         "raw": "Raw variants parse the value as JSON before writing—useful for nested objects.",
-        "developerPrompt": "Inserts a developer prompt at the start of input for non-Codex requests only; requests from the official Codex client, requests that already carry a Codex prompt, and turns with previous_response_id are skipped. When it applies, \"Set when missing\" rules no longer write instructions for that request. Delete this group before rolling back to an older version, or the older version will ignore the whole rule set.",
+        "developerPrompt": "Inserts a developer prompt at the start of input for non-Codex requests only; requests from the official Codex client, requests that already carry a Codex prompt, and turns with previous_response_id are skipped. When it applies, \"Set when missing\" rules no longer write instructions for that request. Delete this group before rolling back to an older version, or the older version will ignore the whole rule set. Match conditions are evaluated on the request as it enters the rule engine, not after other groups have rewritten it. Editing the prompt in visual mode normalizes line breaks to LF; whenever the prompt bytes change, the cache of in-flight conversations is invalidated once.",
         "callout": "Overriding instructions replaces the official Codex CLI system prompt and may affect tool calling. It also invalidates upstream prompt cache—keep rule text stable."
       },
       "gates": {

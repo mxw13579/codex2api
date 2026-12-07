@@ -139,8 +139,8 @@ export function readDeveloperPromptParams(params: Record<string, unknown> | stri
 
 /**
  * 把表单字段写回 params。以原 params 为底，表单没展示的键原样保留；
- * detect_prefixes 为空时不写（后端取 text 首行）；开关为开且原来没写时不写，
- * 为关或原来就写了时显式写出。
+ * detect_prefixes 原样写出（不去首尾空白、不去重，后端会逐个 TrimSpace 再校验），
+ * 为空时不写（后端取 text 首行）；开关为开且原来没写时不写，为关或原来就写了时显式写出。
  */
 export function writeDeveloperPromptParams(
   original: Record<string, unknown> | string[],
@@ -148,7 +148,7 @@ export function writeDeveloperPromptParams(
 ): Record<string, unknown> {
   const base = Array.isArray(original) ? {} : original
   const out: Record<string, unknown> = { ...base, text: fields.text }
-  const prefixes = fields.detectPrefixes.map((prefix) => prefix.trim()).filter(Boolean)
+  const prefixes = [...fields.detectPrefixes]
   if (prefixes.length > 0) out.detect_prefixes = prefixes
   else delete out.detect_prefixes
   const writeSwitch = (key: string, value: boolean) => {

@@ -179,6 +179,9 @@ type handlerOutboundChainRun struct {
 	// payloadRules, if set, replaces chainPayloadRules in the "rules"
 	// variants ("no-rules" variants are unchanged).
 	payloadRules string
+	// onCase, if set, sees every case's upstream requests right after its
+	// digest is taken.
+	onCase func(t *testing.T, key string, captures []chainCapture)
 }
 
 // runHandlerOutboundChain sends every chain case for every variant and
@@ -358,6 +361,9 @@ func runHandlerOutboundChain(t *testing.T, run handlerOutboundChainRun) (map[str
 			}
 			got[key] = chainDigest(all)
 			order = append(order, key)
+			if run.onCase != nil {
+				run.onCase(t, key, all)
+			}
 			if dir := os.Getenv("OUTBOUND_BASELINE_DUMP"); dir != "" {
 				dumpChainCaptures(t, dir, key, all)
 			}
