@@ -76,6 +76,8 @@ type Handler struct {
 	// without changing process-wide limits or TMPDIR.
 	// continuousRetryReplayFactory 在测试中注入有界回放失败，不修改进程级限制或 TMPDIR。
 	continuousRetryReplayFactory func() *continuousRetryReplay
+	// unsupportedNoneEfforts 记住上游近期拒绝 reasoning.effort=none 的模型（见 unsupported_none_effort.go）。
+	unsupportedNoneEfforts unsupportedNoneEffortMemo
 }
 
 const (
@@ -1665,7 +1667,12 @@ func (h *Handler) hasAnyKeysWithError() (bool, error) {
 
 // logUsage 记录请求日志（非阻塞，写入内存缓冲由后台批量 flush）
 func (h *Handler) logUsage(input *database.UsageLogInput) {
-	if h.db == nil || input == nil {
+	if input == nil {
+		return
+	}
+	// 不依赖 db：未接数据库或 usage log 关闭时也要记住上游对 none 的拒绝。
+	h.rememberUnsupportedNoneEffort(input)
+	if h.db == nil {
 		return
 	}
 	// Grok usage belongs to the credential generation that actually dispatched
@@ -4424,6 +4431,10 @@ func (h *Handler) Responses(c *gin.Context) {
 	effectiveModel := effectiveRequestModel(codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
+		return
+	}
+	// 上游近期拒绝过该模型的 reasoning.effort=none：选号与 SSE 保活之前直接回 400。
+	if h.rejectKnownUnsupportedNoneEffort(c, logModel, reasoningEffort, effectiveModel, codexBody) {
 		return
 	}
 	releaseAPIKeyConcurrency, ok := h.acquireAPIKeyConcurrency(c)
@@ -8134,6 +8145,10 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	effectiveModel := effectiveRequestModel(codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
+		return
+	}
+	// 上游近期拒绝过该模型的 reasoning.effort=none：选号与 SSE 保活之前直接回 400。
+	if h.rejectKnownUnsupportedNoneEffort(c, logModel, reasoningEffort, effectiveModel, codexBody) {
 		return
 	}
 	releaseAPIKeyConcurrency, ok := h.acquireAPIKeyConcurrency(c)
