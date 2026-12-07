@@ -117,6 +117,9 @@ type outboundBaselineRun struct {
 	// are done; take returns the one upstream request the last downstream
 	// request caused.
 	afterCases func(t *testing.T, server *httptest.Server, take func(*testing.T) outboundCapture)
+	// payloadRules, if set, replaces outboundBaselinePayloadRules in the
+	// "rules" variant (the "no-rules" variant is unchanged).
+	payloadRules string
 }
 
 // runOutboundRequestBaseline sends every baseline case over HTTP and over a
@@ -182,10 +185,14 @@ func runOutboundRequestBaseline(t *testing.T, run outboundBaselineRun) (map[stri
 		"Version":    {"0.160.0"},
 	}
 
+	rulesVariant := outboundBaselinePayloadRules
+	if run.payloadRules != "" {
+		rulesVariant = run.payloadRules
+	}
 	got := map[string]string{}
 	var order []string
 	for _, accountName := range []string{"plain", "single-machine"} {
-		for _, rules := range []string{"", outboundBaselinePayloadRules} {
+		for _, rules := range []string{"", rulesVariant} {
 			if err := SetPayloadRulesJSON(rules); err != nil {
 				t.Fatal(err)
 			}

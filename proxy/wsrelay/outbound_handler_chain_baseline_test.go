@@ -176,6 +176,9 @@ type handlerOutboundChainRun struct {
 	// are done; drain returns and forgets the upstream requests seen since
 	// the last drain.
 	afterCases func(t *testing.T, server *httptest.Server, drain func() []chainCapture)
+	// payloadRules, if set, replaces chainPayloadRules in the "rules"
+	// variants ("no-rules" variants are unchanged).
+	payloadRules string
 }
 
 // runHandlerOutboundChain sends every chain case for every variant and
@@ -304,6 +307,9 @@ func runHandlerOutboundChain(t *testing.T, run handlerOutboundChainRun) (map[str
 		rules := ""
 		if v.rules == "rules" {
 			rules = chainPayloadRules
+			if run.payloadRules != "" {
+				rules = run.payloadRules
+			}
 		}
 		if err := proxy.SetPayloadRulesJSON(rules); err != nil {
 			t.Fatal(err)
