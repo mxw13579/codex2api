@@ -686,6 +686,11 @@ func (h *Handler) Messages(c *gin.Context) {
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
 	}
+	reasoningEffort := extractReasoningEffort(routingBody)
+	// 上游近期拒绝过该模型的 reasoning.effort=none：选号与流保活之前直接回 400。
+	if h.rejectKnownUnsupportedNoneEffortAnthropic(c, model, reasoningEffort, effectiveModel, routingBody) {
+		return
+	}
 	releaseAPIKeyConcurrency, ok := h.acquireAPIKeyConcurrency(c)
 	if !ok {
 		return
@@ -736,7 +741,6 @@ func (h *Handler) Messages(c *gin.Context) {
 	defer stopRetryKeepalive()
 	h.activateAnthropicMessagesKeepalive(c.Request.Context(), nil, isStream)
 
-	reasoningEffort := extractReasoningEffort(routingBody)
 	serviceTier := extractServiceTier(routingBody)
 	ruleIdentity := h.payloadRuleIdentity(c)
 	// 会话属于入站 Messages 协议，与选中的上游渠道无关。

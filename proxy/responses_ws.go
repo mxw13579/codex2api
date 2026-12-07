@@ -503,6 +503,13 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(closeCode, apiErr.Message, apiErr)
 	}
+	// 上游近期拒绝过该模型的 reasoning.effort=none：选号之前按上游直接回 400 的
+	// 现有写法返回错误帧并关闭。
+	if noneErr := h.knownUnsupportedNoneEffortWSError(c, logModel, reasoningEffort, effectiveModel, codexBody); noneErr != nil {
+		clientErr := responsesWSClientUpstreamAPIError(noneErr, CurrentRuntimeSettings().CodexWSHideErrors)
+		_ = writeResponsesWSErrorForContext(c, conn, clientErr)
+		return newResponsesWSCloseError(websocket.CloseTryAgainLater, clientErr.Message, noneErr)
+	}
 	// Only a request that passed payload, prompt-policy and API-key admission may
 	// replace the active owner. Claim before concurrency/account acquisition so
 	// the old request can release those leases for the new one.
