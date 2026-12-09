@@ -55,7 +55,10 @@ type banCaptureWSOutbound struct {
 	url     string
 	headers http.Header
 	// body references the executor's final response.create frame (not a
-	// copy); see RecordCodexWebsocketOutboundCapture.
+	// copy); see RecordCodexWebsocketOutboundCapture. This state hangs on the
+	// request ctx, which outlives the attempt (the WS read-stream goroutines
+	// hold it until the stream ends), so observeUpstreamWSBanCapture clears
+	// body and headers once it has handed them to the record.
 	body []byte
 }
 
@@ -125,7 +128,10 @@ func withBanCaptureWSState(ctx context.Context) (context.Context, *banCaptureWSO
 // returns a private bytes.Clone); every later rewrite goes through
 // sjson/jsonbody on that private slice; after this call it is only read (gjson
 // lookups and gorilla's client WriteMessage, which copies into its own masked
-// write buffer), and it is not stored anywhere once the executor returns.
+// write buffer), and the executor keeps no reference to it once it returns.
+// Here it is kept in the WS state on ctx until observeUpstreamWSBanCapture
+// hands it to the record and clears that state; from then on the queued
+// record holds it until the background worker has written it.
 func RecordCodexWebsocketOutboundCapture(ctx context.Context, wsURL string, headers http.Header, wsBody []byte) {
 	if ctx == nil {
 		return
@@ -220,11 +226,15 @@ func observeUpstreamWSBanCapture(
 	var outHeaders http.Header
 	var outBody []byte
 	if wsState != nil {
-		wsState.mu.RLock()
+		// Take the captured headers and frame out of the state: it hangs on the
+		// request ctx, which outlives this attempt, and from here on the record
+		// below holds the frame.
+		wsState.mu.Lock()
 		outURL = wsState.url
 		outHeaders = wsState.headers
 		outBody = wsState.body
-		wsState.mu.RUnlock()
+		wsState.body, wsState.headers = nil, nil
+		wsState.mu.Unlock()
 	}
 	if outHeaders == nil {
 		outHeaders = fallbackHeaders
