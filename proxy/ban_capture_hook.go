@@ -57,8 +57,9 @@ type banCaptureWSOutbound struct {
 	// body references the executor's final response.create frame (not a
 	// copy); see RecordCodexWebsocketOutboundCapture. This state hangs on the
 	// request ctx, which outlives the attempt (the WS read-stream goroutines
-	// hold it until the stream ends), so observeUpstreamWSBanCapture clears
-	// body and headers once it has handed them to the record.
+	// hold it until the stream ends), so observeUpstreamWSBanCapture always
+	// clears body and headers: it hands them to the record, or drops them when
+	// capture was turned off mid-request.
 	body []byte
 }
 
@@ -130,8 +131,9 @@ func withBanCaptureWSState(ctx context.Context) (context.Context, *banCaptureWSO
 // lookups and gorilla's client WriteMessage, which copies into its own masked
 // write buffer), and the executor keeps no reference to it once it returns.
 // Here it is kept in the WS state on ctx until observeUpstreamWSBanCapture
-// hands it to the record and clears that state; from then on the queued
-// record holds it until the background worker has written it.
+// clears that state, handing it to the record (or dropping it when capture
+// was turned off meanwhile); from then on the queued record holds it until
+// the background worker has written it.
 func RecordCodexWebsocketOutboundCapture(ctx context.Context, wsURL string, headers http.Header, wsBody []byte) {
 	if ctx == nil {
 		return
@@ -218,23 +220,25 @@ func observeUpstreamWSBanCapture(
 	reqErr error,
 	duration time.Duration,
 ) {
-	mgr := GetBanCaptureManager()
-	if mgr == nil || !mgr.Enabled() || account == nil {
-		return
-	}
 	var outURL string
 	var outHeaders http.Header
 	var outBody []byte
 	if wsState != nil {
 		// Take the captured headers and frame out of the state: it hangs on the
 		// request ctx, which outlives this attempt, and from here on the record
-		// below holds the frame.
+		// below holds the frame. This runs before the capture checks so the
+		// state is also cleared when capture was turned off mid-request (the
+		// taken values are then dropped).
 		wsState.mu.Lock()
 		outURL = wsState.url
 		outHeaders = wsState.headers
 		outBody = wsState.body
 		wsState.body, wsState.headers = nil, nil
 		wsState.mu.Unlock()
+	}
+	mgr := GetBanCaptureManager()
+	if mgr == nil || !mgr.Enabled() || account == nil {
+		return
 	}
 	if outHeaders == nil {
 		outHeaders = fallbackHeaders

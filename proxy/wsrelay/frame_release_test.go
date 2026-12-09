@@ -20,6 +20,9 @@ import (
 // 端到端：开着封号抓包、经真实 proxy.ExecuteRequest + WS 执行器发一个大请求，
 // 在"上游挂住不回包"和"连接回池之后"两个时点量存活堆。帧体交给抓包记录、记录写完
 // 之后，请求 ctx（读流协程和池化连接的握手响应都曾留住它）不能再留住帧体。
+// 这个测试守的是 observeUpstreamWSBanCapture 交出帧体后清空 ctx 上的抓包状态；池化
+// 连接不再留住拨号 ctx 另由 TestPooledConnectionDoesNotRetainDialContext 和
+// TestPooledConnectionReleasesRequestContextOverTLSAndProxies 守着（见下面回池后的检查点）。
 func TestWebsocketFrameNotRetainedAfterCaptureHandoff(t *testing.T) {
 	t.Setenv("CODEX_WS_STATELESS_ONESHOT", "false")
 	t.Setenv("CODEX_SESSION_HEADER_MODE", "native")
@@ -38,6 +41,10 @@ func TestWebsocketFrameNotRetainedAfterCaptureHandoff(t *testing.T) {
 
 	received := make(chan int, 1)
 	release := make(chan struct{}, 1)
+	// 假上游每收完一帧就挂在 release 上等放行。测试在两次放行之间失败时也要让它退出：
+	// 测试结束后在这里关掉 release（只在这里关一次；往里送令牌的 finishTurn 只在测试
+	// 函数里调用，测试结束后不会再送）。
+	t.Cleanup(func() { close(release) })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !websocket.IsWebSocketUpgrade(r) {
 			http.Error(w, "websocket only", http.StatusBadRequest)
@@ -174,5 +181,8 @@ func TestWebsocketFrameNotRetainedAfterCaptureHandoff(t *testing.T) {
 	requireLiveGrowthBelow("upstream holding the response", base)
 	finishTurn(resp, 2)
 	resp = nil
+	// 回池之后：只要"清空 ctx 上的抓包状态"和"池化连接不留拨号 ctx"有一处在，这里就会
+	// 通过。所以它不守后一处（后一处回退了这里照样通过）；前一处回退时，是上面挂住时的
+	// 检查点先失败。
 	requireLiveGrowthBelow("connection back in the pool", base)
 }
