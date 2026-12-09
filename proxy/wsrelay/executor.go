@@ -386,9 +386,9 @@ func (e *Executor) prepareWebsocketBody(body []byte, sessionID string) []byte {
 //     仍是调用方的切片，末尾克隆一次再返回。
 //
 // 末尾这次克隆不能删：ExecuteRequestViaWebsocket 把最终帧体交给
-// proxy.RecordCodexWebsocketOutboundCapture，封号抓包按引用持有它、由后台协程在请求
-// 结束后才读取，前提是帧体私有、之后没人会改写。调用方的请求体（可能就是 raw_body
-// 或下游 WS 帧）不满足这个前提。
+// proxy.RecordCodexWebsocketOutboundCapture，封号抓包按引用持有它、由后台协程异步
+// 读取（不等请求结束，也可能晚于请求结束），前提是帧体私有、之后没人会改写。调用方的
+// 请求体（可能就是 raw_body 或下游 WS 帧）不满足这个前提。
 func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte, sessionID string) []byte {
 	if len(body) == 0 {
 		return nil

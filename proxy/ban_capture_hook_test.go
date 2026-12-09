@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/bancapture"
@@ -547,6 +548,116 @@ func TestBanCaptureWebsocketRecordUsesCapturedHandshakeAndFrame(t *testing.T) {
 	// Ingress body was not captured: the inbound side falls back to rawBody.
 	if rec.Inbound.Body != string(rawBody) || rec.SessionID != "sess-ws" || rec.Model != "gpt-5-codex" {
 		t.Fatalf("inbound=%q session=%q model=%q", rec.Inbound.Body, rec.SessionID, rec.Model)
+	}
+}
+
+// The WS state hangs on the request ctx, which outlives the attempt (the
+// read-stream goroutines and a pooled connection's handshake response hold
+// it). Once observeUpstreamWSBanCapture has handed the frame to the record,
+// that state must no longer pin the frame, and the stored record must still
+// carry the whole frame.
+func TestBanCaptureWebsocketStateReleasesFrameAfterObserve(t *testing.T) {
+	mgr := installBanCaptureTestManager(t, bancapture.DefaultSettings())
+	if armed := mgr.Arm(10, "ws_frame_release"); !armed.Active {
+		t.Fatalf("arm failed")
+	}
+	frame := syntheticBanCaptureBody(8<<20, 21)
+	want := bytes.Clone(frame)
+	frameRef := weak.Make(&frame[0])
+	handshake := http.Header{
+		"User-Agent": {"codex_cli_rs/0.118.0 (ws synthetic)"},
+		"Session_id": {"sess-ws-release"},
+	}
+	c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"codex_cli_rs/0.118.0 (synthetic)"}}, nil)
+	ctx := c.Request.Context()
+	wsCtx, wsState := withBanCaptureWSState(ctx)
+	RecordCodexWebsocketOutboundCapture(wsCtx, "wss://upstream.example.invalid/backend-api/codex/responses", handshake, frame)
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: http.NoBody}
+	observeUpstreamWSBanCapture(ctx, banCaptureTestAccount(803), wsState, "sess-ws-release", "", http.Header{"User-Agent": {"fallback"}}, []byte(`{"model":"gpt-5-codex"}`), resp, nil, time.Millisecond)
+
+	frame = nil
+	mgr.Flush()
+	runtime.GC()
+	runtime.GC()
+	// The request ctx (and the WS state on it) is still held at this point.
+	runtime.KeepAlive(wsCtx)
+	if frameRef.Value() != nil {
+		t.Error("the WS state on the request ctx still pins the response.create frame after it was handed to the record")
+	}
+	wsState.mu.RLock()
+	stateBody, stateHeaders := wsState.body, wsState.headers
+	wsState.mu.RUnlock()
+	if stateBody != nil || stateHeaders != nil {
+		t.Errorf("WS state still holds body (%d bytes) / headers (%d) after observe", len(stateBody), len(stateHeaders))
+	}
+
+	lines := banCaptureArchiveLines(t, mgr, bancapture.ArchiveKindConditional)
+	if len(lines) != 1 {
+		t.Fatalf("archived lines = %d, want 1", len(lines))
+	}
+	rec := decodeBanCaptureLine(t, lines[0])
+	if rec.Outbound.Body != string(want) || rec.Outbound.BodyBytes != len(want) || rec.Outbound.BodyTruncated {
+		t.Fatalf("stored outbound body = %d bytes (BodyBytes %d, truncated %v), want the whole %d-byte frame",
+			len(rec.Outbound.Body), rec.Outbound.BodyBytes, rec.Outbound.BodyTruncated, len(want))
+	}
+	if got := banCaptureHeaderValues(rec.Outbound.Headers, "Session_id"); len(got) != 1 || got[0] != "sess-ws-release" {
+		t.Fatalf("stored handshake header Session_id = %v", got)
+	}
+}
+
+// Capture can be turned off (or the manager swapped out) after the WS state
+// was attached and filled. observe then records nothing, but it must still
+// clear the state on the request ctx so the ctx no longer pins the frame.
+func TestBanCaptureWebsocketStateReleasedWhenObserveSkipsRecord(t *testing.T) {
+	cases := []struct {
+		name    string
+		turnOff func(t *testing.T, mgr *bancapture.Manager)
+		account *auth.Account
+	}{
+		{name: "capture_disabled", account: banCaptureTestAccount(804), turnOff: func(t *testing.T, mgr *bancapture.Manager) {
+			settings := mgr.Settings()
+			settings.Enabled = false
+			if mgr.UpdateSettings(settings).Enabled || mgr.Enabled() {
+				t.Fatal("capture still enabled")
+			}
+		}},
+		{name: "manager_removed", account: banCaptureTestAccount(805), turnOff: func(*testing.T, *bancapture.Manager) {
+			SetBanCaptureManager(nil)
+		}},
+		{name: "no_account", turnOff: func(*testing.T, *bancapture.Manager) {}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := installBanCaptureTestManager(t, bancapture.DefaultSettings())
+			frame := syntheticBanCaptureBody(1<<20, 22)
+			frameRef := weak.Make(&frame[0])
+			c := newBanCaptureIngressContext(t, http.Header{"User-Agent": {"codex_cli_rs/0.118.0 (synthetic)"}}, nil)
+			ctx := c.Request.Context()
+			wsCtx, wsState := withBanCaptureWSState(ctx)
+			if wsState == nil {
+				t.Fatal("WS capture state was not attached while capture is enabled")
+			}
+			RecordCodexWebsocketOutboundCapture(wsCtx, "wss://upstream.example.invalid/backend-api/codex/responses", http.Header{"Session_id": {"sess-ws-off"}}, frame)
+			tc.turnOff(t, mgr)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}
+			observeUpstreamWSBanCapture(ctx, tc.account, wsState, "sess-ws-off", "", http.Header{}, []byte(`{"model":"gpt-5-codex"}`), resp, nil, time.Millisecond)
+
+			frame = nil
+			mgr.Flush()
+			runtime.GC()
+			runtime.GC()
+			// The request ctx (and the WS state on it) is still held at this point.
+			runtime.KeepAlive(wsCtx)
+			if frameRef.Value() != nil {
+				t.Error("the WS state on the request ctx still pins the frame after observe skipped the record")
+			}
+			wsState.mu.RLock()
+			stateBody, stateHeaders := wsState.body, wsState.headers
+			wsState.mu.RUnlock()
+			if stateBody != nil || stateHeaders != nil {
+				t.Errorf("WS state still holds body (%d bytes) / headers (%d) after observe", len(stateBody), len(stateHeaders))
+			}
+		})
 	}
 }
 
