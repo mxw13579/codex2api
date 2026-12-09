@@ -6,11 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/codex2api/auth"
 	"github.com/gorilla/websocket"
@@ -140,6 +142,105 @@ func TestResponseBindingsReleasedAfterRealDownstreamCancellation(t *testing.T) {
 		t.Fatalf("late completion recreated %d stale bindings", n)
 	}
 	requireNoAcquisitionLocks(t, manager)
+}
+
+type dialContextProbeKey struct{}
+
+// requireWeakCleared collects garbage until ref is cleared. The goroutines of
+// a finished turn may still be exiting, so it retries briefly before failing.
+func requireWeakCleared[T any](t *testing.T, label string, ref weak.Pointer[T]) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		runtime.GC()
+		runtime.GC()
+		if ref.Value() == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is still reachable after GC", label)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// gorilla stores the dial ctx on the handshake response's Request, and the
+// pooled connection keeps that response for its whole pooled life. Neither may
+// keep the dialing request's ctx (and what hangs on it) reachable once the
+// turn is over; the handshake status and headers stay as received.
+func TestPooledConnectionDoesNotRetainDialContext(t *testing.T) {
+	manager := NewManager()
+	defer manager.Stop()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"X-Handshake-Probe": {"kept"}})
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-dial-ctx"}}`)); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	account := &auth.Account{DBID: 679, DynamicConcurrencyLimit: 2}
+	wsURL := "ws" + strings.TrimPrefix(upstream.URL, "http")
+	const sessionKey = "session-dial-ctx"
+
+	// One full turn on a ctx carrying a 4 MiB payload; nothing of it is kept
+	// outside this function except the pooled connection.
+	wc, payloadRef := func() (*WsConnection, weak.Pointer[byte]) {
+		payload := make([]byte, 4<<20)
+		ref := weak.Make(&payload[0])
+		ctx := context.WithValue(context.Background(), dialContextProbeKey{}, payload)
+		conn, pending, err := manager.AcquireConnection(ctx, account, wsURL, sessionKey, http.Header{}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn.HTTPResponse() == nil || conn.HTTPResponse().Request == nil {
+			t.Fatal("dialed connection lost its handshake response request")
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create"}`)); err != nil {
+			t.Fatal(err)
+		}
+		turn := &WsResponse{conn: conn, pendingReq: pending, sessionID: sessionKey, manager: manager, apiKey: "test-key"}
+		httpResp := websocketResponseToHTTP(ctx, turn, http.StatusOK, nil)
+		body, err := io.ReadAll(httpResp.Body)
+		_ = httpResp.Body.Close()
+		if err != nil || !strings.Contains(string(body), "resp-dial-ctx") {
+			t.Fatalf("turn response = %q, err = %v", body, err)
+		}
+		return conn, ref
+	}()
+	requireMemoryLifecycleCondition(t, "turn released", func() bool { return wc.session.PendingCount() == 0 })
+	if !wc.IsConnected() || manager.ConnectionCount() != 1 {
+		t.Fatalf("connection must stay pooled after the turn (connected=%v, pooled=%d)", wc.IsConnected(), manager.ConnectionCount())
+	}
+
+	requireWeakCleared(t, "the dialing request's ctx payload", payloadRef)
+	handshake := wc.HTTPResponse()
+	if handshake == nil || handshake.Request == nil {
+		t.Fatal("pooled connection lost its handshake response request")
+	}
+	if got := handshake.Request.Context().Value(dialContextProbeKey{}); got != nil {
+		t.Fatal("pooled handshake response still carries the dialing request's ctx")
+	}
+	if handshake.StatusCode != http.StatusSwitchingProtocols ||
+		handshake.Header.Get("X-Handshake-Probe") != "kept" ||
+		!strings.EqualFold(handshake.Header.Get("Upgrade"), "websocket") ||
+		handshake.Header.Get("Sec-Websocket-Accept") == "" {
+		t.Fatalf("handshake response changed: status=%d header=%v", handshake.StatusCode, handshake.Header)
+	}
+
+	again, pending, err := manager.AcquireConnection(context.Background(), account, wsURL, sessionKey, http.Header{}, "")
+	if err != nil || again != wc {
+		t.Fatalf("pooled connection was not reused: %v", err)
+	}
+	again.session.RemovePendingRequest(pending.RequestID)
 }
 
 func TestResponseBindingCleanupPreservesLiveConnection(t *testing.T) {

@@ -43,6 +43,12 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 		return nil, formatDialHandshakeError(err, resp)
 	}
 	logCompressionNegotiation(resp, input.account.ID())
+	// gorilla 把拨号用的 ctx 挂在握手响应的 Request 上，连接在池里多久就留着这个响应
+	// 多久。拨号已经结束，换成不带值的 ctx，池化连接就不再留住发起拨号那个请求的整条
+	// ctx 和挂在上面的请求级状态；握手状态码和响应头不变，也没有地方再读这个 ctx。
+	if resp != nil && resp.Request != nil {
+		resp.Request = resp.Request.WithContext(context.Background())
+	}
 	wc = m.wrapDialedConnection(dialedConnection{conn: conn, response: resp, session: session, poolKey: poolKey, request: input})
 	wc.cookieTrace = cookieTrace
 	input.capacity.attach(wc)
