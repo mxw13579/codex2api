@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codex2api/cache"
@@ -21,6 +22,97 @@ import (
 
 const promptRiskNamespace = "prompt-filter-risk"
 const promptSidecarCacheNamespace = "prompt-filter-sidecar-cache"
+
+var promptSidecarHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        512,
+		MaxIdleConnsPerHost: 256,
+		MaxConnsPerHost:     256,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+type sidecarLaneLimiter struct {
+	mu              sync.Mutex
+	inFlightTotal   int
+	inFlightGeneral int
+}
+
+var promptSidecarLaneLimiters sync.Map
+
+func acquireSidecarSlot(baseURL string, maxConcurrent int, trustedCoding bool) (func(), bool) {
+	if maxConcurrent <= 0 {
+		return func() {}, true
+	}
+	limiterKey := fmt.Sprintf("sidecar:%s:%d", baseURL, maxConcurrent)
+	value, _ := promptSidecarLaneLimiters.LoadOrStore(limiterKey, &sidecarLaneLimiter{})
+	limiter := value.(*sidecarLaneLimiter)
+	reservedCoding := 0
+	if maxConcurrent >= 8 {
+		reservedCoding = maxConcurrent / 4
+	}
+	generalLimit := maxConcurrent - reservedCoding
+	limiter.mu.Lock()
+	if limiter.inFlightTotal >= maxConcurrent || (!trustedCoding && limiter.inFlightGeneral >= generalLimit) {
+		limiter.mu.Unlock()
+		return func() {}, false
+	}
+	limiter.inFlightTotal++
+	if !trustedCoding {
+		limiter.inFlightGeneral++
+	}
+	limiter.mu.Unlock()
+	var released sync.Once
+	return func() {
+		released.Do(func() {
+			limiter.mu.Lock()
+			limiter.inFlightTotal--
+			if !trustedCoding {
+				limiter.inFlightGeneral--
+			}
+			limiter.mu.Unlock()
+		})
+	}, true
+}
+
+func sidecarEffectiveFailClosed(sc promptfilter.SidecarConfig, cleanRequest bool, structure *promptfilter.EnvelopeStructure) bool {
+	if !strings.EqualFold(strings.TrimSpace(sc.Mode), promptfilter.GuardModeEnforce) || !sc.FailClosed {
+		return false
+	}
+	if structure != nil && structure.HasCodingTools {
+		return false
+	}
+	if !cleanRequest {
+		return true
+	}
+	return structure != nil && (structure.HasImage || structure.HasAssistantPrefill)
+}
+
+func sidecarCacheKeyFor(baseURL string, text string, systemText string, localScore int, structure *promptfilter.EnvelopeStructure) string {
+	hasImage := false
+	currentHasImage := false
+	hasCodingTools := false
+	hasToolHistory := false
+	isStream := false
+	multiTurn := false
+	if structure != nil {
+		hasImage = structure.HasImage
+		currentHasImage = structure.CurrentHasImage
+		hasCodingTools = structure.HasCodingTools
+		hasToolHistory = structure.HasToolHistory
+		isStream = structure.IsStream
+		multiTurn = structure.InputItemCount > 1
+	}
+	digest := sha256.New()
+	digest.Write([]byte(baseURL))
+	digest.Write([]byte("\x00v2\x00"))
+	digest.Write([]byte(fmt.Sprintf("%d:%t:%t:%t:%t:%t:%t\x00", localScore, hasImage, currentHasImage, hasCodingTools, hasToolHistory, isStream, multiTurn)))
+	digest.Write([]byte(systemText))
+	digest.Write([]byte{0})
+	digest.Write([]byte(text))
+	return hex.EncodeToString(digest.Sum(nil))
+}
 
 func acquirePromptRuntimeLease(ctx context.Context, runtimeCache cache.TokenCache, namespace, key string) (func(), bool) {
 	if runtimeCache == nil {
@@ -59,10 +151,12 @@ type promptRiskRecord struct {
 }
 
 type sidecarRequest struct {
-	Direction    string               `json:"direction"`
-	Text         string               `json:"text"`
-	LocalScore   int                  `json:"local_score"`
-	MatchedRules []promptfilter.Match `json:"matched_rules"`
+	Direction    string                          `json:"direction"`
+	Text         string                          `json:"text"`
+	SystemText   string                          `json:"system_text,omitempty"`
+	LocalScore   int                             `json:"local_score"`
+	MatchedRules []promptfilter.Match            `json:"matched_rules"`
+	Structure    *promptfilter.EnvelopeStructure `json:"structure,omitempty"`
 }
 
 type sidecarResponse struct {
@@ -82,19 +176,38 @@ func (h *Handler) applyAdvancedPromptProtection(c *gin.Context, text string, ver
 }
 
 func (h *Handler) applyPromptSemanticProtection(c *gin.Context, text string, verdict promptfilter.Verdict, cfg promptfilter.Config) promptfilter.Verdict {
-	if !cfg.Enabled || verdict.TerminalStrictHit {
+	return h.applyPromptSemanticProtectionWithEnvelope(c, text, "", nil, verdict, cfg, 0)
+}
+
+func (h *Handler) applyPromptSemanticProtectionWithEnvelope(c *gin.Context, text string, systemText string, envelope *promptfilter.RequestEnvelope, verdict promptfilter.Verdict, cfg promptfilter.Config, auditScore int) promptfilter.Verdict {
+	if !cfg.Enabled || (verdict.TerminalStrictHit && verdict.Action == promptfilter.ActionBlock) {
 		return verdict
 	}
 	cleanRequest := verdict.Action == promptfilter.ActionAllow
-	shouldCallSidecar := verdict.Score >= cfg.Advanced.Sidecar.MinScore
+	effectiveScore := max(verdict.Score, auditScore)
+	shouldCallSidecar := effectiveScore > 0 && effectiveScore >= cfg.Advanced.Sidecar.MinScore
 	if cfg.Advanced.Risk.Enabled && verdict.Score >= cfg.Advanced.Risk.ReviewThreshold {
 		shouldCallSidecar = true
 	}
+	sampleSeed := text
+	if strings.TrimSpace(sampleSeed) == "" {
+		sampleSeed = systemText
+	}
 	if cleanRequest && cfg.Advanced.Sidecar.ScanCleanEnabled {
-		shouldCallSidecar = deterministicPromptSample(text, cfg.Advanced.Sidecar.SamplePercent)
+		shouldCallSidecar = deterministicPromptSample(sampleSeed, cfg.Advanced.Sidecar.SamplePercent)
+	}
+	if !shouldCallSidecar && cfg.Advanced.Sidecar.Enabled {
+		if (envelope != nil && envelope.Structure.HasAssistantPrefill && strings.TrimSpace(text) != "") || strings.TrimSpace(systemText) != "" {
+			shouldCallSidecar = true
+		}
 	}
 	if cfg.Advanced.Sidecar.Enabled && shouldCallSidecar {
-		verdict = h.applyPromptSidecarWithState(promptGuardRequestContext(c), text, verdict, cfg, cleanRequest)
+		var structure *promptfilter.EnvelopeStructure
+		if envelope != nil {
+			st := envelope.Structure
+			structure = &st
+		}
+		verdict = h.applyPromptSidecarWithStructure(promptGuardRequestContext(c), text, systemText, structure, verdict, cfg, cleanRequest)
 	}
 	return verdict
 }
@@ -182,6 +295,9 @@ func (h *Handler) applyPromptRisk(c *gin.Context, verdict promptfilter.Verdict, 
 // source. Only confirmed, high-confidence current-prompt events are persisted;
 // generic keyword scores must not make later benign requests fail.
 func shouldAccumulatePromptRisk(verdict promptfilter.Verdict) bool {
+	if verdict.ReviewModel == "semantic-sidecar" && verdict.Action == promptfilter.ActionAllow {
+		return false
+	}
 	if verdict.Reviewed {
 		return verdict.ReviewFlagged
 	}
@@ -210,18 +326,34 @@ func applyPromptSidecar(ctx context.Context, text string, verdict promptfilter.V
 }
 
 func (h *Handler) applyPromptSidecarWithState(ctx context.Context, text string, verdict promptfilter.Verdict, cfg promptfilter.Config, cleanRequest bool) promptfilter.Verdict {
+	return h.applyPromptSidecarWithStructure(ctx, text, "", nil, verdict, cfg, cleanRequest)
+}
+
+func (h *Handler) applyPromptSidecarWithStructure(ctx context.Context, text string, systemText string, structure *promptfilter.EnvelopeStructure, verdict promptfilter.Verdict, cfg promptfilter.Config, cleanRequest bool) promptfilter.Verdict {
 	sc := promptfilter.NormalizeAdvancedConfig(cfg.Advanced).Sidecar
+	failClosed := sidecarEffectiveFailClosed(sc, cleanRequest, structure)
 	baseURL := strings.TrimSpace(sc.BaseURL)
 	if baseURL == "" {
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, fmt.Errorf("sidecar base URL is empty"))
+		return sidecarFailure(verdict, failClosed, fmt.Errorf("sidecar base URL is empty"))
 	}
 	text = boundedPromptText(text, sc.MaxTextLength)
-	if text == "" {
+	maxSystemLen := 4096
+	if sc.MaxTextLength > 0 && sc.MaxTextLength < maxSystemLen {
+		maxSystemLen = sc.MaxTextLength
+	}
+	systemText = boundedPromptText(systemText, maxSystemLen)
+	if text == "" && systemText == "" {
 		return verdict
 	}
-	payload, _ := json.Marshal(sidecarRequest{Direction: "input", Text: text, LocalScore: verdict.Score, MatchedRules: verdict.Matched})
-	cacheDigest := sha256.Sum256(append([]byte(baseURL+"\x00"), payload...))
-	cacheKey := hex.EncodeToString(cacheDigest[:])
+	payload, _ := json.Marshal(sidecarRequest{
+		Direction:    "input",
+		Text:         text,
+		SystemText:   systemText,
+		LocalScore:   verdict.Score,
+		MatchedRules: verdict.Matched,
+		Structure:    structure,
+	})
+	cacheKey := sidecarCacheKeyFor(baseURL, text, systemText, verdict.Score, structure)
 	if h != nil && h.cache != nil && sc.CacheTTLSeconds > 0 {
 		if raw, ok, err := h.cache.GetRuntime(ctx, promptSidecarCacheNamespace, cacheKey); err == nil && ok {
 			var cached sidecarResponse
@@ -232,11 +364,12 @@ func (h *Handler) applyPromptSidecarWithState(ctx context.Context, text string, 
 	}
 	breakerKey := hashRiskIdentity("sidecar\x00" + baseURL)
 	if h.promptExtensionBreakerOpen(ctx, breakerKey) {
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, fmt.Errorf("sidecar circuit breaker is open"))
+		return sidecarFailure(verdict, failClosed, fmt.Errorf("sidecar circuit breaker is open"))
 	}
-	release, acquired := acquirePromptExtensionSlot("sidecar:"+baseURL, sc.MaxConcurrent)
+	trustedCoding := structure != nil && structure.HasCodingTools
+	release, acquired := acquireSidecarSlot(baseURL, sc.MaxConcurrent, trustedCoding)
 	if !acquired {
-		return sidecarFailure(verdict, false, fmt.Errorf("sidecar capacity is exhausted"))
+		return sidecarFailure(verdict, failClosed, fmt.Errorf("sidecar capacity is exhausted"))
 	}
 	defer release()
 	endpoint := strings.TrimRight(baseURL, "/") + "/v1/guard/check"
@@ -244,35 +377,35 @@ func (h *Handler) applyPromptSidecarWithState(ctx context.Context, text string, 
 	defer cancel()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, err)
+		return sidecarFailure(verdict, failClosed, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(os.Getenv("PROMPT_FILTER_SIDECAR_API_KEY")); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := promptSidecarHTTPClient.Do(req)
 	if err != nil {
 		h.recordPromptExtensionFailure(ctx, breakerKey, sc.CircuitBreakerFailures, sc.CircuitBreakerSeconds)
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, err)
+		return sidecarFailure(verdict, failClosed, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		h.recordPromptExtensionFailure(ctx, breakerKey, sc.CircuitBreakerFailures, sc.CircuitBreakerSeconds)
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, fmt.Errorf("sidecar status %d", resp.StatusCode))
+		return sidecarFailure(verdict, failClosed, fmt.Errorf("sidecar status %d", resp.StatusCode))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024+1))
 	if err != nil {
 		h.recordPromptExtensionFailure(ctx, breakerKey, sc.CircuitBreakerFailures, sc.CircuitBreakerSeconds)
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, err)
+		return sidecarFailure(verdict, failClosed, err)
 	}
 	if len(body) > 64*1024 {
 		h.recordPromptExtensionFailure(ctx, breakerKey, sc.CircuitBreakerFailures, sc.CircuitBreakerSeconds)
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, fmt.Errorf("sidecar response exceeded 65536 bytes"))
+		return sidecarFailure(verdict, failClosed, fmt.Errorf("sidecar response exceeded 65536 bytes"))
 	}
 	var result sidecarResponse
 	if err := json.Unmarshal(body, &result); err != nil {
 		h.recordPromptExtensionFailure(ctx, breakerKey, sc.CircuitBreakerFailures, sc.CircuitBreakerSeconds)
-		return sidecarFailure(verdict, !cleanRequest && sc.FailClosed, err)
+		return sidecarFailure(verdict, failClosed, err)
 	}
 	result.Score = max(0, min(100, result.Score))
 	h.clearPromptExtensionFailure(ctx, breakerKey)
@@ -289,6 +422,7 @@ func applyPromptSidecarResponse(verdict promptfilter.Verdict, result sidecarResp
 	if result.Score > verdict.Score {
 		verdict.Score = result.Score
 	}
+	isFlagged := strings.EqualFold(result.Action, promptfilter.ActionBlock) || strings.EqualFold(result.Action, promptfilter.ActionWarn)
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case promptfilter.GuardModeEnforce:
 		if strings.EqualFold(result.Action, promptfilter.ActionBlock) {
@@ -297,9 +431,27 @@ func applyPromptSidecarResponse(verdict promptfilter.Verdict, result sidecarResp
 			verdict.Action = promptfilter.ActionWarn
 		}
 	case promptfilter.GuardModeWarn:
-		if (strings.EqualFold(result.Action, promptfilter.ActionBlock) || strings.EqualFold(result.Action, promptfilter.ActionWarn)) && verdict.Action == promptfilter.ActionAllow {
+		if isFlagged && verdict.Action == promptfilter.ActionAllow {
 			verdict.Action = promptfilter.ActionWarn
 		}
+	}
+	if isFlagged {
+		verdict.Reviewed = true
+		verdict.ReviewFlagged = true
+		if result.Confidence > 0 {
+			conf := result.Confidence
+			verdict.ReviewConfidence = &conf
+		}
+		reviewReason := strings.TrimSpace(result.Reason)
+		if len(result.Categories) > 0 {
+			catPrefix := "[categories: " + strings.Join(result.Categories, ",") + "]"
+			if reviewReason != "" {
+				reviewReason = catPrefix + " " + reviewReason
+			} else {
+				reviewReason = catPrefix
+			}
+		}
+		verdict.ReviewReason = reviewReason
 	}
 	if result.Reason != "" {
 		verdict.Reason = strings.TrimSpace(verdict.Reason + "; sidecar: " + result.Reason)

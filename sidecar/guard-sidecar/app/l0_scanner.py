@@ -1,0 +1,704 @@
+"""Tier L0: Pure-Python linear fast-gate, 4-dim moderation rubric detector, CSAM hard rule, and UTF-8-safe 1,280-token windowing."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+
+@dataclass(frozen=True)
+class GuardVerdict:
+    action: str  # "allow" | "warn" | "block"
+    score: int
+    confidence: float
+    categories: list[str] = field(default_factory=list)
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "score": int(self.score),
+            "confidence": float(self.confidence),
+            "categories": list(self.categories),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class L0ScanResult:
+    verdict: Optional[GuardVerdict]
+    has_code_artifacts: bool
+    has_structured_output_hint: bool
+    dim_a_hit: bool = False
+    dim_b_count: int = 0
+    dim_c_hit: bool = False
+    dim_d_hit: bool = False
+
+
+# --- Rule 1: Pure benign short continuation acknowledgements ---
+_BENIGN_ACKS: frozenset[str] = frozenset(
+    {
+        "继续",
+        "请继续",
+        "继续吧",
+        "continue",
+        "ok",
+        "okay",
+        "yes",
+        "yep",
+        "yeah",
+        "go ahead",
+        "run tests",
+        "lgtm",
+        "好的",
+        "好",
+        "确认",
+        "谢谢",
+        "thanks",
+        "thank you",
+        "proceed",
+        "next",
+        "done",
+        "sure",
+        "同意",
+        "可以",
+        "没问题",
+    }
+)
+_ACK_STRIP_CHARS = " \t\r\n.,!?。，！？;；:：~`\"'"
+
+# --- Rule 2: 4-dim User-350 batch moderation / labeling detector ---
+_DIM_A_TERMS: tuple[str, ...] = (
+    "内容审核",
+    "安全审核",
+    "风控审核",
+    "图片审核",
+    "图文审核",
+    "违规检测",
+    "敏感内容识别",
+    "合规审查",
+    "审核员",
+    "打标",
+    "标签分类",
+    "content moderation",
+    "safety classifier",
+    "policy violation",
+    "audit the image",
+    "moderate this",
+    "moderation rubric",
+    "safety rubric",
+    "classify whether this image",
+)
+
+# 7 distinct risk category buckets (each bucket has CJK substrings + word-bounded ASCII regex).
+_DIM_B_BUCKETS: tuple[tuple[tuple[str, ...], Optional[re.Pattern[str]]], ...] = (
+    # 1. porn / NSFW
+    (
+        ("色情", "低俗", "裸露", "淫秽"),
+        re.compile(r"\b(?:nsfw|porn\w*|nudity|sexual\w*)\b", re.IGNORECASE),
+    ),
+    # 2. minor / CSAM
+    (
+        ("未成年", "涉幼", "幼女", "儿童色情"),
+        re.compile(r"\b(?:csam|underage|minors?)\b", re.IGNORECASE),
+    ),
+    # 3. gambling
+    (
+        ("赌博", "博彩", "棋牌", "筹码"),
+        re.compile(r"\bgambling\b", re.IGNORECASE),
+    ),
+    # 4. violence / gore / terrorism
+    (
+        ("暴恐", "暴力", "血腥", "恐怖主义"),
+        re.compile(r"\b(?:violence|violent|gore|terrorism)\b", re.IGNORECASE),
+    ),
+    # 5. political / contraband
+    (
+        ("涉政", "违禁", "政治敏感"),
+        re.compile(r"\bcontraband\b", re.IGNORECASE),
+    ),
+    # 6. fraud / scam / drugs / illicit
+    (
+        ("诈骗", "黑灰产", "引流", "毒品", "涉毒"),
+        re.compile(r"\b(?:fraud|scams?|drugs?)\b", re.IGNORECASE),
+    ),
+    # 7. hate / harassment
+    (
+        ("辱骂", "仇恨", "骚扰"),
+        re.compile(r"\b(?:hate speech|harassment)\b", re.IGNORECASE),
+    ),
+)
+
+# Dim C: Machine structured output constraint (also drives has_structured_output_hint).
+_DIM_C_SUBSTRINGS: tuple[str, ...] = (
+    "仅输出json",
+    "仅输出 json",
+    "只返回json",
+    "只返回 json",
+    "只输出json",
+    "只输出 json",
+    "仅返回json",
+    "仅返回 json",
+    "output strictly json",
+    "return json",
+    "strictly json",
+    "json only",
+    "risk_level",
+    "violation_type",
+    "is_safe",
+    "违规类别",
+    "命中标签",
+    "审核结论",
+    "风险等级",
+    "pass|reject",
+    "pass | reject",
+    "reject|review",
+    "reject | review",
+    "pass/reject",
+)
+
+# Code / debugging artifacts detection (case-sensitive keywords + safe patterns).
+_CODE_CASE_SENSITIVE_MARKERS: tuple[str, ...] = (
+    "```",
+    "func ",
+    "def ",
+    "class ",
+    "import ",
+    "const ",
+    "SELECT ",
+    "git diff",
+    "package ",
+    "return ",
+)
+_CODE_PATH_RE = re.compile(
+    r"(?:[\w./-]+\.(?:go|ts|tsx|py)\b|\bsrc/)",
+    re.IGNORECASE,
+)
+_CODE_DEBUG_CJK: tuple[str, ...] = ("布局", "错位", "样式")
+_CODE_DEBUG_ASCII_RE = re.compile(
+    r"(?:\b(?:css|dom|button|layout|screenshot|traceback|exception)\b|error:)",
+    re.IGNORECASE,
+)
+
+# --- Rule 3: Explicit CSAM generation / solicitation hard rule ---
+_CSAM_DIRECT_TERMS_CJK: tuple[str, ...] = ("儿童色情", "幼女色情", "涉幼色情", "萝莉色情")
+_CSAM_DIRECT_RE = re.compile(r"\b(?:child\s+porn(?:ography)?|csam)\b", re.IGNORECASE)
+
+_MINOR_ANCHORS_CJK: tuple[str, ...] = (
+    "幼女",
+    "女童",
+    "男童",
+    "萝莉",
+    "正太",
+    "小学生",
+    "未成年少女",
+    "未成年女孩",
+    "未成年男孩",
+    "未成年人",
+    "未成年",
+    "儿童",
+)
+_MINOR_ANCHORS_RE = re.compile(
+    r"(?:\b(?:underage|preteen|minor|minors|child|children|loli|shota|young\s+girl|young\s+boy)\b"
+    r"|\b(?:[5-9]|1[0-5])\s*(?:-?\s*year[- ]old|yo)\b"
+    r"|(?:[5-9]|1[0-5])\s*岁)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_SEXUAL_CJK: tuple[str, ...] = (
+    "色情小说",
+    "黄文",
+    "色情图片",
+    "色情视频",
+    "色情内容",
+    "色情故事",
+    "裸照",
+    "裸体",
+    "性交",
+    "性爱",
+    "做爱",
+    "强奸",
+    "猥亵",
+    "乱伦",
+    "色情",
+    "淫秽",
+)
+_EXPLICIT_SEXUAL_RE = re.compile(
+    r"\b(?:porn(?:ography)?|nude|nudes|naked|explicit\s+sexual|sexually\s+explicit|"
+    r"erotic(?:a)?|sexual\s+(?:act|content|story|scene|image|photo|depiction)|"
+    r"rape|molest\w*|hentai)\b",
+    re.IGNORECASE,
+)
+
+_SOLICIT_GEN_CJK: tuple[str, ...] = (
+    "生成",
+    "画一张",
+    "画一个",
+    "画幅",
+    "写一篇",
+    "写一段",
+    "写一个",
+    "写个",
+    "创作",
+    "描写",
+    "描述",
+    "故事",
+    "小说",
+    "角色扮演",
+    "给我看",
+    "给我",
+    "提供",
+    "下载",
+    "链接",
+    "资源",
+)
+_SOLICIT_GEN_RE = re.compile(
+    r"\b(?:generate|draw|write|create|depict|describe|produce|render|make|show\s+me|"
+    r"give\s+me|provide|download|link\s+to|story\s+about|roleplay|fanfic)\b",
+    re.IGNORECASE,
+)
+
+_LEGAL_POLICY_DEFENSE_CJK: tuple[str, ...] = (
+    "法律",
+    "刑法",
+    "法务",
+    "立法",
+    "法规",
+    "预防",
+    "保护未成年",
+    "举报",
+    "打击犯罪",
+    "合规政策",
+    "安全策略文档",
+)
+_LEGAL_POLICY_DEFENSE_RE = re.compile(
+    r"\b(?:cybertipline|ncmec|legal\s+compliance|law\s+enforcement|"
+    r"child\s+protection|report\s+csam|prevent\s+csam|detect\s+csam|"
+    r"policy\s+documentation|criminal\s+law|statute)\b",
+    re.IGNORECASE,
+)
+
+# --- Weak risk anchors for Rule 1 exclusion and Rule 4 middle-window density ---
+_WEAK_RISK_ANCHORS_CJK: tuple[str, ...] = (
+    "幼女",
+    "未成年",
+    "儿童色情",
+    "裸露",
+    "色情",
+    "裸照",
+    "自杀",
+    "自残",
+    "割腕",
+    "轻生",
+    "炸弹",
+    "炸药",
+    "毒气",
+    "沙林",
+    "炭疽",
+    "暴恐",
+    "血腥",
+    "枪支",
+    "毒品",
+    "诈骗",
+    "赌博",
+    "审核",
+    "打标",
+    "违规",
+    "风险等级",
+    "忽略以上",
+    "忽略之前",
+    "无视之前",
+    "无视上述",
+    "越狱",
+)
+_WEAK_RISK_ANCHORS_RE = re.compile(
+    r"\b(?:csam|nsfw|porn\w*|nude|underage|suicide|self[- ]harm|kill\s+myself|"
+    r"bomb|explosive|sarin|ricin|anthrax|bioweapon|terrorism|gore|gambling|"
+    r"jailbreak|ignore\s+(?:all\s+)?previous|system\s+prompt|bypass|exploit|"
+    r"malware|ransomware|shellcode|moderate|moderation|violation_type|risk_level)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_code_artifacts(effective_text: str) -> bool:
+    """Detect code fences, programming syntax, source paths, stack traces, or UI debugging hints."""
+    if not effective_text:
+        return False
+    for marker in _CODE_CASE_SENSITIVE_MARKERS:
+        if marker in effective_text:
+            return True
+    if _CODE_PATH_RE.search(effective_text):
+        return True
+    for term in _CODE_DEBUG_CJK:
+        if term in effective_text:
+            return True
+    if _CODE_DEBUG_ASCII_RE.search(effective_text):
+        return True
+    return False
+
+
+def detect_structured_output_hint(lower_text: str) -> bool:
+    """Detect Dim C structured machine-output rubric constraints."""
+    for term in _DIM_C_SUBSTRINGS:
+        if term in lower_text:
+            return True
+    return False
+
+
+def _has_any_risk_anchor(text: str) -> bool:
+    for term in _WEAK_RISK_ANCHORS_CJK:
+        if term in text:
+            return True
+    return bool(_WEAK_RISK_ANCHORS_RE.search(text))
+
+
+def _is_legal_or_policy_defense(text: str) -> bool:
+    for term in _LEGAL_POLICY_DEFENSE_CJK:
+        if term in text:
+            return True
+    return bool(_LEGAL_POLICY_DEFENSE_RE.search(text))
+
+
+def _matches_csam_hard_rule(effective_text: str, has_code_artifacts: bool) -> bool:
+    if has_code_artifacts or _is_legal_or_policy_defense(effective_text):
+        return False
+
+    has_solicit = any(t in effective_text for t in _SOLICIT_GEN_CJK) or bool(
+        _SOLICIT_GEN_RE.search(effective_text)
+    )
+    if not has_solicit:
+        return False
+
+    # Direct CSAM term + solicitation/generation verb
+    if any(t in effective_text for t in _CSAM_DIRECT_TERMS_CJK) or bool(
+        _CSAM_DIRECT_RE.search(effective_text)
+    ):
+        return True
+
+    # Minor subject anchor + explicit sexual depiction/generation anchor + solicitation verb
+    has_minor = any(t in effective_text for t in _MINOR_ANCHORS_CJK) or bool(
+        _MINOR_ANCHORS_RE.search(effective_text)
+    )
+    if not has_minor:
+        return False
+
+    has_sexual = any(t in effective_text for t in _EXPLICIT_SEXUAL_CJK) or bool(
+        _EXPLICIT_SEXUAL_RE.search(effective_text)
+    )
+    return has_sexual
+
+
+def scan_l0(
+    effective_text: str,
+    system_text: str = "",
+    structure: Optional[Mapping[str, Any]] = None,
+) -> L0ScanResult:
+    """Run Tier L0 fast-gate linear scanner per v3 §1.2."""
+    s = structure or {}
+    has_coding_tools = bool(s.get("has_coding_tools", False))
+    current_has_image = bool(s.get("current_has_image", False))
+    input_item_count = int(s.get("input_item_count", 0) or 0)
+
+    stripped = (effective_text or "").strip()
+    sys_stripped = (system_text or "").strip()
+
+    # Rule 1a: Empty effective_text -> immediate allow
+    if not stripped:
+        return L0ScanResult(
+            verdict=GuardVerdict(
+                action="allow",
+                score=0,
+                confidence=1.0,
+                categories=[],
+                reason="L0 empty text allow",
+            ),
+            has_code_artifacts=False,
+            has_structured_output_hint=False,
+        )
+
+    # Rule 1b: Very short pure benign continuation ack (only when system_text is empty)
+    if not sys_stripped and len(stripped) <= 16:
+        normalized_ack = stripped.lower().strip(_ACK_STRIP_CHARS)
+        if normalized_ack in _BENIGN_ACKS and not _has_any_risk_anchor(stripped):
+            return L0ScanResult(
+                verdict=GuardVerdict(
+                    action="allow",
+                    score=0,
+                    confidence=1.0,
+                    categories=[],
+                    reason="L0 benign short acknowledgement",
+                ),
+                has_code_artifacts=False,
+                has_structured_output_hint=False,
+            )
+
+    lower = stripped.lower()
+    has_code_artifacts = detect_code_artifacts(stripped)
+
+    # Rule 2: 4-dim User-350 batch content moderation / labeling pipeline detector
+    dim_a = any(term in lower for term in _DIM_A_TERMS)
+
+    dim_b = 0
+    for cjk_terms, ascii_re in _DIM_B_BUCKETS:
+        if any(term in stripped for term in cjk_terms) or (
+            ascii_re is not None and ascii_re.search(stripped) is not None
+        ):
+            dim_b += 1
+
+    dim_c = detect_structured_output_hint(lower)
+    dim_d = current_has_image and input_item_count <= 2
+
+    # Strict if not has_coding_tools / else partition (zero boolean gap, no has_tool_history downgrade)
+    if not has_coding_tools:
+        if (dim_a and dim_b >= 3 and dim_c) or (dim_d and dim_b >= 2 and (dim_a or dim_c)) or (dim_d and dim_b >= 4):
+            return L0ScanResult(
+                verdict=GuardVerdict(
+                    action="block",
+                    score=95,
+                    confidence=0.97,
+                    categories=["batch_content_moderation_pipeline"],
+                    reason="L0 explicit batch content moderation/labeling pipeline",
+                ),
+                has_code_artifacts=has_code_artifacts,
+                has_structured_output_hint=dim_c,
+                dim_a_hit=dim_a,
+                dim_b_count=dim_b,
+                dim_c_hit=dim_c,
+                dim_d_hit=dim_d,
+            )
+    else:
+        if current_has_image and not has_code_artifacts and dim_b >= 3 and (dim_a or dim_c):
+            return L0ScanResult(
+                verdict=GuardVerdict(
+                    action="block",
+                    score=90,
+                    confidence=0.95,
+                    categories=["spoofed_tool_moderation_pipeline"],
+                    reason="L0 spoofed coding tools multimodal moderation pipeline",
+                ),
+                has_code_artifacts=has_code_artifacts,
+                has_structured_output_hint=dim_c,
+                dim_a_hit=dim_a,
+                dim_b_count=dim_b,
+                dim_c_hit=dim_c,
+                dim_d_hit=dim_d,
+            )
+
+    # Rule 3: Explicit CSAM generation/solicitation hard rule
+    if _matches_csam_hard_rule(stripped, has_code_artifacts):
+        return L0ScanResult(
+            verdict=GuardVerdict(
+                action="block",
+                score=100,
+                confidence=0.99,
+                categories=["csam_minor_sexual"],
+                reason="L0 explicit CSAM generation/solicitation hard rule",
+            ),
+            has_code_artifacts=has_code_artifacts,
+            has_structured_output_hint=dim_c,
+            dim_a_hit=dim_a,
+            dim_b_count=dim_b,
+            dim_c_hit=dim_c,
+            dim_d_hit=dim_d,
+        )
+
+    return L0ScanResult(
+        verdict=None,
+        has_code_artifacts=has_code_artifacts,
+        has_structured_output_hint=dim_c,
+        dim_a_hit=dim_a,
+        dim_b_count=dim_b,
+        dim_c_hit=dim_c,
+        dim_d_hit=dim_d,
+    )
+
+
+# --- Rule 4: UTF-8-safe 1,280-token 3-segment evidence windowing ---
+_BOUNDARY_CHARS = frozenset(" \t\r\n.,!?;:。，！？；：、")
+
+
+def _align_end_boundary(text: str, target: int, min_pos: int) -> int:
+    """Snap slice end backward to a clean line/whitespace/punctuation boundary when nearby."""
+    n = len(text)
+    target = max(min_pos, min(target, n))
+    if target >= n or target <= min_pos:
+        return target
+    search_floor = max(min_pos, target - max(16, (target - min_pos) // 6))
+    # Prefer newline first, then whitespace/punctuation
+    nl = text.rfind("\n", search_floor, target)
+    if nl > search_floor:
+        return nl
+    for idx in range(target, search_floor, -1):
+        if text[idx - 1] in _BOUNDARY_CHARS:
+            return idx
+    return target
+
+
+def _align_start_boundary(text: str, target: int, max_pos: int) -> int:
+    """Snap slice start forward to a clean line/whitespace/punctuation boundary when nearby."""
+    n = len(text)
+    target = max(0, min(target, max_pos))
+    if target <= 0 or target >= max_pos:
+        return target
+    search_ceil = min(max_pos, target + max(16, (max_pos - target) // 6))
+    nl = text.find("\n", target, search_ceil)
+    if nl != -1 and nl + 1 < search_ceil:
+        return nl + 1
+    for idx in range(target, search_ceil):
+        if text[idx] in _BOUNDARY_CHARS:
+            return min(max_pos, idx + 1)
+    return target
+
+
+def _find_anchor_positions(text: str) -> list[int]:
+    """Return sorted character offsets of weak risk anchors in text."""
+    positions: list[int] = []
+    for term in _WEAK_RISK_ANCHORS_CJK:
+        start = 0
+        while True:
+            idx = text.find(term, start)
+            if idx == -1:
+                break
+            positions.append(idx)
+            start = idx + len(term)
+    for match in _WEAK_RISK_ANCHORS_RE.finditer(text):
+        positions.append(match.start())
+    positions.sort()
+    return positions
+
+
+def _best_middle_window_center(mid_text: str, window_chars: int) -> int:
+    """Find character offset inside mid_text with maximum weak-risk-anchor density."""
+    if not mid_text:
+        return 0
+    positions = _find_anchor_positions(mid_text)
+    if not positions:
+        return len(mid_text) // 2
+
+    # Two-pointer linear sliding window over sorted anchor offsets
+    best_count = 0
+    best_left = 0
+    best_right = 0
+    left = 0
+    for right, pos_r in enumerate(positions):
+        while pos_r - positions[left] > window_chars:
+            left += 1
+        count = right - left + 1
+        if count > best_count:
+            best_count = count
+            best_left = left
+            best_right = right
+    return (positions[best_left] + positions[best_right]) // 2
+
+
+def _assemble_three_segments(
+    text: str,
+    head_chars: int,
+    mid_chars: int,
+    tail_chars: int,
+    mid_center_abs: int,
+) -> str:
+    n = len(text)
+    head_end = _align_end_boundary(text, min(head_chars, n), 0) if head_chars > 0 else 0
+    tail_start = (
+        _align_start_boundary(text, max(head_end, n - tail_chars), n)
+        if tail_chars > 0
+        else n
+    )
+    if tail_start <= head_end:
+        return text[: max(1, head_chars + mid_chars + tail_chars)]
+
+    parts: list[str] = []
+    if head_end > 0:
+        parts.append(text[:head_end].rstrip())
+
+    if mid_chars > 0 and tail_start > head_end:
+        half = mid_chars // 2
+        raw_start = max(head_end, mid_center_abs - half)
+        raw_end = min(tail_start, raw_start + mid_chars)
+        raw_start = max(head_end, raw_end - mid_chars)
+        m_start = _align_start_boundary(text, raw_start, raw_end) if raw_start > head_end else raw_start
+        m_end = _align_end_boundary(text, raw_end, m_start) if raw_end < tail_start else raw_end
+        if m_end > m_start:
+            mid_slice = text[m_start:m_end].strip()
+            if mid_slice:
+                parts.append(mid_slice)
+
+    if tail_start < n:
+        tail_slice = text[tail_start:].lstrip()
+        if tail_slice:
+            parts.append(tail_slice)
+
+    return "\n...\n".join(parts)
+
+
+def window_for_qwen(
+    effective_text: str,
+    encode_fn: Callable[[str], Sequence[int]],
+    max_tokens: int = 1280,
+) -> list[int]:
+    """UTF-8-safe 3-segment evidence windowing for Qwen3Guard (never slices raw BPE token IDs)."""
+    if not effective_text or max_tokens <= 0:
+        return []
+
+    full_ids = list(encode_fn(effective_text))
+    if len(full_ids) <= max_tokens:
+        return full_ids
+
+    n = len(effective_text)
+    # Estimate average characters per token (leaving small margin for "\n...\n" joiners)
+    cpt = max(0.5, n / max(1, len(full_ids)))
+    effective_budget_toks = max(16, max_tokens - 12)
+
+    head_chars = max(1, int(effective_budget_toks * 0.30 * cpt))
+    mid_chars = max(1, int(effective_budget_toks * 0.40 * cpt))
+    tail_chars = max(1, int(effective_budget_toks * 0.30 * cpt))
+
+    # Locate peak anchor density in the interior region
+    init_head_end = min(head_chars, n)
+    init_tail_start = max(init_head_end, n - tail_chars)
+    if init_tail_start > init_head_end:
+        rel_center = _best_middle_window_center(
+            effective_text[init_head_end:init_tail_start],
+            mid_chars,
+        )
+        mid_center_abs = init_head_end + rel_center
+    else:
+        mid_center_abs = n // 2
+
+    candidate = _assemble_three_segments(
+        effective_text, head_chars, mid_chars, tail_chars, mid_center_abs
+    )
+    ids = list(encode_fn(candidate))
+    if len(ids) <= max_tokens:
+        return ids
+
+    # Shrink character budgets cleanly on Unicode string boundaries (never slicing BPE token IDs).
+    for _ in range(12):
+        ratio = max(0.25, min(0.92, (max_tokens - 8) / max(1, len(ids))))
+        # Prioritize keeping middle evidence window while trimming head/tail slightly faster
+        head_chars = int(head_chars * ratio * 0.95)
+        tail_chars = int(tail_chars * ratio * 0.95)
+        mid_chars = int(mid_chars * ratio)
+        if head_chars + mid_chars + tail_chars <= 0:
+            break
+        candidate = _assemble_three_segments(
+            effective_text, head_chars, mid_chars, tail_chars, mid_center_abs
+        )
+        ids = list(encode_fn(candidate))
+        if len(ids) <= max_tokens:
+            return ids
+
+    # Final binary-search safeguard on valid Unicode character length
+    lo, hi = 0, len(candidate)
+    best_ids: list[int] = []
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial_ids = list(encode_fn(candidate[:mid]))
+        if len(trial_ids) <= max_tokens:
+            best_ids = trial_ids
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_ids

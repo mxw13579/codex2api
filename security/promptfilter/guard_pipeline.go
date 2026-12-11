@@ -237,7 +237,9 @@ func (p *Pipeline) Evaluate(ctx context.Context, request GuardRequest) Decision 
 		}
 	}
 	var applicationPromptKind string
-	request.Envelope, applicationPromptKind = classifyKnownApplicationPrompt(request.Envelope, globalMode, request.Config.Advanced.Enforcement.ApprovalReviewModels)
+	allowLegacyShadowAmbientFallback := globalMode == GuardModeShadow &&
+		!(request.Config.Advanced.Sidecar.Enabled && strings.EqualFold(strings.TrimSpace(request.Config.Advanced.Sidecar.Mode), GuardModeEnforce))
+	request.Envelope, applicationPromptKind = classifyKnownApplicationPromptWithFallback(request.Envelope, globalMode, request.Config.Advanced.Enforcement.ApprovalReviewModels, allowLegacyShadowAmbientFallback)
 	untrustedApprovalModel := request.Envelope.untrustedApprovalModel
 	resolver := p.ProfileResolver
 	if resolver == nil {
@@ -533,6 +535,10 @@ var ambientApplicationSignatures = []applicationTemplateSignature{{
 // Any template mutation or text appended outside the signed static suffix
 // fails classification and the original current-user segment is scanned.
 func classifyKnownApplicationPrompt(envelope RequestEnvelope, globalMode string, approvalModels []string) (RequestEnvelope, string) {
+	return classifyKnownApplicationPromptWithFallback(envelope, globalMode, approvalModels, globalMode == GuardModeShadow)
+}
+
+func classifyKnownApplicationPromptWithFallback(envelope RequestEnvelope, globalMode string, approvalModels []string, allowLegacyShadowAmbientFallback bool) (RequestEnvelope, string) {
 	if envelope.Protocol != ProtocolResponses || len(envelope.Segments) == 0 {
 		return envelope, ""
 	}
@@ -603,7 +609,7 @@ func classifyKnownApplicationPrompt(envelope RequestEnvelope, globalMode string,
 		}
 		return replaceSingleCurrentUserWithApplicationCandidate(envelope, currentIndex, candidate), "approval_reassessment"
 	}
-	if globalMode != GuardModeShadow {
+	if !allowLegacyShadowAmbientFallback {
 		return envelope, ""
 	}
 	kind := knownApplicationPromptKind(text)
@@ -1224,6 +1230,9 @@ func prepareCurrentUserPrecheck(envelope RequestEnvelope, detectionContext Detec
 	}
 	origin, ok := currentUserPrecheckOrigin(envelope)
 	if !ok {
+		return envelope
+	}
+	if detectionContext.LayerMode(origin) == GuardModeOff {
 		return envelope
 	}
 	detection := detectionContext.detectionArtifacts()

@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/sha256"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,8 +22,12 @@ import (
 const promptGuardLogAllEvaluationsEnv = "PROMPT_GUARD_LOG_ALL_EVALUATIONS"
 
 const (
-	promptGuardShadowLogDedupTTL     = 30 * time.Minute
-	promptGuardShadowLogDedupMaxKeys = 16384
+	promptGuardShadowLogDedupTTL       = 30 * time.Minute
+	promptGuardShadowLogDedupMaxKeys   = 16384
+	promptSidecarShadowLogDedupTTL     = 10 * time.Minute
+	promptSidecarShadowLogDedupMaxKeys = 16384
+	promptSidecarErrorLogDedupTTL      = 60 * time.Second
+	promptSidecarErrorLogDedupMaxKeys  = 4096
 )
 
 const (
@@ -34,6 +39,15 @@ const (
 var promptGuardLogAllEvaluationsState atomic.Int32
 
 var defaultPromptGuardShadowLogDeduper = newPromptGuardShadowLogDeduper(promptGuardShadowLogDedupTTL, promptGuardShadowLogDedupMaxKeys)
+var defaultPromptSidecarShadowLogDeduper = newPromptGuardShadowLogDeduper(promptSidecarShadowLogDedupTTL, promptSidecarShadowLogDedupMaxKeys)
+var defaultPromptSidecarErrorLogDeduper = newPromptGuardShadowLogDeduper(promptSidecarErrorLogDedupTTL, promptSidecarErrorLogDedupMaxKeys)
+
+var (
+	sidecarDedupUUIDPattern      = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	sidecarDedupTimestampPattern = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	sidecarDedupHexPattern       = regexp.MustCompile(`(?i)\b[0-9a-f]{16,64}\b`)
+	sidecarDedupLongNumPattern   = regexp.MustCompile(`\b\d{5,}\b`)
+)
 
 func promptGuardLogAllEvaluations() bool {
 	switch promptGuardLogAllEvaluationsState.Load() {
@@ -264,6 +278,71 @@ func claimPromptGuardShadowLog(sessionHash string, verdict promptfilter.Verdict,
 		return promptGuardShadowLogClaim{}, true
 	}
 	deduper := defaultPromptGuardShadowLogDeduper
+	expiresAt, admitted := deduper.admit(key, now)
+	if !admitted {
+		return promptGuardShadowLogClaim{}, false
+	}
+	return promptGuardShadowLogClaim{deduper: deduper, key: key, expiresAt: expiresAt}, true
+}
+
+func normalizeSidecarDedupPrompt(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	text = sidecarDedupUUIDPattern.ReplaceAllString(text, "<UUID>")
+	text = sidecarDedupTimestampPattern.ReplaceAllString(text, "<TS>")
+	text = sidecarDedupHexPattern.ReplaceAllString(text, "<HEX>")
+	text = sidecarDedupLongNumPattern.ReplaceAllString(text, "<NUM>")
+	return text
+}
+
+func promptGuardSidecarShadowHit(source string, verdict promptfilter.Verdict, _ *promptfilter.Decision) bool {
+	return source == "local_filter" &&
+		verdict.Action == promptfilter.ActionAllow &&
+		verdict.Reviewed &&
+		verdict.ReviewFlagged &&
+		verdict.ReviewModel == "semantic-sidecar" &&
+		verdict.ReviewError == ""
+}
+
+func promptGuardSidecarErrorHit(source string, verdict promptfilter.Verdict) bool {
+	return source == "local_filter" &&
+		verdict.Action == promptfilter.ActionAllow &&
+		strings.HasPrefix(verdict.ReviewError, "sidecar:")
+}
+
+func claimPromptSidecarShadowLog(auditContext promptFilterAuditContext, verdict promptfilter.Verdict, now time.Time) (promptGuardShadowLogClaim, bool) {
+	digest := sha256.New()
+	digest.Write([]byte("prompt-sidecar-shadow-dedup-v2\x00"))
+	digest.Write([]byte(strconv.FormatInt(auditContext.APIKeyID, 10)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(strings.TrimSpace(auditContext.NewAPIUserID)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(strings.TrimSpace(auditContext.SessionHash)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(strings.TrimSpace(verdict.ReviewReason)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(normalizeSidecarDedupPrompt(boundedPromptText(verdict.FullText, 4096))))
+	var key promptGuardShadowLogDedupKey
+	copy(key[:], digest.Sum(nil))
+	deduper := defaultPromptSidecarShadowLogDeduper
+	expiresAt, admitted := deduper.admit(key, now)
+	if !admitted {
+		return promptGuardShadowLogClaim{}, false
+	}
+	return promptGuardShadowLogClaim{deduper: deduper, key: key, expiresAt: expiresAt}, true
+}
+
+func claimPromptSidecarErrorLog(auditContext promptFilterAuditContext, verdict promptfilter.Verdict, now time.Time) (promptGuardShadowLogClaim, bool) {
+	digest := sha256.New()
+	digest.Write([]byte("prompt-sidecar-error-dedup-v1\x00"))
+	digest.Write([]byte(strconv.FormatInt(auditContext.APIKeyID, 10)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(strings.TrimSpace(verdict.ReviewError)))
+	var key promptGuardShadowLogDedupKey
+	copy(key[:], digest.Sum(nil))
+	deduper := defaultPromptSidecarErrorLogDeduper
 	expiresAt, admitted := deduper.admit(key, now)
 	if !admitted {
 		return promptGuardShadowLogClaim{}, false

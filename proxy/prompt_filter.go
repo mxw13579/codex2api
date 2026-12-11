@@ -246,13 +246,30 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	}
 	auditContext := h.capturePromptFilterAuditContext(c)
 	var shadowClaim promptGuardShadowLogClaim
-	if !logAll && promptGuardAuxiliaryShadowHit(source, verdict, decision) {
-		claim, admitted := claimPromptGuardShadowLog(auditContext.SessionHash, verdict, decision, time.Now())
-		if !admitted {
-			promptfilter.IncSkippedLog()
-			return
+	if !logAll {
+		switch {
+		case promptGuardAuxiliaryShadowHit(source, verdict, decision):
+			claim, admitted := claimPromptGuardShadowLog(auditContext.SessionHash, verdict, decision, time.Now())
+			if !admitted {
+				promptfilter.IncSkippedLog()
+				return
+			}
+			shadowClaim = claim
+		case promptGuardSidecarShadowHit(source, verdict, decision):
+			claim, admitted := claimPromptSidecarShadowLog(auditContext, verdict, time.Now())
+			if !admitted {
+				promptfilter.IncSkippedLog()
+				return
+			}
+			shadowClaim = claim
+		case promptGuardSidecarErrorHit(source, verdict):
+			claim, admitted := claimPromptSidecarErrorLog(auditContext, verdict, time.Now())
+			if !admitted {
+				promptfilter.IncSkippedLog()
+				return
+			}
+			shadowClaim = claim
 		}
-		shadowClaim = claim
 	}
 	if verdict.Action == promptfilter.ActionBlock && decision != nil && auditContext.NewAPIPolicyStatus == "verified" {
 		if cached, exists := c.Get(newAPIPolicyMetaContextKey); exists {

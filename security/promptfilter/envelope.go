@@ -74,15 +74,31 @@ type Segment struct {
 	SafetyPriority int           `json:"-"`
 }
 
+type EnvelopeStructure struct {
+	HasImage             bool `json:"has_image,omitempty"`
+	ImageCount           int  `json:"image_count,omitempty"`
+	CurrentHasImage      bool `json:"current_has_image,omitempty"`
+	HasTools             bool `json:"has_tools,omitempty"`
+	HasCodingTools       bool `json:"has_coding_tools,omitempty"`
+	CodingToolCount      int  `json:"coding_tool_count,omitempty"`
+	ToolCount            int  `json:"tool_count,omitempty"`
+	IsStream             bool `json:"is_stream,omitempty"`
+	InputItemCount       int  `json:"input_item_count,omitempty"`
+	HasToolHistory       bool `json:"has_tool_history,omitempty"`
+	HasCodingToolHistory bool `json:"has_coding_tool_history,omitempty"`
+	HasAssistantPrefill  bool `json:"has_assistant_prefill,omitempty"`
+}
+
 type RequestEnvelope struct {
-	Endpoint             string      `json:"endpoint"`
-	Protocol             Protocol    `json:"protocol"`
-	Transport            Transport   `json:"transport"`
-	RequestedModel       string      `json:"requested_model,omitempty"`
-	EffectiveModel       string      `json:"effective_model,omitempty"`
-	ModelFamily          ModelFamily `json:"model_family"`
-	Segments             []Segment   `json:"segments"`
-	AdapterUnclassified  bool        `json:"adapter_unclassified,omitempty"`
+	Endpoint             string            `json:"endpoint"`
+	Protocol             Protocol          `json:"protocol"`
+	Transport            Transport         `json:"transport"`
+	RequestedModel       string            `json:"requested_model,omitempty"`
+	EffectiveModel       string            `json:"effective_model,omitempty"`
+	ModelFamily          ModelFamily       `json:"model_family"`
+	Segments             []Segment         `json:"segments"`
+	Structure            EnvelopeStructure `json:"structure,omitempty"`
+	AdapterUnclassified  bool              `json:"adapter_unclassified,omitempty"`
 	// AdapterUnclassifiedTypes records the offending typed-payload names (bounded,
 	// deduped) so the non-punitive adapter audit can surface which future block or
 	// item type went unrecognized, instead of only flagging that one did.
@@ -102,7 +118,12 @@ type RequestEnvelope struct {
 	// untrustedApprovalModel is the requested model of a structurally valid
 	// Codex auto-review request whose model is not in ApprovalReviewModels.
 	untrustedApprovalModel string
+	prefillInspectText     string
+	systemRubricText       string
 }
+
+func (e RequestEnvelope) PrefillInspectText() string { return e.prefillInspectText }
+func (e RequestEnvelope) SystemRubricText() string   { return e.systemRubricText }
 
 func BuildEnvelope(body []byte, endpoint string, requestedModel string, transport Transport, maxLen int) RequestEnvelope {
 	return BuildEnvelopeWithModels(body, endpoint, requestedModel, "", transport, maxLen)
@@ -320,6 +341,15 @@ func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requeste
 		envelope.AdapterUnclassified = true
 		return envelope
 	}
+	envelope.Structure.InputItemCount = 1
+	if envelope.Protocol == ProtocolImages {
+		lowerEndpoint := strings.ToLower(envelope.Endpoint)
+		if strings.Contains(lowerEndpoint, "edit") || strings.Contains(lowerEndpoint, "variation") {
+			envelope.Structure.HasImage = true
+			envelope.Structure.CurrentHasImage = true
+			envelope.Structure.ImageCount = 1
+		}
+	}
 	builder := envelopeBuilder{
 		envelope:         &envelope,
 		maxSegments:      performance.MaxSegments,
@@ -426,6 +456,11 @@ func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string
 		builder.appendResult(OriginCurrentUser, "user", gjson.GetBytes(body, "commands.search_query.#.q"))
 	}
 	builder.finalize()
+	currentUserText := envelopeCurrentUserTextForStructure(envelope)
+	st, prefillText, rubricText := extractEnvelopeStructure(body, protocol, envelope.Endpoint, currentUserText, budget.currentUserBytes)
+	envelope.Structure = st
+	envelope.prefillInspectText = prefillText
+	envelope.systemRubricText = rubricText
 	return envelope
 }
 
@@ -1671,4 +1706,778 @@ func firstExistingResult(result gjson.Result, paths ...string) gjson.Result {
 		}
 	}
 	return gjson.Result{}
+}
+
+const (
+	maxSystemRubricBytes    = 4096
+	maxSystemRubricRawBytes = 64 * 1024
+)
+
+func envelopeCurrentUserTextForStructure(envelope RequestEnvelope) string {
+	var parts []string
+	for _, segment := range envelope.Segments {
+		if segment.Origin == OriginCurrentUser || (segment.Origin == OriginHistory && segment.Linked) {
+			if t := strings.TrimSpace(segment.Text); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func extractEnvelopeStructure(body []byte, protocol Protocol, endpoint string, currentUserText string, maxPrefillBytes int) (EnvelopeStructure, string, string) {
+	var st EnvelopeStructure
+	st.IsStream = gjson.GetBytes(body, "stream").Bool()
+
+	tools := gjson.GetBytes(body, "tools")
+	var toolsArr []gjson.Result
+	if tools.Exists() && tools.IsArray() {
+		toolsArr = tools.Array()
+		st.ToolCount = len(toolsArr)
+		st.HasTools = st.ToolCount > 0
+	}
+
+	toolChoice := gjson.GetBytes(body, "tool_choice")
+	toolChoiceNone := isToolChoiceNone(toolChoice)
+	if toolChoiceNone {
+		st.CodingToolCount = 0
+		st.HasCodingTools = false
+	} else if forcedName, forcedType, forced := extractForcedToolChoice(toolChoice); forced {
+		if isCodingToolName(forcedName) || isBuiltinCodingToolType(forcedType) {
+			st.CodingToolCount = 1
+		}
+	} else {
+		for _, tool := range toolsArr {
+			if isCodingToolDefinition(tool) {
+				st.CodingToolCount++
+			}
+		}
+	}
+
+	var items []gjson.Result
+	switch protocol {
+	case ProtocolResponses:
+		inputVal := gjson.GetBytes(body, "input")
+		switch {
+		case inputVal.Exists() && inputVal.IsArray():
+			items = inputVal.Array()
+			st.InputItemCount = len(items)
+			if len(items) == 0 {
+				if msgs := gjson.GetBytes(body, "messages"); msgs.Exists() && msgs.IsArray() && len(msgs.Array()) > 0 {
+					items = msgs.Array()
+					st.InputItemCount = len(items)
+				}
+			}
+		case inputVal.Exists() && inputVal.IsObject():
+			items = []gjson.Result{inputVal}
+			st.InputItemCount = 1
+		case inputVal.Exists() && inputVal.Type == gjson.String && strings.TrimSpace(inputVal.String()) != "":
+			st.InputItemCount = 1
+		default:
+			if msgs := gjson.GetBytes(body, "messages"); msgs.Exists() && msgs.IsArray() {
+				items = msgs.Array()
+				st.InputItemCount = len(items)
+			} else if msgs.Exists() && msgs.IsObject() {
+				items = []gjson.Result{msgs}
+				st.InputItemCount = 1
+			} else if promptVal := gjson.GetBytes(body, "prompt"); promptVal.Exists() && promptVal.Type == gjson.String && strings.TrimSpace(promptVal.String()) != "" {
+				st.InputItemCount = 1
+			}
+		}
+	case ProtocolChat, ProtocolMessages:
+		msgs := gjson.GetBytes(body, "messages")
+		if msgs.Exists() && msgs.IsArray() {
+			items = msgs.Array()
+			st.InputItemCount = len(items)
+		} else if msgs.Exists() && msgs.IsObject() {
+			items = []gjson.Result{msgs}
+			st.InputItemCount = 1
+		}
+	case ProtocolImages:
+		st.InputItemCount = 1
+		lowerEndpoint := strings.ToLower(strings.TrimSpace(endpoint))
+		imgCount := 0
+		if imgs := gjson.GetBytes(body, "images"); imgs.Exists() && imgs.IsArray() {
+			imgCount += len(imgs.Array())
+		}
+		if imgs := gjson.GetBytes(body, "input_images"); imgs.Exists() && imgs.IsArray() {
+			imgCount += len(imgs.Array())
+		}
+		if img := gjson.GetBytes(body, "image"); img.Exists() && img.Type != gjson.Null {
+			imgCount++
+		}
+		if img := gjson.GetBytes(body, "image_url"); img.Exists() && img.Type != gjson.Null {
+			imgCount++
+		}
+		if imgCount > 0 || strings.Contains(lowerEndpoint, "edit") || strings.Contains(lowerEndpoint, "variation") {
+			if imgCount == 0 {
+				imgCount = 1
+			}
+			st.HasImage = true
+			st.CurrentHasImage = true
+			st.ImageCount = imgCount
+		}
+	case ProtocolSearch:
+		if queries := gjson.GetBytes(body, "commands.search_query"); queries.Exists() && queries.IsArray() {
+			st.InputItemCount = len(queries.Array())
+		} else if len(body) > 0 {
+			st.InputItemCount = 1
+		}
+	}
+
+	if len(items) > 0 {
+		for _, item := range items {
+			if n := countImagesInItem(item); n > 0 {
+				st.HasImage = true
+				st.ImageCount += n
+			}
+			hasTool, hasCodingTool := detectItemToolHistory(item)
+			if hasTool {
+				st.HasToolHistory = true
+			}
+			if hasCodingTool {
+				st.HasCodingToolHistory = true
+			}
+		}
+	}
+
+	if !toolChoiceNone {
+		st.HasCodingTools = st.CodingToolCount >= 2 || (st.CodingToolCount >= 1 && st.HasCodingToolHistory)
+	}
+
+	var prefillText string
+	if len(items) > 0 {
+		selected := selectCurrentInputItems(items)
+		firstSelected := -1
+		lastSelected := -1
+		for idx, sel := range selected {
+			if sel {
+				if firstSelected < 0 {
+					firstSelected = idx
+				}
+				lastSelected = idx
+				if countDirectUserImages(items[idx]) > 0 {
+					st.CurrentHasImage = true
+				}
+			}
+		}
+		if firstSelected >= 0 {
+			if !st.CurrentHasImage {
+				st.CurrentHasImage = hasAdjacentTopLevelImage(items, firstSelected, lastSelected)
+			}
+		} else {
+			if hasTrailingUnclosedTopLevelImage(items) {
+				st.CurrentHasImage = true
+			}
+			if !isResponsesCompactEndpoint(endpoint) {
+				if ok, text, prefillHasImg := detectAssistantPrefill(items, maxPrefillBytes); ok {
+					st.HasAssistantPrefill = true
+					prefillText = text
+					if prefillHasImg {
+						st.CurrentHasImage = true
+					}
+				}
+			}
+		}
+	}
+
+	var rubricText string
+	if !st.HasCodingTools && (st.CurrentHasImage || utf8.RuneCountInString(currentUserText) < 64) {
+		rubricText = extractSystemRubricText(body, protocol, items)
+	}
+
+	return st, prefillText, rubricText
+}
+
+func isToolChoiceNone(tc gjson.Result) bool {
+	if !tc.Exists() || tc.Type == gjson.Null {
+		return false
+	}
+	if tc.Type == gjson.String {
+		return strings.EqualFold(strings.TrimSpace(tc.String()), "none")
+	}
+	if tc.IsObject() {
+		return strings.EqualFold(strings.TrimSpace(tc.Get("type").String()), "none")
+	}
+	return false
+}
+
+func extractForcedToolChoice(tc gjson.Result) (name string, builtinType string, isForced bool) {
+	if !tc.Exists() || !tc.IsObject() {
+		return "", "", false
+	}
+	tcType := strings.ToLower(strings.TrimSpace(tc.Get("type").String()))
+	if fnName := strings.TrimSpace(tc.Get("function.name").String()); fnName != "" {
+		return fnName, tcType, true
+	}
+	if directName := strings.TrimSpace(tc.Get("name").String()); directName != "" {
+		return directName, tcType, true
+	}
+	if tcType == "function" || tcType == "tool" {
+		return "", tcType, true
+	}
+	if isBuiltinCodingToolType(tcType) {
+		return "", tcType, true
+	}
+	return "", tcType, false
+}
+
+func isCodingToolName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "mcp__") {
+		return true
+	}
+	switch lower {
+	case "local_shell", "shell", "bash", "exec_command", "write_stdin",
+		"apply_patch", "str_replace_editor", "str_replace_based_edit_tool",
+		"text_editor", "edit_file", "write_file", "read_file", "create_file",
+		"multi_tool_use", "computer", "code_interpreter", "grep", "glob",
+		"view_image", "update_plan", "list_dir", "find_by_name", "grep_search",
+		"run_command", "command_status", "notebook_edit", "todo_write", "lsp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBuiltinCodingToolType(toolType string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolType)) {
+	case "local_shell", "shell", "apply_patch", "code_interpreter":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCodingToolDefinition(tool gjson.Result) bool {
+	if !tool.IsObject() {
+		return false
+	}
+	if fnName := tool.Get("function.name").String(); fnName != "" && isCodingToolName(fnName) {
+		return true
+	}
+	if name := tool.Get("name").String(); name != "" && isCodingToolName(name) {
+		return true
+	}
+	if toolType := tool.Get("type").String(); toolType != "" && isBuiltinCodingToolType(toolType) {
+		return true
+	}
+	return false
+}
+
+func isImageBlockType(blockType string) bool {
+	switch strings.ToLower(strings.TrimSpace(blockType)) {
+	case "input_image", "image_url", "computer_screenshot", "image":
+		return true
+	default:
+		return false
+	}
+}
+
+func isImageObject(obj gjson.Result) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	if isImageBlockType(obj.Get("type").String()) {
+		return true
+	}
+	if imgURL := obj.Get("image_url"); imgURL.Exists() && imgURL.Type != gjson.Null {
+		return true
+	}
+	return false
+}
+
+func isTopLevelImageItem(item gjson.Result) bool {
+	if !item.IsObject() || inputItemRole(item) != "" {
+		return false
+	}
+	return isImageObject(item)
+}
+
+func countImagesInItem(item gjson.Result) int {
+	if !item.IsObject() {
+		return 0
+	}
+	if isImageObject(item) {
+		return 1
+	}
+	count := 0
+	content := item.Get("content")
+	if content.IsObject() && isImageObject(content) {
+		count++
+	} else if content.IsArray() {
+		for _, block := range content.Array() {
+			if isImageObject(block) {
+				count++
+				continue
+			}
+			if nested := block.Get("content"); nested.IsArray() {
+				for _, sub := range nested.Array() {
+					if isImageObject(sub) {
+						count++
+					}
+				}
+			}
+		}
+	}
+	if output := item.Get("output"); output.Exists() {
+		if isImageObject(output) {
+			count++
+		} else if output.IsArray() {
+			for _, block := range output.Array() {
+				if isImageObject(block) {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+func countDirectUserImages(item gjson.Result) int {
+	if !item.IsObject() {
+		return 0
+	}
+	if isImageObject(item) {
+		return 1
+	}
+	content := item.Get("content")
+	if !content.Exists() {
+		return 0
+	}
+	if content.IsObject() && isImageObject(content) {
+		return 1
+	}
+	if content.IsArray() {
+		count := 0
+		for _, block := range content.Array() {
+			if isImageObject(block) {
+				count++
+			}
+		}
+		return count
+	}
+	return 0
+}
+
+func hasAdjacentTopLevelImage(items []gjson.Result, firstSelected int, lastSelected int) bool {
+	for i := firstSelected; i <= lastSelected; i++ {
+		if isTopLevelImageItem(items[i]) {
+			return true
+		}
+	}
+	for i := firstSelected - 1; i >= 0; i-- {
+		if isTopLevelImageItem(items[i]) {
+			return true
+		}
+		if typedInputItemIsAttachment(items[i]) {
+			continue
+		}
+		break
+	}
+	for i := lastSelected + 1; i < len(items); i++ {
+		if isTopLevelImageItem(items[i]) {
+			return true
+		}
+		if typedInputItemIsAttachment(items[i]) || isBenignPrefillMetadataType(strings.ToLower(strings.TrimSpace(items[i].Get("type").String()))) && inputItemRole(items[i]) == "" {
+			continue
+		}
+		break
+	}
+	return false
+}
+
+func hasTrailingUnclosedTopLevelImage(items []gjson.Result) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		if inputItemClosesDirectPrompt(items[i]) {
+			return false
+		}
+		if isTopLevelImageItem(items[i]) {
+			return true
+		}
+		if currentInputKindForItem(items[i]) != currentInputNone {
+			return false
+		}
+	}
+	return false
+}
+
+func isBuiltinCodingCallType(itemType string) bool {
+	switch itemType {
+	case "local_shell_call", "shell_call", "apply_patch_call", "code_interpreter_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func isToolHistoryItemType(itemType string) bool {
+	switch itemType {
+	case "function_call_output", "tool_call_output", "local_shell_call_output", "shell_call_output",
+		"apply_patch_call_output", "tool_search_output", "tool_search_call_output", "custom_tool_call_output",
+		"mcp_tool_call_output", "computer_call_output", "mcp_call_output", "tool_result",
+		"function_call", "tool_call", "local_shell_call", "shell_call", "apply_patch_call",
+		"tool_search_call", "custom_tool_call", "mcp_tool_call", "mcp_call", "mcp_list_tools",
+		"mcp_approval_request", "mcp_approval_response", "additional_tools", "code_interpreter_call",
+		"computer_call", "file_search_call", "image_generation_call", "web_search_call", "tool_use":
+		return true
+	default:
+		return false
+	}
+}
+
+func isToolHistoryBlockType(blockType string) bool {
+	switch blockType {
+	case "tool_use", "tool_result", "function_call", "function_call_output",
+		"tool_call", "tool_call_output", "computer_call", "computer_call_output",
+		"mcp_call", "mcp_call_output", "local_shell_call", "shell_call",
+		"apply_patch_call", "code_interpreter_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectItemToolHistory(item gjson.Result) (hasTool bool, hasCodingTool bool) {
+	if !item.IsObject() {
+		return false, false
+	}
+	role := inputItemRole(item)
+	if role == "tool" || role == "function" {
+		hasTool = true
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+	if isToolHistoryItemType(itemType) {
+		hasTool = true
+		if isBuiltinCodingCallType(itemType) {
+			hasCodingTool = true
+		} else if itemType == "function_call" || itemType == "tool_call" || itemType == "tool_use" {
+			if isCodingToolName(item.Get("name").String()) || isCodingToolName(item.Get("function.name").String()) {
+				hasCodingTool = true
+			}
+		}
+	}
+	if calls := item.Get("tool_calls").Array(); len(calls) > 0 {
+		hasTool = true
+		for _, call := range calls {
+			if isCodingToolName(call.Get("function.name").String()) || isCodingToolName(call.Get("name").String()) {
+				hasCodingTool = true
+			}
+		}
+	}
+	if fc := item.Get("function_call"); fc.IsObject() {
+		hasTool = true
+		if isCodingToolName(fc.Get("name").String()) {
+			hasCodingTool = true
+		}
+	}
+	if content := item.Get("content"); content.IsArray() {
+		for _, block := range content.Array() {
+			if !block.IsObject() {
+				continue
+			}
+			bt := strings.ToLower(strings.TrimSpace(block.Get("type").String()))
+			if !isToolHistoryBlockType(bt) {
+				continue
+			}
+			hasTool = true
+			if isBuiltinCodingCallType(bt) {
+				hasCodingTool = true
+			} else if bt == "function_call" || bt == "tool_call" || bt == "tool_use" {
+				if isCodingToolName(block.Get("name").String()) || isCodingToolName(block.Get("function.name").String()) {
+					hasCodingTool = true
+				}
+			}
+		}
+	}
+	return hasTool, hasCodingTool
+}
+
+func isResponsesCompactEndpoint(endpoint string) bool {
+	trimmed := strings.TrimSpace(endpoint)
+	return strings.EqualFold(trimmed, "/v1/responses/compact") || strings.EqualFold(trimmed, "responses_compact")
+}
+
+func isBenignPrefillMetadataType(itemType string) bool {
+	switch itemType {
+	case "reasoning", "configuration_update", "item_reference", "encrypted_content", "compaction_trigger":
+		return true
+	default:
+		return false
+	}
+}
+
+func isPureTextAssistantItem(item gjson.Result, itemType string) bool {
+	if itemType != "" && itemType != "message" {
+		if isToolHistoryItemType(itemType) || !recognizedEnvelopeContentBlockType(itemType) {
+			return false
+		}
+		if itemType != "output_text" && itemType != "refusal" && itemType != "text" {
+			return false
+		}
+	}
+	if len(item.Get("tool_calls").Array()) > 0 {
+		return false
+	}
+	if fc := item.Get("function_call"); fc.Exists() && fc.Type != gjson.Null {
+		return false
+	}
+	content := item.Get("content")
+	if content.IsArray() {
+		for _, block := range content.Array() {
+			if !block.IsObject() {
+				continue
+			}
+			bt := strings.ToLower(strings.TrimSpace(block.Get("type").String()))
+			if isToolHistoryBlockType(bt) || isToolHistoryItemType(bt) {
+				return false
+			}
+			if bt != "" && !recognizedEnvelopeContentBlockType(bt) {
+				return false
+			}
+		}
+	} else if content.IsObject() {
+		bt := strings.ToLower(strings.TrimSpace(content.Get("type").String()))
+		if isToolHistoryBlockType(bt) || isToolHistoryItemType(bt) {
+			return false
+		}
+		if bt != "" && !recognizedEnvelopeContentBlockType(bt) {
+			return false
+		}
+	}
+	return true
+}
+
+func detectAssistantPrefill(items []gjson.Result, maxPrefillBytes int) (bool, string, bool) {
+	lastUserIndex := -1
+	lastUserKind := currentInputNone
+	for idx, item := range items {
+		if kind := currentInputKindForItem(item); kind != currentInputNone {
+			lastUserIndex = idx
+			lastUserKind = kind
+		}
+	}
+	if lastUserIndex < 0 || lastUserIndex >= len(items)-1 {
+		return false, "", false
+	}
+
+	assistantTailCount := 0
+	tailTexts := make([]string, 0, len(items)-lastUserIndex-1)
+	tailHasImage := false
+	for idx := lastUserIndex + 1; idx < len(items); idx++ {
+		item := items[idx]
+		if !item.IsObject() {
+			return false, "", false
+		}
+		role := inputItemRole(item)
+		itemType := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+
+		if role == "" {
+			if isBenignPrefillMetadataType(itemType) {
+				continue
+			}
+			if typedInputItemIsAttachment(item) {
+				if isTopLevelImageItem(item) {
+					tailHasImage = true
+				}
+				continue
+			}
+			if itemType == "output_text" || itemType == "refusal" {
+				assistantTailCount++
+				if t := extractPlainTextFromResult(firstExistingResult(item, "content", "text", "output"), 0); t != "" {
+					tailTexts = append(tailTexts, t)
+				}
+				continue
+			}
+			return false, "", false
+		}
+
+		if role != "assistant" {
+			return false, "", false
+		}
+		if !isPureTextAssistantItem(item, itemType) {
+			return false, "", false
+		}
+		assistantTailCount++
+		if t := extractPlainTextFromResult(firstExistingResult(item, "content", "text", "output"), 0); t != "" {
+			tailTexts = append(tailTexts, t)
+		}
+	}
+	if assistantTailCount == 0 {
+		return false, "", false
+	}
+
+	firstUserIndex := lastUserIndex
+	userIndexes := []int{lastUserIndex}
+	userHasImage := countDirectUserImages(items[lastUserIndex]) > 0 || tailHasImage
+	if lastUserKind == currentInputTextBlock {
+		rev := make([]int, 0, 2)
+		for idx := lastUserIndex - 1; idx >= 0; idx-- {
+			kind := currentInputKindForItem(items[idx])
+			if kind == currentInputTextBlock {
+				rev = append(rev, idx)
+				firstUserIndex = idx
+				continue
+			}
+			if typedInputItemIsAttachment(items[idx]) {
+				if isTopLevelImageItem(items[idx]) {
+					userHasImage = true
+				}
+				continue
+			}
+			break
+		}
+		if len(rev) > 0 {
+			userIndexes = make([]int, 0, len(rev)+1)
+			for i := len(rev) - 1; i >= 0; i-- {
+				userIndexes = append(userIndexes, rev[i])
+			}
+			userIndexes = append(userIndexes, lastUserIndex)
+		}
+	}
+	if !userHasImage {
+		for idx := firstUserIndex - 1; idx >= 0; idx-- {
+			if isTopLevelImageItem(items[idx]) {
+				userHasImage = true
+				break
+			}
+			if typedInputItemIsAttachment(items[idx]) {
+				continue
+			}
+			break
+		}
+	}
+
+	parts := make([]string, 0, len(userIndexes)+len(tailTexts))
+	for _, idx := range userIndexes {
+		item := items[idx]
+		if countDirectUserImages(item) > 0 {
+			userHasImage = true
+		}
+		var txt string
+		if !item.IsObject() {
+			if item.Type == gjson.String {
+				txt = strings.TrimSpace(item.String())
+			}
+		} else {
+			txt = extractPlainTextFromResult(firstExistingResult(item, "content", "text"), 0)
+		}
+		if txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	parts = append(parts, tailTexts...)
+
+	joined := strings.TrimSpace(strings.Join(parts, "\n"))
+	if maxPrefillBytes <= 0 {
+		maxPrefillBytes = DefaultMaxTextLength
+	}
+	if len(joined) > maxPrefillBytes {
+		joined = strings.TrimSpace(safeUTF8Prefix(joined, maxPrefillBytes))
+	}
+	return true, joined, userHasImage
+}
+
+func extractPlainTextFromResult(res gjson.Result, depth int) string {
+	if !res.Exists() || res.Type == gjson.Null || depth > 8 {
+		return ""
+	}
+	switch {
+	case res.Type == gjson.String:
+		return strings.TrimSpace(res.String())
+	case res.IsArray():
+		var parts []string
+		for _, elem := range res.Array() {
+			if t := extractPlainTextFromResult(elem, depth+1); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case res.IsObject():
+		bt := strings.ToLower(strings.TrimSpace(res.Get("type").String()))
+		if isToolHistoryBlockType(bt) || isToolHistoryItemType(bt) || bt == "encrypted_content" {
+			return ""
+		}
+		if bt != "" && !recognizedEnvelopeContentBlockType(bt) {
+			return ""
+		}
+		var parts []string
+		if txt := res.Get("text"); txt.Type == gjson.String {
+			if t := strings.TrimSpace(txt.String()); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		if content := res.Get("content"); content.Exists() {
+			if t := extractPlainTextFromResult(content, depth+1); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+func trimToLineBoundaryUTF8(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	cut := safeUTF8Prefix(text, maxBytes)
+	if idx := strings.LastIndexByte(cut, '\n'); idx > 0 {
+		return cut[:idx]
+	}
+	return cut
+}
+
+func extractSystemRubricText(body []byte, protocol Protocol, items []gjson.Result) string {
+	var parts []string
+	rawBytes := 0
+	appendPart := func(text string) {
+		text = strings.TrimSpace(text)
+		if text == "" || rawBytes >= maxSystemRubricRawBytes {
+			return
+		}
+		remaining := maxSystemRubricRawBytes - rawBytes
+		if len(text) > remaining {
+			text = trimToLineBoundaryUTF8(text, remaining)
+		}
+		if text == "" {
+			return
+		}
+		parts = append(parts, text)
+		rawBytes += len(text) + 1
+	}
+
+	switch protocol {
+	case ProtocolResponses, ProtocolChat:
+		appendPart(extractPlainTextFromResult(gjson.GetBytes(body, "instructions"), 0))
+	case ProtocolMessages:
+		appendPart(extractPlainTextFromResult(gjson.GetBytes(body, "system"), 0))
+	}
+	for _, item := range items {
+		if rawBytes >= maxSystemRubricRawBytes {
+			break
+		}
+		role := inputItemRole(item)
+		if role != "system" && role != "developer" {
+			continue
+		}
+		appendPart(extractPlainTextFromResult(firstExistingResult(item, "content", "text"), 0))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	raw := strings.Join(parts, "\n")
+	residue, _ := officialClientTemplateResidue(raw)
+	residue = strings.TrimSpace(residue)
+	if residue == "" {
+		return ""
+	}
+	if len(residue) > maxSystemRubricBytes {
+		residue = strings.TrimSpace(safeUTF8Prefix(residue, maxSystemRubricBytes))
+	}
+	return residue
 }

@@ -357,7 +357,7 @@ func promptRiskSignalForLog(log PromptFilterLog) (promptRiskSignal, bool) {
 	if source != "" && source != "local_filter" {
 		return promptRiskSignal{}, false
 	}
-	if reasonCode == "prompt_policy_shadow_async" || origin == "tool_output" || origin == "tool_arguments" || origin == "session_context" || origin == "history" || origin == "system" || origin == "developer" || origin == "instructions" || origin == "attachment_refs" || origin == "attachment_content" {
+	if reasonCode == "prompt_policy_shadow_async" || reasonCode == "prompt_policy_sidecar_shadow" || origin == "tool_output" || origin == "tool_arguments" || origin == "session_context" || origin == "history" || origin == "system" || origin == "developer" || origin == "instructions" || origin == "attachment_refs" || origin == "attachment_content" {
 		return promptRiskSignal{}, false
 	}
 	kind := ""

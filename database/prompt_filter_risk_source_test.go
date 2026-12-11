@@ -48,11 +48,16 @@ func TestInsertPromptFilterLogWritesRiskSourceOnlyForRiskSignals(t *testing.T) {
 			Source: "local_filter", Endpoint: "/v1/responses", Model: "gpt-5.5", Action: "allow", Mode: "monitor",
 			ReasonCode: promptfilterAdapterUnclassifiedForTest, APIKeyID: 7, SessionHash: "w1-session",
 		}},
+		{"sidecar_shadow", PromptFilterLogInput{
+			Source: "local_filter", Endpoint: "/v1/responses", Model: "gpt-5.5", Action: "allow", Mode: "monitor",
+			Score: 95, Threshold: 50, ReasonCode: "prompt_policy_sidecar_shadow", PrimaryOrigin: "current_user",
+			ReviewModel: "semantic-sidecar", ReviewFlagged: true, APIKeyID: 7, SessionHash: "w1-session",
+		}},
 	}
 	for _, tc := range noSignal {
 		t.Run(tc.name, func(t *testing.T) {
 			input := tc.input
-			if _, ok := promptRiskSignalForLog(PromptFilterLog{Source: input.Source, Action: input.Action, ReasonCode: input.ReasonCode, PrimaryOrigin: input.PrimaryOrigin, MatchedPatterns: input.MatchedPatterns}); ok {
+			if _, ok := promptRiskSignalForLog(PromptFilterLog{Source: input.Source, Action: input.Action, ReasonCode: input.ReasonCode, PrimaryOrigin: input.PrimaryOrigin, MatchedPatterns: input.MatchedPatterns, ReviewModel: input.ReviewModel, ReviewFlagged: input.ReviewFlagged}); ok {
 				t.Fatalf("fixture unexpectedly produces a risk signal: %+v", input)
 			}
 			if err := db.InsertPromptFilterLog(ctx, &input); err != nil {

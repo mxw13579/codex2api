@@ -363,10 +363,15 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 	// turn auxiliary provenance into a user strike.
 	reviewText := promptGuardReviewText(decision, envelope)
 	compatibilityBlock := promptGuardAuxiliaryCompatibilityBlock(decision)
-	inspectCurrentPrompt := promptGuardShouldInspect(decision, cfg)
+	inspectCurrentPrompt := promptGuardShouldInspectWithEnvelope(decision, envelope, cfg)
+	sidecarText := text
+	if strings.TrimSpace(sidecarText) == "" && envelope.Structure.HasAssistantPrefill {
+		sidecarText = envelope.PrefillInspectText()
+	}
+	systemText := envelope.SystemRubricText()
 	if inspectCurrentPrompt {
 		advancedCfg := cfg
-		verdict = h.applyPromptSemanticProtection(c, text, verdict, advancedCfg)
+		verdict = h.applyPromptSemanticProtectionWithEnvelope(c, sidecarText, systemText, &envelope, verdict, advancedCfg, decision.AuditScore)
 		if shouldReviewPromptGuardDecision(decision, verdict, cfg) {
 			if policy, subjectKey, trusted := h.promptRiskTrustPolicyForRequest(c); trusted && promptRiskTrustCanBypassReview(decision, verdict, reviewText) && !promptRiskTrustReviewRequired(c, cfg, policy, subjectKey) {
 				verdict.Reason = "adaptive trusted profile bypassed synchronous model review"
@@ -407,8 +412,30 @@ func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.C
 	verdict.Score = decision.Score
 	verdict.RawScore = decision.RawScore
 	verdict.Reason = decision.Reason
-	if promptGuardPreviewMayBePersisted(decision, verdict) {
-		verdict.TextPreview = promptfilter.BoundedRedactedPreview(text, 500)
+	mixedUnclassifiedAllowed := envelope.AdapterUnclassified &&
+		decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified &&
+		decision.Action == promptfilter.ActionAllow &&
+		!verdict.ReviewFlagged
+	if mixedUnclassifiedAllowed {
+		text = ""
+		verdict.FullText = ""
+		verdict.ExtractedChars = 0
+		verdict.TextPreview = ""
+	} else {
+		if strings.TrimSpace(text) == "" {
+			if strings.TrimSpace(sidecarText) != "" {
+				text = sidecarText
+			} else if strings.TrimSpace(systemText) != "" {
+				text = systemText
+			}
+			if text != "" {
+				verdict.FullText = text
+				verdict.ExtractedChars = utf8.RuneCountInString(text)
+			}
+		}
+		if promptGuardPreviewMayBePersisted(decision, verdict) {
+			verdict.TextPreview = promptfilter.BoundedRedactedPreview(text, 500)
+		}
 	}
 	return promptGuardEvaluation{Config: cfg, Envelope: envelope, Decision: decision, Verdict: verdict, localGuardElapsed: guardElapsed}
 }
@@ -560,7 +587,11 @@ func promptGuardShadowLoggingEnabled(job promptGuardShadowAuditJob) bool {
 func (h *Handler) evaluateLegacyPromptGuard(c *gin.Context, ctx context.Context, cfg promptfilter.Config, envelope promptfilter.RequestEnvelope, profile string) promptGuardEvaluation {
 	text := envelopeCurrentUserText(envelope)
 	verdict := promptfilter.InspectText(text, cfg)
-	verdict = h.applyPromptSemanticProtection(c, text, verdict, cfg)
+	sidecarText := text
+	if strings.TrimSpace(sidecarText) == "" && envelope.Structure.HasAssistantPrefill {
+		sidecarText = envelope.PrefillInspectText()
+	}
+	verdict = h.applyPromptSemanticProtectionWithEnvelope(c, sidecarText, envelope.SystemRubricText(), &envelope, verdict, cfg, 0)
 	if shouldReviewPromptFilterVerdict(verdict, cfg) {
 		if policy, subjectKey, trusted := h.promptRiskTrustPolicyForRequest(c); trusted && verdict.Action == promptfilter.ActionAllow && verdict.Score == 0 && verdict.RawScore == 0 && len(verdict.Matched) == 0 && strings.TrimSpace(text) != "" && !promptRiskTrustReviewRequired(c, cfg, policy, subjectKey) {
 			verdict.Reason = "adaptive trusted profile bypassed synchronous model review"
@@ -660,6 +691,37 @@ func promptGuardShouldInspect(decision promptfilter.Decision, cfg promptfilter.C
 	return decision.ApplicationPromptKind == "" || strings.TrimSpace(decision.ReviewText) != ""
 }
 
+func promptGuardShouldInspectWithEnvelope(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope, cfg promptfilter.Config) bool {
+	adapterOnly := envelope.AdapterUnclassified &&
+		len(envelope.Segments) == 0 &&
+		!envelope.Structure.HasAssistantPrefill &&
+		strings.TrimSpace(envelope.SystemRubricText()) == ""
+	if decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified && adapterOnly {
+		return false
+	}
+	if decision.ApplicationPromptKind != "" && strings.TrimSpace(decision.ReviewText) == "" {
+		return false
+	}
+	if cfg.Advanced.Sidecar.Enabled {
+		if (envelope.Structure.HasAssistantPrefill && strings.TrimSpace(envelope.PrefillInspectText()) != "") ||
+			strings.TrimSpace(envelope.SystemRubricText()) != "" {
+			return true
+		}
+		if (decision.Score > 0 || decision.AuditScore > 0) && max(decision.Score, decision.AuditScore) >= cfg.Advanced.Sidecar.MinScore {
+			return true
+		}
+	}
+	if decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified {
+		// Mixed request with known current-user segments alongside an unknown block:
+		// evaluate the same clean/review/enforcement rules without skipping on
+		// adapter_unclassified.
+		normalized := decision
+		normalized.ReasonCode = ""
+		return promptGuardShouldInspect(normalized, cfg)
+	}
+	return promptGuardShouldInspect(decision, cfg)
+}
+
 func promptGuardReviewText(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope) string {
 	if decision.ApplicationPromptKind != "" || decision.PrimaryOrigin == promptfilter.OriginApplicationCandidate || decision.PrimaryOrigin == promptfilter.OriginCurrentUser || promptGuardAuxiliaryCompatibilityBlock(decision) {
 		if candidate := strings.TrimSpace(decision.ReviewText); candidate != "" {
@@ -746,22 +808,39 @@ func shouldReviewPromptGuardDecision(decision promptfilter.Decision, verdict pro
 const promptGuardDetectorExternalReview = "external_review"
 
 func finalizePromptGuardDecision(decision promptfilter.Decision, verdict promptfilter.Verdict) promptfilter.Decision {
+	preSemanticAction := decision.Action
 	decision.Score = verdict.Score
 	decision.RawScore = verdict.RawScore
 	if strings.TrimSpace(verdict.Reason) != "" {
 		decision.Reason = verdict.Reason
 	}
+	isSidecarFailClosed := strings.HasPrefix(verdict.ReviewError, "sidecar:") && verdict.Action == promptfilter.ActionBlock
+	sidecarEscalated := (verdict.ReviewModel == "semantic-sidecar" || isSidecarFailClosed) &&
+		preSemanticAction == promptfilter.ActionAllow &&
+		verdict.Action != promptfilter.ActionAllow
 	finalAction := verdict.Action
 	switch decision.Mode {
-	case promptfilter.GuardModeOff, promptfilter.GuardModeShadow:
+	case promptfilter.GuardModeOff:
 		finalAction = promptfilter.ActionAllow
+	case promptfilter.GuardModeShadow:
+		if !sidecarEscalated {
+			finalAction = promptfilter.ActionAllow
+		}
 	case promptfilter.GuardModeWarn:
-		if finalAction == promptfilter.ActionBlock {
+		if !sidecarEscalated && finalAction == promptfilter.ActionBlock {
 			finalAction = promptfilter.ActionWarn
 		}
 	}
+	if sidecarEscalated && decision.ApplicationPromptKind != "" {
+		finalAction = promptfilter.ActionAllow
+		decision.PrimaryOrigin = promptfilter.OriginApplicationCandidate
+	}
 	decision.Action = finalAction
-	if verdict.Reviewed && verdict.ReviewFlagged && finalAction != promptfilter.ActionAllow && len(verdict.Matched) == 0 &&
+	if sidecarEscalated && finalAction != promptfilter.ActionAllow && decision.ApplicationPromptKind == "" {
+		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
+		decision.PrimaryDetector = promptGuardDetectorExternalReview
+		decision.StrikeEligible = false
+	} else if verdict.Reviewed && verdict.ReviewFlagged && finalAction != promptfilter.ActionAllow && len(verdict.Matched) == 0 &&
 		(decision.PrimaryOrigin == "" || decision.PrimaryOrigin == promptfilter.OriginCurrentUser) {
 		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
 		decision.PrimaryDetector = promptGuardDetectorExternalReview
@@ -782,10 +861,25 @@ func finalizePromptGuardDecision(decision promptfilter.Decision, verdict promptf
 	}
 	if finalAction == promptfilter.ActionWarn {
 		decision.ReasonCode = "prompt_policy_warning"
+	} else if finalAction == promptfilter.ActionBlock && sidecarEscalated {
+		if isSidecarFailClosed {
+			decision.ReasonCode = "prompt_policy_sidecar_fail_closed"
+		} else {
+			decision.ReasonCode = "prompt_policy_sidecar_block"
+		}
 	} else if finalAction == promptfilter.ActionBlock && strings.TrimSpace(decision.ReasonCode) == "" {
 		decision.ReasonCode = "prompt_policy_classifier"
 	} else if finalAction == promptfilter.ActionAllow && len(decision.Signals) > 0 {
 		decision.ReasonCode = "prompt_policy_shadow"
+	}
+	if finalAction == promptfilter.ActionAllow && verdict.Reviewed && verdict.ReviewFlagged && verdict.ReviewModel == "semantic-sidecar" {
+		decision.ReasonCode = "prompt_policy_sidecar_shadow"
+		decision.PrimaryDetector = "semantic_sidecar"
+		if decision.ApplicationPromptKind != "" {
+			decision.PrimaryOrigin = promptfilter.OriginApplicationCandidate
+		} else {
+			decision.PrimaryOrigin = promptfilter.OriginCurrentUser
+		}
 	}
 	return decision
 }

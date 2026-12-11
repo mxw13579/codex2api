@@ -42,3 +42,7 @@ docker-compose.yml
 *.so
 *.dylib
 codex2api
+
+# Guard sidecar and local assistant workspaces
+sidecar/
+.claude/

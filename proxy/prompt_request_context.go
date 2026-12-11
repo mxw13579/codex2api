@@ -92,6 +92,7 @@ func releasePromptRequestFrameBody(c *gin.Context) {
 	c.Set("raw_body", nil)
 	c.Set(ingressRequestBodyContextKey, nil)
 	c.Set(promptRequestSecurityContextKey, nil)
+	c.Set(promptRuleLearningEvidenceContextKey, nil)
 }
 
 func (h *Handler) promptFilterConfigForRequest(c *gin.Context) promptfilter.Config {

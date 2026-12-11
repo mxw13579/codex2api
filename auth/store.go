@@ -4199,6 +4199,7 @@ type Store struct {
 	grokQualityGuard              atomic.Value // GrokQualityGuardConfig（降智检测,issue #587）
 	modelCooldownSettings         atomic.Value // database.ModelCooldownSettings
 	promptFilterConfig            atomic.Value // promptFilterConfigState
+	lastDBPromptFilterDigest      atomic.Value // string (SHA-256 of last DB-loaded prompt_filter_* fields)
 	sessionMu                     sync.RWMutex
 	sessionBindings               map[string]sessionAffinity
 	sessionSlotBufferEnabled      atomic.Bool
@@ -4973,6 +4974,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 		// persisted value can never prevent Store initialization.
 		s.SetPromptFilterConfig(promptFilterCfg)
 	}
+	s.lastDBPromptFilterDigest.Store(promptFilterSettingsDBDigest(settings))
 	// 新调度引擎环境变量优先；未配置时兼容旧 fast_scheduler_enabled。
 	legacyFastEnabled := fastSchedulerEnabledFromEnv() || settings.FastSchedulerEnabled
 	engineSetting := strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE"))
@@ -6939,6 +6941,8 @@ func (s *Store) StartBackgroundRefresh() {
 		rebuildSchedulerTicker := time.NewTicker(10 * time.Minute)
 		// Grok 配额余量快照按分钟批量落库(逐请求都在变,不逐请求写库)。
 		grokRateLimitPersistTicker := time.NewTicker(time.Minute)
+		// 定时检查数据库 prompt_filter_* 设置变更（仅在 DB 指纹变化时热更新内存快照，不覆盖单测内存态）。
+		promptFilterSyncTicker := time.NewTicker(10 * time.Second)
 		// 到点即探定时器：始终武装到「最近的限流冷却/窗口重置边界」，倒计时归零即探针刷新。
 		boundaryProbeTimer := time.NewTimer(time.Hour)
 		if !boundaryProbeTimer.Stop() {
@@ -6950,6 +6954,7 @@ func (s *Store) StartBackgroundRefresh() {
 		defer expiredCleanupTicker.Stop()
 		defer rebuildSchedulerTicker.Stop()
 		defer grokRateLimitPersistTicker.Stop()
+		defer promptFilterSyncTicker.Stop()
 		defer boundaryProbeTimer.Stop()
 
 		resetRefreshTimer := func() {
@@ -7016,6 +7021,8 @@ func (s *Store) StartBackgroundRefresh() {
 				}
 			case <-grokRateLimitPersistTicker.C:
 				s.flushGrokRateLimitSnapshots()
+			case <-promptFilterSyncTicker.C:
+				s.syncPromptFilterSettingsFromDB(backgroundCtx)
 			case <-s.stopCh:
 				// 退出前把未落库的余量快照写掉,容器重启后进度条不清零。
 				s.flushGrokRateLimitSnapshots()
@@ -9670,6 +9677,58 @@ func (s *Store) GetPromptFilterAdvancedConfig() string {
 		return state.AdvancedRaw
 	}
 	return promptfilter.MarshalAdvancedConfig(s.GetPromptFilterConfig().Advanced)
+}
+
+func promptFilterSettingsDBDigest(settings *database.SystemSettings) string {
+	if settings == nil {
+		return ""
+	}
+	h := sha256.New()
+	writePart := func(v string) {
+		h.Write([]byte(v))
+		h.Write([]byte{0})
+	}
+	writePart(strconv.FormatBool(settings.PromptFilterEnabled))
+	writePart(settings.PromptFilterMode)
+	writePart(strconv.FormatBool(settings.PromptFilterLogMatches))
+	writePart(strconv.Itoa(settings.PromptFilterThreshold))
+	writePart(strconv.Itoa(settings.PromptFilterStrictThreshold))
+	writePart(strconv.FormatBool(settings.PromptFilterStrictTerminalEnabled))
+	writePart(strconv.Itoa(settings.PromptFilterMaxTextLength))
+	writePart(settings.PromptFilterCustomPatterns)
+	writePart(settings.PromptFilterDisabledPatterns)
+	writePart(strconv.FormatBool(settings.PromptFilterReviewEnabled))
+	writePart(settings.PromptFilterReviewAPIKey)
+	writePart(settings.PromptFilterReviewBaseURL)
+	writePart(settings.PromptFilterReviewModel)
+	writePart(strconv.Itoa(settings.PromptFilterReviewTimeoutSeconds))
+	writePart(strconv.FormatBool(settings.PromptFilterReviewFailClosed))
+	writePart(settings.PromptFilterAdvancedConfig)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (s *Store) syncPromptFilterSettingsFromDB(parentCtx context.Context) {
+	if s == nil || s.db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
+	defer cancel()
+	settings, err := s.db.GetSystemSettings(ctx)
+	if err != nil || settings == nil {
+		return
+	}
+	digest := promptFilterSettingsDBDigest(settings)
+	prev, _ := s.lastDBPromptFilterDigest.Load().(string)
+	if digest == prev {
+		return
+	}
+	cfg, advancedRaw := promptFilterConfigFromSettings(settings)
+	if err := s.SetPromptFilterConfigWithAdvancedRaw(cfg, advancedRaw); err != nil {
+		s.SetPromptFilterConfig(cfg)
+	}
+	s.lastDBPromptFilterDigest.Store(digest)
+	log.Printf("prompt filter: reloaded updated settings from database (enabled=%t mode=%s sidecar_enabled=%t sidecar_mode=%s)",
+		cfg.Enabled, cfg.Mode, cfg.Advanced.Sidecar.Enabled, cfg.Advanced.Sidecar.Mode)
 }
 
 // SetIgnoreUsageLimitStatus updates the global default and immediately
