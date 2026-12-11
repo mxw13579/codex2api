@@ -48,11 +48,11 @@ class GuardStructure(BaseModel):
 class GuardCheckRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    direction: str = "input"
-    text: str = ""
-    system_text: str = ""
-    local_score: int = 0
-    matched_rules: list[dict[str, Any]] = Field(default_factory=list)
+    direction: Optional[str] = "input"
+    text: Optional[str] = ""
+    system_text: Optional[str] = ""
+    local_score: Optional[int] = 0
+    matched_rules: Optional[list[Any]] = Field(default_factory=list)
     structure: Optional[GuardStructure] = None
 
 
@@ -278,9 +278,11 @@ async def guard_check(
     current_has_image = bool(struct_dict.get("current_has_image", False))
     has_assistant_prefill = bool(struct_dict.get("has_assistant_prefill", False))
 
+    req_text = req.text or ""
+    req_system_text = req.system_text or ""
     effective_text = build_effective_text(
-        text=req.text,
-        system_text=req.system_text,
+        text=req_text,
+        system_text=req_system_text,
         max_system_chars=state.settings.max_system_chars,
         max_total_chars=state.settings.max_text_chars,
     )
@@ -294,7 +296,7 @@ async def guard_check(
         return GuardCheckResponse(**cached)
 
     # Tier L0: Linear fast-gate scanner
-    l0_res = scan_l0(effective_text, req.system_text, struct_dict)
+    l0_res = scan_l0(effective_text, req_system_text, struct_dict)
     if l0_res.verdict is not None:
         verdict_dict = l0_res.verdict.to_dict()
         if verdict_dict["action"] == "block":
