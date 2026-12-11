@@ -137,6 +137,20 @@ var (
 			UltrafastMultiplier:         3.0,
 			UltrafastMultiplierAfter:    6.0,
 		}},
+		// gpt-6.3-astra 官方价（developers.openai.com/api/docs/models/gpt-6.3-astra）：
+		// $8/$40、缓存读取 $0.40、缓存写入 $10（30 分钟）/ $20（12 小时）；
+		// 超过 272K 输入/缓存 2×（$16/$0.80）、输出 1.5×（$60），fast 档 2×。
+		// 官方不支持 Ultrafast 档（按网关默认 Fast 2× 策略兜底）。
+		{model: "gpt-6.3-astra", pricing: ModelPricing{
+			InputPricePerMToken:         8.0,
+			OutputPricePerMToken:        40.0,
+			CacheReadPricePerMToken:     0.4,
+			CacheWrite5mPricePerMToken:  10.0,
+			CacheWrite1hPricePerMToken:  20.0,
+			LongInputPricePerMToken:     16.0,
+			LongOutputPricePerMToken:    60.0,
+			LongCacheReadPricePerMToken: 0.8,
+		}},
 		// gpt-6.2-astra 官方价（developers.openai.com/api/docs/models/gpt-6.2-astra）：
 		// $8/$40、缓存读取 $0.40、缓存写入 $10（30 分钟）/ $20（12 小时）；
 		// 超过 272K 输入/缓存 2×（$16/$0.80）、输出 1.5×（$60），fast 档 2×，
@@ -636,6 +650,8 @@ func normalizeCodexBillingModel(model string) (string, bool) {
 		return "gpt-6.1-terra", true
 	case strings.HasPrefix(compact, "gpt-6.2-sol") || strings.HasPrefix(compact, "gpt6.2-sol"):
 		return "gpt-6.2-sol", true
+	case strings.HasPrefix(compact, "gpt-6.3-astra") || strings.HasPrefix(compact, "gpt6.3-astra"):
+		return "gpt-6.3-astra", true
 	case strings.HasPrefix(compact, "gpt-6.2-astra") || strings.HasPrefix(compact, "gpt6.2-astra"):
 		return "gpt-6.2-astra", true
 	case strings.HasPrefix(compact, "gpt-6-luna") || strings.HasPrefix(compact, "gpt6-luna"):

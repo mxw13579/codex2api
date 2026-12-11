@@ -114,6 +114,7 @@ func TestGPT62SolAndAstraUseIndependentPricing(t *testing.T) {
 	}{
 		{"gpt-6.2-sol", 2, 0.1, 10, 4, 0.2, 15, 3, 6},
 		{"gpt-6.2-astra", 8, 0.4, 40, 16, 0.8, 60, 3, 6},
+		{"gpt-6.3-astra", 8, 0.4, 40, 16, 0.8, 60, 0, 0},
 	} {
 		for _, model := range []string{
 			tc.model,
