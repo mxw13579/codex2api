@@ -45,5 +45,6 @@ func (e *Executor) acquireClientContinuation(input websocketContinuation) (*WsCo
 		e.manager.DiscardConnection(connection)
 	}
 	connection.session.RemovePendingRequest(pending.RequestID)
+	e.manager.releaseRetiredConnection(connection)
 	return nil, nil, ""
 }

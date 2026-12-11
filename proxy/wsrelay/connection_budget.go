@@ -109,7 +109,7 @@ func (m *Manager) ensureConnectionBudget(wc *WsConnection, kind connectionCapaci
 
 // 未发送请求就被本地额度拒绝的新连接没有用户上下文，可退回空白预算。
 func (m *Manager) releaseUnusedChatCapacity(wc *WsConnection) {
-	if wc.session.hasUserContext() || wc.session.PendingCount() != 0 {
+	if m.releaseRetiredConnection(wc) || wc.session.hasUserContext() || wc.session.PendingCount() != 0 {
 		return
 	}
 	m.capacityMu.Lock()

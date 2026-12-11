@@ -14,6 +14,7 @@ import (
 type connectionDialRequest struct {
 	account       *auth.Account
 	url           string
+	poolKey       string
 	sessionKey    string
 	headers       http.Header
 	proxyOverride string
@@ -32,13 +33,13 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 	if err != nil {
 		return nil, err
 	}
-	session, poolKey := m.newDialSession(ctx, input)
+	session := m.newDialSession(input)
 	dialStarted := time.Now()
 	conn, resp, err := dialer.DialContext(ctx, input.url, input.headers)
 	m.connStats.recordHandshake(ctx, input.account.ID(), input.dialKind, time.Since(dialStarted), resp, err)
 	cookieTrace := proxy.NewUpstreamCookieTrace(ctx, input.account, "websocket", "", input.headers, resp)
 	if err != nil {
-		m.sessions.CompareAndDelete(poolKey, session)
+		m.sessions.CompareAndDelete(input.poolKey, session)
 		session.Close()
 		return nil, formatDialHandshakeError(err, resp)
 	}
@@ -49,7 +50,7 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 	if resp != nil && resp.Request != nil {
 		resp.Request = resp.Request.WithContext(context.Background())
 	}
-	wc = m.wrapDialedConnection(dialedConnection{conn: conn, response: resp, session: session, poolKey: poolKey, request: input})
+	wc = m.wrapDialedConnection(dialedConnection{conn: conn, response: resp, session: session, request: input})
 	wc.cookieTrace = cookieTrace
 	input.capacity.attach(wc)
 	select {
@@ -79,31 +80,30 @@ func (m *Manager) connectionDialer(ctx context.Context, input connectionDialRequ
 	return &dialer, nil
 }
 
-func (m *Manager) newDialSession(ctx context.Context, input connectionDialRequest) (*Session, string) {
-	poolKey := m.poolKey(input.account.ID(), input.url, input.sessionKey, requestProxyKey(ctx, input.account, input.proxyOverride))
-	if value, ok := m.sessions.Load(poolKey); ok {
+// 使用取连时已经加锁的键，避免换代理期间重新计算出另一个会话键。
+func (m *Manager) newDialSession(input connectionDialRequest) *Session {
+	if value, ok := m.sessions.Load(input.poolKey); ok {
 		value.(*Session).Close()
 	}
 	session := NewSession(input.account.ID(), m)
 	if key := strings.TrimSpace(input.sessionKey); key != "" {
 		session.ID = key
 	}
-	m.sessions.Store(poolKey, session)
-	return session, poolKey
+	m.sessions.Store(input.poolKey, session)
+	return session
 }
 
 type dialedConnection struct {
 	conn     *websocket.Conn
 	response *http.Response
 	session  *Session
-	poolKey  string
 	request  connectionDialRequest
 }
 
 func (m *Manager) wrapDialedConnection(input dialedConnection) *WsConnection {
 	wc := NewWsConnection(input.conn, input.session, input.request.url)
 	wc.account = input.request.account
-	wc.PoolKey = input.poolKey
+	wc.PoolKey = input.request.poolKey
 	wc.upstreamUserAgent = strings.TrimSpace(input.request.headers.Get("User-Agent"))
 	wc.upstreamUserAgentKnown = true
 	wc.upstreamClientIdentity = websocketClientIdentity(input.request.headers)

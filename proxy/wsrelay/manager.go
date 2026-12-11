@@ -712,24 +712,13 @@ func (m *Manager) AcquireConnection(
 		if proxy.IsStatelessWebsocketSessionID(sessionKey) {
 			dialKind = dialKindOneShot
 		}
-		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, sessionKey: sessionKey, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKind})
+		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, poolKey: key, sessionKey: sessionKey, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKind})
 		if err != nil {
 			lock.Unlock()
 			return nil, nil, err
 		}
 
-		// 存储新连接并立即占位 pending request，避免返回后才记账产生竞态
-		m.connections.Store(key, wc)
-		if m.afterConnectionStored != nil {
-			m.afterConnectionStored(wc)
-		}
-		pr, leaseErr := m.addPendingAndBeginReadLease(wc, sessionKey, kind)
-		if leaseErr == nil {
-			if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
-				wc.session.RemovePendingRequest(pr.RequestID)
-				leaseErr = earlyErr
-			}
-		}
+		pr, leaseErr := m.reserveDialedConnection(ctx, wc, sessionKey, kind)
 		if leaseErr != nil {
 			m.DiscardConnection(wc)
 			lock.Unlock()
@@ -858,23 +847,13 @@ func (m *Manager) tryAcquireBusyOverflow(
 				return nil, nil, false
 			}
 			accountLock.Unlock()
-			wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKindOverflow})
+			wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, poolKey: key, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKindOverflow})
 			if err != nil {
 				lock.Unlock()
 				log.Printf("[WS] busy overflow 新建连接失败，回落等待原连接 (account=%d): %v", account.ID(), err)
 				return nil, nil, false
 			}
-			m.connections.Store(key, wc)
-			if m.afterConnectionStored != nil {
-				m.afterConnectionStored(wc)
-			}
-			pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
-			if leaseErr == nil {
-				if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
-					wc.session.RemovePendingRequest(pr.RequestID)
-					leaseErr = earlyErr
-				}
-			}
+			pr, leaseErr := m.reserveDialedConnection(ctx, wc, slotSession, kind)
 			if leaseErr != nil {
 				m.DiscardConnection(wc)
 				lock.Unlock()
@@ -1025,22 +1004,12 @@ func (m *Manager) AcquireReusableConnection(
 			continue
 		}
 		accountLock.Unlock()
-		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKindSlot})
+		wc, err := m.createConnection(ctx, connectionDialRequest{account: account, url: wsURL, poolKey: key, sessionKey: slotSession, headers: headers, proxyOverride: proxyOverride, capacity: capacity, dialKind: dialKindSlot})
 		if err != nil {
 			lock.Unlock()
 			return nil, nil, "", err
 		}
-		m.connections.Store(key, wc)
-		if m.afterConnectionStored != nil {
-			m.afterConnectionStored(wc)
-		}
-		pr, leaseErr := m.addPendingAndBeginReadLease(wc, slotSession, kind)
-		if leaseErr == nil {
-			if earlyErr := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); earlyErr != nil {
-				wc.session.RemovePendingRequest(pr.RequestID)
-				leaseErr = earlyErr
-			}
-		}
+		pr, leaseErr := m.reserveDialedConnection(ctx, wc, slotSession, kind)
 		if leaseErr != nil {
 			m.DiscardConnection(wc)
 			lock.Unlock()
@@ -1132,6 +1101,32 @@ func (m *Manager) acquireBoundReusableSlot(ctx context.Context, account *auth.Ac
 	return nil, nil, "", false, nil
 }
 
+// 调用方持有 pool-key 锁。拨号与首个 pending 之间发生退役时，
+// 只允许发起拨号的请求使用该连接，在解锁前摘池。
+func (m *Manager) reserveDialedConnection(ctx context.Context, wc *WsConnection, sessionKey string, kind connectionCapacityKind) (*PendingRequest, error) {
+	m.connections.Store(wc.PoolKey, wc)
+	if m.afterConnectionStored != nil {
+		m.afterConnectionStored(wc)
+	}
+	pr, err := m.addPendingAndBeginReadLease(wc, sessionKey, kind)
+	if err != nil {
+		return nil, err
+	}
+	slot := wc.capacitySlot.Load()
+	m.capacityMu.Lock()
+	slot.dialing = false
+	retired := slot.retired.Load()
+	m.capacityMu.Unlock()
+	if retired {
+		m.removeConnectionFromPool(wc)
+	}
+	if err := wc.waitForEarlyReadFailure(ctx, newConnectionReadFailureGrace); err != nil {
+		wc.session.RemovePendingRequest(pr.RequestID)
+		return nil, err
+	}
+	return pr, nil
+}
+
 // addPendingAndBeginReadLease keeps the Session reservation and the pump lease
 // atomic from an acquire caller's perspective. On failure it rolls the pending
 // request back; the caller discards the unusable connection while holding its
@@ -1155,7 +1150,7 @@ func canReuseConnection(wc *WsConnection) bool {
 	if wc == nil {
 		return false
 	}
-	if !wc.IsConnected() || wc.IsExpired() || wc.IsOverAge() {
+	if !wc.IsConnected() || wc.retired() || wc.IsExpired() || wc.IsOverAge() {
 		return false
 	}
 	if wc.session == nil {
@@ -1234,7 +1229,7 @@ func logCompressionNegotiation(resp *http.Response, accountID int64) {
 
 // ReleaseConnection 释放连接（归还池）
 func (m *Manager) ReleaseConnection(wc *WsConnection) {
-	if wc == nil {
+	if wc == nil || m.releaseRetiredConnection(wc) {
 		return
 	}
 	if wc.session != nil {
@@ -1315,7 +1310,7 @@ func (m *Manager) dropResponseConnBindings(wc *WsConnection) {
 // responseConnBindingLiveLocked requires respConnMu. Pool identity prevents a
 // late completion for a replaced socket from keeping the old socket alive.
 func (m *Manager) responseConnBindingLiveLocked(wc *WsConnection) bool {
-	if wc == nil || wc.responseBindingsDisabled || !wc.IsConnected() {
+	if wc == nil || wc.responseBindingsDisabled || wc.retired() || !wc.IsConnected() {
 		return false
 	}
 	current, ok := m.connections.Load(wc.PoolKey)

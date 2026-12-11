@@ -56,6 +56,9 @@ type connectionCapacitySlot struct {
 	accountID int64
 	kind      atomic.Int32
 	released  atomic.Bool
+	retired   atomic.Bool
+	// 从拨号占位到首个 pending 建立，受 capacityMu 保护。
+	dialing bool
 }
 
 func (slot *connectionCapacitySlot) release() {
@@ -136,7 +139,7 @@ func (m *Manager) idleCapacityConnections(input connectionCapacityRequest) []idl
 			return true
 		}
 		m.adoptConnectionCapacity(wc)
-		if connectionBudgetKind(wc) != input.kind {
+		if connectionBudgetKind(wc) != input.kind || wc.retired() {
 			return true
 		}
 		if wc.session.PendingCount() != 0 {
@@ -220,6 +223,7 @@ func (m *Manager) reserveAccountConnectionCapacity(input connectionCapacityReque
 		return nil
 	default:
 		slot := m.newCapacitySlotLocked(input.accountID)
+		slot.dialing = true
 		slot.kind.Store(int32(input.kind))
 		return slot
 	}
