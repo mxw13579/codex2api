@@ -1254,7 +1254,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 						retryExclusions.MarkStreamFailureForEvent(account.ID(), retryErr.outcome, eventType, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
 					}
 					retryOrdinal, retryLimit := retryStateForStreamEvent(retryErr.outcome, eventType, generalRetries, rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
-					log.Printf("Responses WebSocket upstream stream ended before first token, retrying (attempt %s, account %d): %s", retryAttemptProgress(retryOrdinal-1, retryLimit), account.ID(), retryErr.outcome.failureMessage)
+					log.Printf("Responses WebSocket upstream request failed, retrying (attempt %s, account %d, status %d, kind %s)", retryAttemptProgress(retryOrdinal-1, retryLimit), account.ID(), retryErr.outcome.logStatusCode, retryErr.outcome.failureKind)
 					// 有限首字超时已白等一轮；无限预算仍强制退避，避免无等待循环。
 					if !h.waitBeforeRetryWithFirstTokenTimeout(c.Request.Context(), isFirstTokenTimeoutOutcome(retryErr.outcome), retryOrdinal, retryLimit, resp) {
 						return errResponsesWSClientGone
@@ -1866,7 +1866,7 @@ func (h *Handler) streamResponsesWSUpstream(
 
 	resp.Body.Close()
 	if outcome.penalize {
-		recyclePooledClient(account, proxyURL)
+		recycleStreamClientOnFailure(account, proxyURL, viaWebsocket, outcome, readErr)
 		h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 		if !preserveAffinity {
 			h.store.UnbindSessionAffinity(affinityKey, account.ID())

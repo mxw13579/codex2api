@@ -2599,6 +2599,16 @@ func classifyStreamOutcome(ctxErr, readErr, writeErr error, gotTerminal bool) st
 	}
 }
 
+// 重试和账号处罚也覆盖业务错误。只有 HTTP 读流失败且原始错误指向连接故障时才回收客户端。
+func recycleStreamClientOnFailure(account *auth.Account, proxyURL string, viaWebsocket bool, outcome streamOutcome, readErr error) {
+	if viaWebsocket || outcome.logStatusCode != logStatusUpstreamStreamBreak || outcome.failureKind != "transport" {
+		return
+	}
+	if shouldRecyclePooledClient(readErr) && !isWebsocketUpstreamClose(readErr) {
+		recyclePooledClient(account, proxyURL)
+	}
+}
+
 func classifyResponseFailedOutcome(payload []byte) streamOutcome {
 	statusCode := responseFailedStatusCode(payload)
 	errorBody := responseFailedErrorBody(payload)
@@ -5549,8 +5559,8 @@ func (h *Handler) Responses(c *gin.Context) {
 					RequestedServiceTier: serviceTier, ActualServiceTier: actualServiceTier,
 					ErrorMessage: usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage),
 				}, promptPolicyIncidentID, usage)
-				log.Printf("OpenAI Responses 上游流在首包前断开，重置连接并重试 (attempt %s, account %d): %s", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.failureMessage)
-				recyclePooledClient(account, proxyURL)
+				log.Printf("OpenAI Responses 上游响应失败，重试 (attempt %s, account %d, status %d, kind %s)", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.logStatusCode, outcome.failureKind)
+				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 				if isFirstTokenTimeoutOutcome(outcome) {
 					retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
 				} else {
@@ -5711,7 +5721,7 @@ func (h *Handler) Responses(c *gin.Context) {
 
 			resp.Body.Close()
 			if outcome.penalize {
-				recyclePooledClient(account, proxyURL)
+				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 				h.store.UnbindSessionAffinity(affinityKey, account.ID())
 			} else if outcome.logStatusCode == http.StatusOK {
@@ -6840,9 +6850,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					ErrorMessage: usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage),
 				}, promptPolicyIncidentID, usage)
 			}
-			log.Printf("上游流在首包前断开，重置连接并重试 (attempt %s, account %d, /v1/responses): %s", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.failureMessage)
+			log.Printf("上游响应失败，重试 (attempt %s, account %d, /v1/responses, status %d, kind %s)", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.logStatusCode, outcome.failureKind)
 			if safePreflight == nil {
-				recyclePooledClient(account, proxyURL)
+				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			} // safe attempts already own a fresh, non-replaying transport
 			if isFirstTokenTimeoutOutcome(outcome) {
 				retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
@@ -7025,7 +7035,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 		if outcome.penalize {
 			if safePreflight == nil {
-				recyclePooledClient(account, proxyURL)
+				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			} // safe attempts close only their own sender, including final failure
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			h.store.UnbindSessionAffinity(affinityKey, account.ID())
@@ -9145,8 +9155,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				RequestedServiceTier: serviceTier, ActualServiceTier: actualServiceTier,
 				ErrorMessage: usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage),
 			}, promptPolicyIncidentID, usage)
-			log.Printf("上游流在首包前断开，重置连接并重试 (attempt %s, account %d, /v1/chat/completions): %s", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.failureMessage)
-			recyclePooledClient(account, proxyURL)
+			log.Printf("上游响应失败，重试 (attempt %s, account %d, /v1/chat/completions, status %d, kind %s)", retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.logStatusCode, outcome.failureKind)
+			recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			if isFirstTokenTimeoutOutcome(outcome) {
 				retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
 			} else {
@@ -9303,7 +9313,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 		resp.Body.Close()
 		if outcome.penalize {
-			recyclePooledClient(account, proxyURL)
+			recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			h.store.UnbindSessionAffinity(affinityKey, account.ID())
 		} else if outcome.logStatusCode == http.StatusOK {

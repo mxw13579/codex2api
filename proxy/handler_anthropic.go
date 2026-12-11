@@ -1973,9 +1973,9 @@ func (h *Handler) Messages(c *gin.Context) {
 				RequestedServiceTier: serviceTier, ActualServiceTier: actualServiceTier,
 				ErrorMessage: usageLogFailureMessage(outcome.logStatusCode, outcome.failureMessage),
 			}, promptPolicyIncidentID, usage)
-			log.Printf("上游流在首包前断开，重试 (attempt %s, account %d, /v1/messages): %s",
-				retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.failureMessage)
-			recyclePooledClient(account, proxyURL)
+			log.Printf("上游响应失败，重试 (attempt %s, account %d, /v1/messages, status %d, kind %s)",
+				retryAttemptProgress(attempt, maxRetries), account.ID(), outcome.logStatusCode, outcome.failureKind)
+			recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			syncAnthropicUsageStateForAccount(h.store, account, resp)
 			if isFirstTokenTimeoutOutcome(outcome) {
 				retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
@@ -2115,7 +2115,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			NoteClaudeGatedModelSuccess(h.store, account, attemptEffectiveModel)
 		}
 		if outcome.penalize {
-			recyclePooledClient(account, proxyURL)
+			recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			h.store.UnbindSessionAffinity(affinityKey, account.ID())
 		} else if outcome.logStatusCode == http.StatusOK {
