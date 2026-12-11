@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -275,4 +276,51 @@ func TestSidecarDualLaneConcurrencyAndDedupNormalization(t *testing.T) {
 
 	// Verify database package constant alignment
 	_ = database.PromptFilterLogPriorityLow
+}
+
+func TestSidecarV110PolicyShadowActionTierAndCodingCacheDedup(t *testing.T) {
+	// 1. Coding multi-turn cache key ignores hasToolHistory/multiTurn and normalizes dynamic IDs
+	p1 := promptfilter.DefaultSidecarPolicyConfig()
+	d1 := promptfilter.SidecarPolicyDigest(p1)
+	sRound1 := &promptfilter.EnvelopeStructure{HasCodingTools: true, HasToolHistory: false, InputItemCount: 1}
+	sRound2 := &promptfilter.EnvelopeStructure{HasCodingTools: true, HasToolHistory: true, InputItemCount: 6}
+	k1 := sidecarCacheKeyFor("http://sidecar:18081", d1, "fix bug req=550e8400-e29b-41d4-a716-446655440000 <current_date>2026-12-11</current_date>", "", 0, sRound1)
+	k2 := sidecarCacheKeyFor("http://sidecar:18081", d1, "fix bug req=11111111-2222-3333-4444-555555555555 <current_date>2026-12-12</current_date>", "", 0, sRound2)
+	if k1 != k2 {
+		t.Fatalf("coding Round 1 & Round 2 cache keys must match: %q != %q", k1, k2)
+	}
+	p2 := p1
+	p2.Categories.Jailbreak.BlockThreshold = 0.42
+	d2 := promptfilter.SidecarPolicyDigest(p2)
+	k3 := sidecarCacheKeyFor("http://sidecar:18081", d2, "fix bug req=550e8400-e29b-41d4-a716-446655440000 <current_date>2026-12-11</current_date>", "", 0, sRound1)
+	if k1 == k3 {
+		t.Fatalf("changing policy threshold must change cache key digest")
+	}
+
+	// 2. Category action="shadow" under global mode="enforce" keeps ActionAllow + ReviewFlagged + tier metadata
+	v := applyPromptSidecarResponse(promptfilter.Verdict{Action: promptfilter.ActionAllow}, sidecarResponse{
+		Action:     "shadow",
+		RawAction:  "block",
+		Score:      92,
+		Confidence: 0.88,
+		Categories: []string{"political"},
+		Reason:     "L1-B block political (p_unsafe=0.880, th=0.85)",
+		Tier:       "L1-B",
+		LatencyMS:  612.4,
+	}, promptfilter.GuardModeEnforce, 615)
+	if v.Action != promptfilter.ActionAllow {
+		t.Fatalf("category shadow under enforce must keep ActionAllow, got %q", v.Action)
+	}
+	if !v.Reviewed || !v.ReviewFlagged {
+		t.Fatalf("category shadow must set Reviewed & ReviewFlagged")
+	}
+	if v.ReviewRequestMode != "L1-B" {
+		t.Fatalf("ReviewRequestMode = %q, want L1-B", v.ReviewRequestMode)
+	}
+	if v.ReviewLatencyMS == nil || *v.ReviewLatencyMS != 612 {
+		t.Fatalf("ReviewLatencyMS = %v, want 612", v.ReviewLatencyMS)
+	}
+	if !strings.Contains(v.ReviewReason, "[tier: L1-B]") || !strings.Contains(v.ReviewReason, "[raw_action: block]") {
+		t.Fatalf("ReviewReason missing structured tier/raw_action: %q", v.ReviewReason)
+	}
 }

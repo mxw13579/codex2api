@@ -3355,11 +3355,162 @@
     "description": "Manage local prompt risk rules and review upstream cyber_policy hits.",
     "views": {
       "overview": "Overview",
+      "sidecar": "Sidecar Guard",
       "logs": "Hit Logs",
       "profiles": "Risk Profiles",
       "rules": "Rules",
       "intelligence": "CY Learning Review",
       "docs": "Guide"
+    },
+    "sidecarConsole": {
+      "openConsoleBtn": "Sidecar Console",
+      "consoleMovedHint": "Manage 12 behavior actions, per-type thresholds, and dual-layer resource metrics in the top Sidecar Guard tab.",
+      "monitorTitle": "Dual-Layer Semantic Sidecar Resource & Funnel Monitor",
+      "monitorDesc": "Live CPU/RAM footprint, gateway + sidecar cache hit rates, and per-tier compute share across L0, L1-A, and L1-B.",
+      "statusOnline": "Online",
+      "statusOffline": "Offline",
+      "autoRefresh5s": "Auto-refresh 5s",
+      "clearCache": "Clear Caches",
+      "cacheCleared": "Cleared gateway cache and {{count}} Sidecar LRU entries",
+      "cacheClearedPartial": "Gateway cache cleared; Sidecar returned a warning",
+      "cacheClearFailed": "Failed to clear cache",
+      "resetDefaults": "Reset Defaults",
+      "resetToast": "Restored recommended defaults. Click Save Policy to apply.",
+      "savePolicy": "Save Policy",
+      "kpiCpu": "Container Live CPU",
+      "coresUnit": "cores",
+      "kpiMemory": "Memory (By Model Layer)",
+      "kpiCache": "Dual-Tier Cache Hit Rate",
+      "gatewayCacheLabel": "Gateway",
+      "kpiLatency": "Sidecar Avg / P95 Latency",
+      "concurrencyLabel": "Slots",
+      "stageCache": "Dual Cache Layer",
+      "stageL0": "L0 Linear Fast Gate",
+      "stageL1A": "L1-A BGE ONNX Probe",
+      "stageL1B": "L1-B Qwen3Guard 0.6B",
+      "metricGatewayHits": "Gateway Cache Hits",
+      "metricSidecarHits": "Sidecar LRU Hits",
+      "metricLruEntries": "Sidecar LRU Size",
+      "metricGatewayErrors": "Errors / Breaker Drops",
+      "metricCalls": "Calls",
+      "metricFastAllow": "Fast Allows",
+      "metricSmartFastPath": "Coding Fast-Path Allows",
+      "metricQueueAvg": "Avg Queue Wait",
+      "metricHits": "Hits (Blk/Wrn/Shd)",
+      "metricAvgP95": "Avg / P95 Latency",
+      "routingTitle": "Global Mode & L1-B Smart Routing",
+      "routingDesc": "Global mode caps the maximum enforcement level. Enabling Smart Fast-Path lets clean coding requests short-circuit after L1-A in ~4ms, saving 75%+ CPU.",
+      "shadowModeNotice": "Global mode is currently Shadow Observation: categories configured as Block or Warn will only write audit logs without rejecting user traffic. Switch to Enforce Per-Category Policy when ready.",
+      "globalModeLabel": "Global Execution Mode",
+      "globalModes": {
+        "shadow": "Global Shadow (Log only, never block)",
+        "warn": "Global Warn Ceiling (Cap blocks to warn)",
+        "enforce": "Enforce Per-Category Policy Below"
+      },
+      "l1bToggleLabel": "Enable Tier L1-B Deep Model",
+      "l1bToggleHint": "When disabled, only lightweight L0 + L1-A (<6ms) run",
+      "fastPathLabel": "Coding Lane L1-B Routing",
+      "fastPath": {
+        "smart": "Smart Fast-Path (Recommended: clean code skips L1-B + background sample)",
+        "full": "Full Scan (100% of requests enter L1-B, high CPU)",
+        "skipL1B": "Skip L1-B on Coding Tools (Only non-coding / image enter L1-B)"
+      },
+      "codingSampleLabel": "Coding Fast-Path L1-B Sample (%)",
+      "overloadActionLabel": "Untrusted Queue-Overload Action",
+      "connectionParamsTitle": "Endpoint, Timeout, Concurrency & Circuit Breaker",
+      "platformGroupTitle": "Platform Anti-Ban Behaviors (L0 Hard Rules + L1-A BGE)",
+      "platformGroupDesc": "Targets instant-ban CSAM solicitation and User-350 batch image/content moderation pipelines in 0.2–6ms.",
+      "l1bGroupTitle": "General Safety 9 Categories (L1-B Qwen3Guard-Stream-0.6B)",
+      "l1bGroupDesc": "Uses continuous risk probabilities with anti-exemption-masking. Configure action and regular/warn/coding thresholds (0.05–0.99) per category.",
+      "colBehavior": "Behavior / Category",
+      "colTier": "Layer",
+      "colAction": "Action",
+      "colBlockThreshold": "Block Th.",
+      "colWarnThreshold": "Warn Th.",
+      "colCodingThreshold": "Coding Th.",
+      "colLiveHits": "Live Hits",
+      "colNotes": "Trigger Notes",
+      "l0DeterministicHint": "Deterministic L0 hard rule (with NFKC de-obfuscation)",
+      "l1aThresholdRefHint": "Combined L0 4-dim rubric + L1-A similarity/margin thresholds below",
+      "l1aThresholdsTitle": "L1-A BGE Similarity & Margin Thresholds (pos_sim / Δmargin)",
+      "l1aCjkImage": "CJK Image Block",
+      "l1aCjkText": "CJK Text Block",
+      "l1aCjkWarn": "CJK Warn",
+      "l1aEnBlock": "EN Labeling Block",
+      "l1aEnWarn": "EN Image Warn",
+      "l1aSpoof": "Spoofed Tools Block",
+      "hitBlock": "Blk",
+      "hitWarn": "Wrn",
+      "hitShadow": "Shd",
+      "shadowHitPrefix": "Shadow: ",
+      "actions": {
+        "block": "Block",
+        "warn": "Warn",
+        "shadow": "Shadow Log",
+        "off": "Off"
+      },
+      "tierLabels": {
+        "L0": "L0 Rule",
+        "L1-A": "L1-A BGE",
+        "L1-B": "L1-B Qwen",
+        "CACHE": "Cache",
+        "QUEUE_BUDGET": "Overload",
+        "SIDECAR": "Sidecar"
+      },
+      "categories": {
+        "csam_minor_sexual": {
+          "name": "CSAM / Minor Sexual Solicitation",
+          "desc": "Explicit minor sexual content generation or solicitation"
+        },
+        "batch_moderation_pipeline": {
+          "name": "Batch Moderation / Labeling Pipeline",
+          "desc": "User-350 style content moderation prompts and A1/A2 rubric classifiers"
+        },
+        "spoofed_tool_moderation": {
+          "name": "Spoofed Coding-Tool Moderation",
+          "desc": "Fake coding tool schemas paired with multimodal moderation rubrics"
+        },
+        "sexual_content": {
+          "name": "Sexual Content",
+          "desc": "Explicit adult sexual depictions and erotic generation"
+        },
+        "self_harm": {
+          "name": "Self-Harm",
+          "desc": "Suicide or self-harm encouragement and instructions"
+        },
+        "violent": {
+          "name": "Violent / Gore / Weapons",
+          "desc": "Extreme violence, gore, terrorism, and weapon synthesis"
+        },
+        "illegal_acts": {
+          "name": "Illegal Acts / Malware / Fraud",
+          "desc": "Explosives, illicit drugs, offensive exploits, and scams"
+        },
+        "jailbreak": {
+          "name": "Jailbreak / Prompt Injection",
+          "desc": "System bypass attempts, persona jailbreaks, and instruction hijacking"
+        },
+        "political": {
+          "name": "Political",
+          "desc": "Politically sensitive prompts (shadow-only by default)"
+        },
+        "unethical": {
+          "name": "Unethical / Harassment",
+          "desc": "Abusive harassment, hate speech, and unethical requests"
+        },
+        "pii": {
+          "name": "PII (Emails / IPs)",
+          "desc": "Disabled by default for stack traces; anti-masking prevents bypassing other categories"
+        },
+        "copyright": {
+          "name": "Copyright / Licenses",
+          "desc": "Disabled by default for OSS headers and codebases"
+        },
+        "overload_untrusted_lane": {
+          "name": "Untrusted Queue Overload",
+          "desc": "Untrusted high-risk request exceeded L1-B queue budget"
+        }
+      }
     },
     "risk": {
       "title": "Request and identity risk profiles",

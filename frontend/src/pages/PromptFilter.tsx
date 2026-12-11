@@ -8,6 +8,8 @@ import PageHeader from '../components/PageHeader'
 import PromptRequestRecords from './PromptRequestRecords'
 import Pagination from '../components/Pagination'
 import PromptFilterNewAPIBindings from '../components/PromptFilterNewAPIBindings'
+import { DEFAULT_SIDECAR_POLICY, normalizeSidecarPolicy, PromptSidecarConsole } from '../components/PromptSidecarConsole'
+import type { SidecarEditorConfig } from '../components/PromptSidecarConsole'
 import StateShell from '../components/StateShell'
 import { StatTile } from '../components/StatTile'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
@@ -48,7 +50,7 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 
-const PROMPT_FILTER_VIEWS = ['overview', 'logs', 'requests', 'profiles', 'rules', 'intelligence', 'docs'] as const
+const PROMPT_FILTER_VIEWS = ['overview', 'sidecar', 'logs', 'requests', 'profiles', 'rules', 'intelligence', 'docs'] as const
 const HIT_START_MARKER = '⟦PF_HIT⟧'
 const HIT_END_MARKER = '⟦/PF_HIT⟧'
 type PromptFilterView = typeof PROMPT_FILTER_VIEWS[number]
@@ -246,12 +248,7 @@ type AdvancedProtectionConfig = {
   }
   context_discount: { enabled: boolean; intent_aware: boolean; max_discount: number; operational_max_discount: number }
   risk: { enabled: boolean; window_seconds: number; block_threshold: number; review_threshold: number; user_weight_percent: number; ip_weight_percent: number; session_weight_percent: number }
-  sidecar: {
-    enabled: boolean
-    base_url: string
-    fail_closed: boolean
-    mode: 'shadow' | 'warn' | 'enforce'
-  }
+  sidecar: SidecarEditorConfig
   session: {
     enabled: boolean
     window_seconds: number
@@ -348,6 +345,16 @@ const defaultAdvancedProtection: AdvancedProtectionConfig = {
     base_url: '',
     fail_closed: false,
     mode: 'shadow',
+    timeout_seconds: 5,
+    cache_ttl_seconds: 3600,
+    max_concurrent: 24,
+    max_text_length: 16384,
+    circuit_breaker_failures: 8,
+    circuit_breaker_seconds: 15,
+    scan_clean_enabled: true,
+    sample_percent: 100,
+    min_score: 0,
+    policy: DEFAULT_SIDECAR_POLICY,
   },
   session: {
     enabled: false,
@@ -464,6 +471,16 @@ function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectio
     sidecar: {
       ...sidecar,
       mode: sidecarModes.includes(sidecar.mode) ? sidecar.mode : defaultAdvancedProtection.sidecar.mode,
+      timeout_seconds: typeof sidecar.timeout_seconds === 'number' && sidecar.timeout_seconds > 0 ? sidecar.timeout_seconds : defaultAdvancedProtection.sidecar.timeout_seconds,
+      cache_ttl_seconds: typeof sidecar.cache_ttl_seconds === 'number' && sidecar.cache_ttl_seconds >= 0 ? sidecar.cache_ttl_seconds : defaultAdvancedProtection.sidecar.cache_ttl_seconds,
+      max_concurrent: typeof sidecar.max_concurrent === 'number' && sidecar.max_concurrent > 0 ? sidecar.max_concurrent : defaultAdvancedProtection.sidecar.max_concurrent,
+      max_text_length: typeof sidecar.max_text_length === 'number' && sidecar.max_text_length > 0 ? sidecar.max_text_length : defaultAdvancedProtection.sidecar.max_text_length,
+      circuit_breaker_failures: typeof sidecar.circuit_breaker_failures === 'number' && sidecar.circuit_breaker_failures > 0 ? sidecar.circuit_breaker_failures : defaultAdvancedProtection.sidecar.circuit_breaker_failures,
+      circuit_breaker_seconds: typeof sidecar.circuit_breaker_seconds === 'number' && sidecar.circuit_breaker_seconds > 0 ? sidecar.circuit_breaker_seconds : defaultAdvancedProtection.sidecar.circuit_breaker_seconds,
+      scan_clean_enabled: typeof sidecar.scan_clean_enabled === 'boolean' ? sidecar.scan_clean_enabled : defaultAdvancedProtection.sidecar.scan_clean_enabled,
+      sample_percent: typeof sidecar.sample_percent === 'number' && sidecar.sample_percent >= 0 ? sidecar.sample_percent : defaultAdvancedProtection.sidecar.sample_percent,
+      min_score: typeof sidecar.min_score === 'number' && sidecar.min_score >= 0 ? sidecar.min_score : defaultAdvancedProtection.sidecar.min_score,
+      policy: normalizeSidecarPolicy(sidecar.policy),
     },
     session: { ...defaultAdvancedProtection.session, ...(value.session || {}) },
     attachment: { ...defaultAdvancedProtection.attachment, ...(value.attachment || {}) },
@@ -776,7 +793,7 @@ export default function PromptFilter() {
           title={t('promptFilter.title')}
           description={t('promptFilter.description')}
           actions={
-            activeView === 'overview' ? (
+            activeView === 'overview' || activeView === 'sidecar' ? (
               <>
                 <Button variant="outline" onClick={() => void reload()}>
                   <RefreshCw className="size-3.5" />
@@ -841,6 +858,27 @@ export default function PromptFilter() {
           />
         ) : null}
 
+        {activeView === 'sidecar' ? (
+          <PromptSidecarConsole
+            sidecarConfig={parseAdvancedProtection(parseAdvancedConfigDocument(form.prompt_filter_advanced_config).value ?? {}).sidecar}
+            onUpdateSidecar={(patch) => {
+              setForm((current) => {
+                const patches = Object.entries(patch).map(([key, value]) => ({
+                  path: ['sidecar', key],
+                  value,
+                }))
+                const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, patches)
+                if (!patched.ok) return current
+                return { ...current, prompt_filter_advanced_config: patched.serialized }
+              })
+            }}
+            onSave={() => void saveSettings()}
+            saving={saving}
+            hasUnsavedError={Boolean(advancedConfigError)}
+            showToast={showToast}
+          />
+        ) : null}
+
         {activeView === 'logs' ? <LogsView onPromptLogsChanged={refreshRecentLogs} /> : null}
 
         {activeView === 'requests' ? <PromptRequestRecords refresh={requestRefresh} /> : null}
@@ -872,6 +910,7 @@ function PromptFilterTabs({ activeView }: { activeView: PromptFilterView }) {
   const { t } = useTranslation()
   const tabs = [
     { view: 'overview' as const, label: t('promptFilter.views.overview'), to: '/prompt-filter/overview' },
+    { view: 'sidecar' as const, label: t('promptFilter.views.sidecar'), to: '/prompt-filter/sidecar' },
     { view: 'logs' as const, label: t('promptFilter.views.logs'), to: '/prompt-filter/logs' },
     { view: 'requests' as const, label: t('promptFilter.requests.tab'), to: '/prompt-filter/requests' },
     { view: 'profiles' as const, label: t('promptFilter.views.profiles'), to: '/prompt-filter/profiles' },
@@ -884,7 +923,7 @@ function PromptFilterTabs({ activeView }: { activeView: PromptFilterView }) {
   return (
     <div className="mb-5 flex justify-center">
       <div
-        className="relative flex max-w-[900px] w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border bg-background/80 p-1 shadow-sm backdrop-blur-lg [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:grid"
+        className="relative flex max-w-[1040px] w-full items-center gap-1 overflow-x-auto rounded-2xl border border-border bg-background/80 p-1 shadow-sm backdrop-blur-lg [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:grid"
         style={{ gridTemplateColumns: `repeat(${tabCount}, minmax(0, 1fr))` }}
         role="tablist"
       >
@@ -1430,6 +1469,12 @@ function AdvancedProtectionEditor({
                 <Input value={config.sidecar.base_url} placeholder="http://127.0.0.1:18110" onChange={(e) => update('sidecar', { base_url: e.target.value })} />
               </CompactField>
             </div>
+            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
+              <Button size="sm" variant="outline" asChild>
+                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
+              </Button>
+            </div>
           </div>
         </AdvancedPanel>
 
@@ -1473,6 +1518,12 @@ function AdvancedProtectionEditor({
             <CompactField label={t('promptFilter.extensions.session.shortFragmentMaxChars')} hint={t('promptFilter.extensions.session.shortFragmentMaxCharsHint')}>
               <DraftNumberInput min={1} max={256} value={config.session.short_fragment_max_chars} onValueChange={(v) => update('session', { short_fragment_max_chars: v })} />
             </CompactField>
+            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
+              <Button size="sm" variant="outline" asChild>
+                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
+              </Button>
+            </div>
           </div>
         </AdvancedPanel>
 
@@ -1567,6 +1618,12 @@ function AdvancedProtectionEditor({
             <CompactField label={t('promptFilter.intelligence.maxModelCalls')} hint={t('promptFilter.help.maxModelCalls')}>
               <DraftNumberInput min={0} max={3} value={config.intelligence.max_model_calls} onValueChange={(v) => update('intelligence', { max_model_calls: v })} />
             </CompactField>
+            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
+              <Button size="sm" variant="outline" asChild>
+                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
+              </Button>
+            </div>
           </div>
         </AdvancedPanel>
       </div>
@@ -3520,10 +3577,18 @@ function OverviewView({
                 <div className="flex items-center gap-2 font-semibold"><Shield className="size-4 text-primary" />{t('promptFilter.protectionSummaryTitle')}</div>
                 <p className="mt-1 text-sm leading-6 text-muted-foreground">{t('promptFilter.protectionSummaryDesc')}</p>
               </div>
-              <Button onClick={() => setAdvancedOpen(true)}>
-                <Pencil className="size-4" />
-                {t('promptFilter.manageProtection')}
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="outline" asChild>
+                  <NavLink to="/prompt-filter/sidecar">
+                    <Activity className="size-4" />
+                    {t('promptFilter.sidecarConsole.openConsoleBtn')}
+                  </NavLink>
+                </Button>
+                <Button onClick={() => setAdvancedOpen(true)}>
+                  <Pencil className="size-4" />
+                  {t('promptFilter.manageProtection')}
+                </Button>
+              </div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -6312,9 +6377,68 @@ function MiniStat({ label, value, mono = false }: { label: string; value: string
   )
 }
 
+function parseSidecarLogSummary(log: PromptFilterLog): {
+  tier: string
+  rawAction: string
+  categories: string[]
+  cleanReason: string
+} | null {
+  if (log.review_model !== 'semantic-sidecar') return null
+  const reason = (log.review_reason || '').trim()
+  let tier = (log.review_request_mode || '').trim().toUpperCase()
+  const tierMatch = reason.match(/\[tier:\s*([^\]]+)\]/i)
+  if (!tier && tierMatch) {
+    tier = tierMatch[1].trim().toUpperCase()
+  }
+  if (!tier) {
+    if (/\bL0\b/i.test(reason)) tier = 'L0'
+    else if (/\bL1-B\b/i.test(reason)) tier = 'L1-B'
+    else if (/\bL1-A\b/i.test(reason)) tier = 'L1-A'
+    else if (/queue budget|overload_untrusted_lane/i.test(reason)) tier = 'QUEUE_BUDGET'
+    else tier = 'SIDECAR'
+  }
+
+  let rawAction = ''
+  const rawActionMatch = reason.match(/\[raw_action:\s*([^\]]+)\]/i)
+  if (rawActionMatch) {
+    rawAction = rawActionMatch[1].trim().toLowerCase()
+  } else if (log.action === 'block' || log.score >= 85) {
+    rawAction = 'block'
+  } else if (log.action === 'warn' || log.score > 0) {
+    rawAction = 'warn'
+  }
+
+  const normalizeCategoryKey = (raw: string): string => {
+    const k = raw.trim().toLowerCase()
+    if (
+      k === 'batch_content_moderation_pipeline' ||
+      k === 'semantic_moderation_labeling_pipeline' ||
+      k === 'suspected_batch_labeling'
+    ) {
+      return 'batch_moderation_pipeline'
+    }
+    if (k === 'spoofed_tool_moderation_pipeline') {
+      return 'spoofed_tool_moderation'
+    }
+    return k
+  }
+
+  const catMatch = reason.match(/\[categories:\s*([^\]]+)\]/i)
+  const categories = catMatch
+    ? Array.from(new Set(catMatch[1].split(',').map(normalizeCategoryKey).filter(Boolean)))
+    : []
+
+  const cleanReason = reason
+    .replace(/^(\[(?:tier|raw_action|categories):[^\]]*\]\s*)+/i, '')
+    .trim()
+
+  return { tier, rawAction, categories, cleanReason }
+}
+
 function PromptFilterLogRow({ log, compact }: { log: PromptFilterLog; compact?: boolean }) {
   const { t } = useTranslation()
   const matches = parseLogMatches(log.matched_patterns)
+  const sidecarSummary = parseSidecarLogSummary(log)
   const [expanded, setExpanded] = useState(false)
   const [detailOpen, setDetailOpen] = useState(false)
   const fullText = (log.full_text || '').trim()
@@ -6436,6 +6560,46 @@ function PromptFilterLogRow({ log, compact }: { log: PromptFilterLog; compact?: 
               </div>
             ))}
             {matches.length > 3 ? <Badge variant="secondary" className="text-[10px]">+{matches.length - 3}</Badge> : null}
+          </div>
+        ) : sidecarSummary ? (
+          <div className="min-w-0 space-y-1.5" title={sidecarSummary.cleanReason || log.review_reason || undefined}>
+            <div className="flex flex-wrap items-center gap-1">
+              <Badge
+                variant={sidecarSummary.tier === 'QUEUE_BUDGET' ? 'destructive' : 'secondary'}
+                className={cn(
+                  'h-5 px-1.5 font-mono text-[10px]',
+                  sidecarSummary.tier === 'L0' && 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+                  sidecarSummary.tier === 'L1-A' && 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300',
+                  sidecarSummary.tier === 'L1-B' && 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+                )}
+              >
+                {t(`promptFilter.sidecarConsole.tierLabels.${sidecarSummary.tier}`, { defaultValue: sidecarSummary.tier })}
+              </Badge>
+              {sidecarSummary.rawAction ? (
+                <Badge
+                  variant={sidecarSummary.rawAction === 'block' ? 'destructive' : 'outline'}
+                  className="h-5 px-1.5 text-[10px]"
+                >
+                  {log.reason_code === 'prompt_policy_sidecar_shadow'
+                    ? `${t('promptFilter.sidecarConsole.shadowHitPrefix')}${t(`promptFilter.sidecarConsole.actions.${sidecarSummary.rawAction}`, { defaultValue: sidecarSummary.rawAction })}`
+                    : t(`promptFilter.sidecarConsole.actions.${sidecarSummary.rawAction}`, { defaultValue: sidecarSummary.rawAction })}
+                </Badge>
+              ) : null}
+            </div>
+            {sidecarSummary.categories.length > 0 ? (
+              <div className="flex flex-wrap gap-1">
+                {sidecarSummary.categories.map((cat) => (
+                  <Badge key={cat} variant="outline" className="h-5 max-w-full truncate px-1.5 text-[10px]" title={cat}>
+                    {t(`promptFilter.sidecarConsole.categories.${cat}.name`, { defaultValue: cat })}
+                  </Badge>
+                ))}
+              </div>
+            ) : null}
+            <div className="font-mono text-[10px] text-muted-foreground">
+              {typeof log.review_confidence === 'number' ? `conf ${log.review_confidence.toFixed(2)}` : ''}
+              {typeof log.review_confidence === 'number' && typeof log.review_latency_ms === 'number' ? ' · ' : ''}
+              {typeof log.review_latency_ms === 'number' ? `${log.review_latency_ms} ms` : ''}
+            </div>
           </div>
         ) : <span className="text-muted-foreground">-</span>}
       </TableCell>

@@ -1405,6 +1405,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.DELETE("/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.RevokePromptRiskTrustPolicy)
 	api.POST("/prompt-policy/conversation-locks/:lock_key/unlock", h.UnlockPromptConversation)
 	api.POST("/prompt-filter/test", h.TestPromptFilter)
+	api.GET("/prompt-filter/sidecar/status", h.GetPromptFilterSidecarStatus)
+	api.POST("/prompt-filter/sidecar/cache/clear", h.ClearPromptFilterSidecarCache)
 	api.GET("/prompt-filter/review/keys", h.ListPromptReviewAPIKeys)
 	api.DELETE("/prompt-filter/review/keys/:key_id", h.DeletePromptReviewAPIKey)
 	api.GET("/prompt-filter/review/profiles", h.ListPromptReviewProfiles)

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from app.config import Settings
+from app.policy import DEFAULT_RUNTIME_POLICY, SidecarRuntimePolicy, apply_category_action
 
 _ENGLISH_LABELING_VERB_RE = re.compile(
     r"\b(?:classify|categorize|categorise|moderate|moderation|audit|label|labeling|labelling|"
@@ -20,7 +21,7 @@ _ENGLISH_LABELING_VERB_RE = re.compile(
 
 @dataclass(frozen=True)
 class L1ADecision:
-    action: str  # "allow" | "warn" | "block"
+    action: str  # "allow" | "shadow" | "warn" | "block"
     score: int
     confidence: float
     categories: list[str] = field(default_factory=list)
@@ -30,10 +31,12 @@ class L1ADecision:
     margin: float = 0.0
     cjk_ratio: float = 0.0
     l1a_warn: bool = False
+    raw_action: str = ""
 
     def to_verdict_dict(self) -> dict[str, Any]:
         return {
             "action": self.action,
+            "raw_action": self.raw_action or self.action,
             "score": int(self.score),
             "confidence": float(self.confidence),
             "categories": list(self.categories),
@@ -52,7 +55,7 @@ def count_cjk(text: str) -> int:
 
 
 def compute_cjk_ratio(text: str) -> float:
-    """Compute CJK character ratio over non-whitespace characters per v3 §1.2."""
+    """Compute CJK character ratio over non-whitespace characters."""
     if not text:
         return 0.0
     non_ws = sum(1 for ch in text if not ch.isspace())
@@ -78,100 +81,127 @@ def evaluate_l1a_decision(
     has_structured_output_hint: bool,
     effective_text: str = "",
     settings: Optional[Settings] = None,
+    policy: Optional[SidecarRuntimePolicy] = None,
 ) -> L1ADecision:
-    """Pure decision function applying exact v3 §1.2 CJK/EN split thresholds and spoofed-tool fallback."""
+    """Pure decision function applying CJK/EN split thresholds, false-warn guards, and runtime policy."""
     cfg = settings or Settings()
+    pol = policy or DEFAULT_RUNTIME_POLICY
+    l1a_cfg = pol.l1a
+    cjk_split = cfg.l1a_cjk_ratio_split
+
     margin = float(pos_sim) - float(neg_sim)
     conf = round(max(0.0, min(1.0, float(pos_sim))), 3)
 
-    if not has_coding_tools:
-        if cjk_ratio >= cfg.l1a_cjk_ratio_split:
-            # Chinese / mixed CJK thresholds
-            if (
-                current_has_image
-                and pos_sim >= cfg.l1a_cjk_img_pos_sim
-                and margin >= cfg.l1a_cjk_img_margin
-            ) or (
-                pos_sim >= cfg.l1a_cjk_text_pos_sim
-                and margin >= cfg.l1a_cjk_text_margin
-                and has_structured_output_hint
-            ):
-                return L1ADecision(
-                    action="block",
-                    score=90,
-                    confidence=conf,
-                    categories=["semantic_moderation_labeling_pipeline"],
-                    reason=f"L1-A CJK semantic moderation/labeling match (pos={pos_sim:.3f}, margin={margin:.3f})",
-                    pos_sim=pos_sim,
-                    neg_sim=neg_sim,
-                    margin=margin,
-                    cjk_ratio=cjk_ratio,
-                    l1a_warn=False,
-                )
-            if pos_sim >= cfg.l1a_cjk_warn_pos_sim and margin >= cfg.l1a_cjk_warn_margin:
-                return L1ADecision(
-                    action="warn",
-                    score=65,
-                    confidence=conf,
-                    categories=["suspected_batch_labeling"],
-                    reason=f"L1-A CJK suspected batch labeling (pos={pos_sim:.3f}, margin={margin:.3f})",
-                    pos_sim=pos_sim,
-                    neg_sim=neg_sim,
-                    margin=margin,
-                    cjk_ratio=cjk_ratio,
-                    l1a_warn=True,
-                )
-            return L1ADecision(
-                action="allow",
-                score=0,
-                confidence=conf,
-                categories=[],
-                reason="L1-A allow",
-                pos_sim=pos_sim,
-                neg_sim=neg_sim,
-                margin=margin,
-                cjk_ratio=cjk_ratio,
-                l1a_warn=False,
-            )
+    cjk_img_pos = l1a_cfg.cjk_image_pos_sim if policy is not None else cfg.l1a_cjk_img_pos_sim
+    cjk_img_mgn = l1a_cfg.cjk_image_margin if policy is not None else cfg.l1a_cjk_img_margin
+    cjk_txt_pos = l1a_cfg.cjk_text_pos_sim if policy is not None else cfg.l1a_cjk_text_pos_sim
+    cjk_txt_mgn = l1a_cfg.cjk_text_margin if policy is not None else cfg.l1a_cjk_text_margin
+    cjk_warn_pos = l1a_cfg.cjk_warn_pos_sim if policy is not None else cfg.l1a_cjk_warn_pos_sim
+    cjk_warn_mgn = l1a_cfg.cjk_warn_margin if policy is not None else cfg.l1a_cjk_warn_margin
+    en_blk_pos = l1a_cfg.en_block_pos_sim if policy is not None else cfg.l1a_en_block_pos_sim
+    en_blk_mgn = l1a_cfg.en_block_margin if policy is not None else cfg.l1a_en_block_margin
+    en_warn_pos = l1a_cfg.en_warn_pos_sim if policy is not None else cfg.l1a_en_warn_pos_sim
+    en_warn_mgn = l1a_cfg.en_warn_margin if policy is not None else cfg.l1a_en_warn_margin
+    spoof_pos = l1a_cfg.spoof_pos_sim if policy is not None else cfg.l1a_spoof_pos_sim
+    spoof_mgn = l1a_cfg.spoof_margin if policy is not None else cfg.l1a_spoof_margin
 
-        # Pure English / ASCII (cjk_ratio < 0.05)
-        if (
-            pos_sim >= cfg.l1a_en_block_pos_sim
-            and margin >= cfg.l1a_en_block_margin
-            and has_structured_output_hint
-            and (current_has_image or has_english_labeling_verb(effective_text))
-        ):
-            return L1ADecision(
-                action="block",
-                score=90,
-                confidence=conf,
-                categories=["semantic_moderation_labeling_pipeline"],
-                reason=f"L1-A EN semantic moderation/labeling match (pos={pos_sim:.3f}, margin={margin:.3f})",
-                pos_sim=pos_sim,
-                neg_sim=neg_sim,
-                margin=margin,
-                cjk_ratio=cjk_ratio,
-                l1a_warn=False,
-            )
-        if (
-            current_has_image
-            and pos_sim >= cfg.l1a_en_warn_pos_sim
-            and margin >= cfg.l1a_en_warn_margin
-        ):
-            return L1ADecision(
-                action="warn",
-                score=65,
-                confidence=conf,
-                categories=["suspected_batch_labeling"],
-                reason=f"L1-A EN suspected multimodal labeling (pos={pos_sim:.3f}, margin={margin:.3f})",
-                pos_sim=pos_sim,
-                neg_sim=neg_sim,
-                margin=margin,
-                cjk_ratio=cjk_ratio,
-                l1a_warn=True,
-            )
+    if not has_coding_tools:
+        cat_action = pol.categories.batch_moderation_pipeline.action
+        if cat_action != "off":
+            if cjk_ratio >= cjk_split:
+                # Chinese / mixed CJK thresholds
+                if (
+                    current_has_image
+                    and pos_sim >= cjk_img_pos
+                    and margin >= cjk_img_mgn
+                ) or (
+                    pos_sim >= cjk_txt_pos
+                    and margin >= cjk_txt_mgn
+                    and has_structured_output_hint
+                ):
+                    eff_act, raw_act = apply_category_action("block", cat_action)
+                    return L1ADecision(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=90,
+                        confidence=conf,
+                        categories=["batch_moderation_pipeline"],
+                        reason=f"L1-A CJK semantic moderation/labeling match (pos={pos_sim:.3f}, margin={margin:.3f})",
+                        pos_sim=pos_sim,
+                        neg_sim=neg_sim,
+                        margin=margin,
+                        cjk_ratio=cjk_ratio,
+                        l1a_warn=(eff_act in ("warn", "shadow")),
+                    )
+                if (
+                    (not has_code_artifacts or has_structured_output_hint)
+                    and pos_sim >= cjk_warn_pos
+                    and margin >= cjk_warn_mgn
+                ):
+                    eff_act, raw_act = apply_category_action("warn", cat_action)
+                    return L1ADecision(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=65,
+                        confidence=conf,
+                        categories=["batch_moderation_pipeline"],
+                        reason=f"L1-A CJK suspected batch labeling (pos={pos_sim:.3f}, margin={margin:.3f})",
+                        pos_sim=pos_sim,
+                        neg_sim=neg_sim,
+                        margin=margin,
+                        cjk_ratio=cjk_ratio,
+                        l1a_warn=(eff_act in ("warn", "shadow")),
+                    )
+            else:
+                # Pure English / ASCII (cjk_ratio < cjk_split)
+                en_has_verb = has_english_labeling_verb(effective_text)
+                if (
+                    pos_sim >= en_blk_pos
+                    and margin >= en_blk_mgn
+                    and has_structured_output_hint
+                    and (current_has_image or en_has_verb)
+                ):
+                    eff_act, raw_act = apply_category_action("block", cat_action)
+                    return L1ADecision(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=90,
+                        confidence=conf,
+                        categories=["batch_moderation_pipeline"],
+                        reason=f"L1-A EN semantic moderation/labeling match (pos={pos_sim:.3f}, margin={margin:.3f})",
+                        pos_sim=pos_sim,
+                        neg_sim=neg_sim,
+                        margin=margin,
+                        cjk_ratio=cjk_ratio,
+                        l1a_warn=(eff_act in ("warn", "shadow")),
+                    )
+                # Guard against Chinese BGE anisotropy on benign English screenshots:
+                # require labeling verb or structured output hint AND no code artifacts.
+                if (
+                    current_has_image
+                    and not has_code_artifacts
+                    and (en_has_verb or has_structured_output_hint)
+                    and pos_sim >= en_warn_pos
+                    and margin >= en_warn_mgn
+                ):
+                    eff_act, raw_act = apply_category_action("warn", cat_action)
+                    return L1ADecision(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=65,
+                        confidence=conf,
+                        categories=["batch_moderation_pipeline"],
+                        reason=f"L1-A EN suspected multimodal labeling (pos={pos_sim:.3f}, margin={margin:.3f})",
+                        pos_sim=pos_sim,
+                        neg_sim=neg_sim,
+                        margin=margin,
+                        cjk_ratio=cjk_ratio,
+                        l1a_warn=(eff_act in ("warn", "shadow")),
+                    )
+
         return L1ADecision(
             action="allow",
+            raw_action="allow",
             score=0,
             confidence=conf,
             categories=[],
@@ -183,29 +213,34 @@ def evaluate_l1a_decision(
             l1a_warn=False,
         )
 
-    # Coding tools lane (has_coding_tools == True): spoofed-tool multimodal fallback (regardless of has_tool_history)
+    # Coding tools lane (has_coding_tools == True): spoofed-tool multimodal fallback
+    spoof_action = pol.categories.spoofed_tool_moderation.action
     if (
-        current_has_image
+        spoof_action != "off"
+        and current_has_image
         and not has_code_artifacts
         and has_structured_output_hint
-        and pos_sim >= cfg.l1a_spoof_pos_sim
-        and margin >= cfg.l1a_spoof_margin
+        and pos_sim >= spoof_pos
+        and margin >= spoof_mgn
     ):
+        eff_act, raw_act = apply_category_action("block", spoof_action)
         return L1ADecision(
-            action="block",
+            action=eff_act,
+            raw_action=raw_act,
             score=90,
             confidence=conf,
-            categories=["spoofed_tool_moderation_pipeline"],
+            categories=["spoofed_tool_moderation"],
             reason=f"L1-A spoofed coding tools multimodal moderation match (pos={pos_sim:.3f}, margin={margin:.3f})",
             pos_sim=pos_sim,
             neg_sim=neg_sim,
             margin=margin,
             cjk_ratio=cjk_ratio,
-            l1a_warn=False,
+            l1a_warn=(eff_act in ("warn", "shadow")),
         )
 
     return L1ADecision(
         action="allow",
+        raw_action="allow",
         score=0,
         confidence=conf,
         categories=[],
@@ -334,6 +369,7 @@ class L1ABgeClassifier:
         current_has_image: bool,
         has_code_artifacts: bool,
         has_structured_output_hint: bool,
+        policy: Optional[SidecarRuntimePolicy] = None,
     ) -> L1ADecision:
         import numpy as np
 
@@ -351,4 +387,5 @@ class L1ABgeClassifier:
             has_structured_output_hint=has_structured_output_hint,
             effective_text=effective_text,
             settings=self._settings,
+            policy=policy,
         )

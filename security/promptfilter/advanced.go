@@ -351,19 +351,20 @@ type AdaptiveReviewConfig struct {
 }
 
 type SidecarConfig struct {
-	Enabled                bool   `json:"enabled"`
-	BaseURL                string `json:"base_url"`
-	TimeoutSeconds         int    `json:"timeout_seconds"`
-	FailClosed             bool   `json:"fail_closed"`
-	MinScore               int    `json:"min_score"`
-	ScanCleanEnabled       bool   `json:"scan_clean_enabled"`
-	SamplePercent          int    `json:"sample_percent"`
-	Mode                   string `json:"mode"`
-	MaxTextLength          int    `json:"max_text_length"`
-	CacheTTLSeconds        int    `json:"cache_ttl_seconds"`
-	MaxConcurrent          int    `json:"max_concurrent"`
-	CircuitBreakerFailures int    `json:"circuit_breaker_failures"`
-	CircuitBreakerSeconds  int    `json:"circuit_breaker_seconds"`
+	Enabled                bool                `json:"enabled"`
+	BaseURL                string              `json:"base_url"`
+	TimeoutSeconds         int                 `json:"timeout_seconds"`
+	FailClosed             bool                `json:"fail_closed"`
+	MinScore               int                 `json:"min_score"`
+	ScanCleanEnabled       bool                `json:"scan_clean_enabled"`
+	SamplePercent          int                 `json:"sample_percent"`
+	Mode                   string              `json:"mode"`
+	MaxTextLength          int                 `json:"max_text_length"`
+	CacheTTLSeconds        int                 `json:"cache_ttl_seconds"`
+	MaxConcurrent          int                 `json:"max_concurrent"`
+	CircuitBreakerFailures int                  `json:"circuit_breaker_failures"`
+	CircuitBreakerSeconds  int                  `json:"circuit_breaker_seconds"`
+	Policy                 *SidecarPolicyConfig `json:"policy,omitempty"`
 }
 
 type SessionConfig struct {
@@ -1168,6 +1169,10 @@ func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
 	}
 	if cfg.Sidecar.CircuitBreakerSeconds > 3600 {
 		cfg.Sidecar.CircuitBreakerSeconds = 3600
+	}
+	if cfg.Sidecar.Policy != nil {
+		normalizedPolicy := NormalizeSidecarPolicyConfig(*cfg.Sidecar.Policy)
+		cfg.Sidecar.Policy = &normalizedPolicy
 	}
 	if cfg.Session.WindowSeconds <= 0 {
 		cfg.Session.WindowSeconds = d.Session.WindowSeconds

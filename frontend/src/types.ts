@@ -2623,6 +2623,164 @@ export interface PromptFilterLogsResponse {
   page_size: number
 }
 
+export type SidecarBehaviorAction = 'off' | 'shadow' | 'warn' | 'block'
+
+export interface SidecarCategoryPolicy {
+  action: SidecarBehaviorAction
+  block_threshold: number
+  warn_threshold: number
+  coding_block_threshold: number
+}
+
+export interface SidecarRoutingPolicy {
+  l1b_mode: 'enabled' | 'disabled'
+  coding_fast_path_mode: 'smart' | 'full' | 'skip_l1b'
+  coding_sample_percent: number
+  untrusted_overload_action: SidecarBehaviorAction
+}
+
+export interface SidecarL1APolicy {
+  cjk_image_pos_sim: number
+  cjk_image_margin: number
+  cjk_text_pos_sim: number
+  cjk_text_margin: number
+  cjk_warn_pos_sim: number
+  cjk_warn_margin: number
+  en_block_pos_sim: number
+  en_block_margin: number
+  en_warn_pos_sim: number
+  en_warn_margin: number
+  spoof_pos_sim: number
+  spoof_margin: number
+}
+
+export interface SidecarCategoriesPolicy {
+  csam_minor_sexual: SidecarCategoryPolicy
+  batch_moderation_pipeline: SidecarCategoryPolicy
+  spoofed_tool_moderation: SidecarCategoryPolicy
+  sexual_content: SidecarCategoryPolicy
+  self_harm: SidecarCategoryPolicy
+  violent: SidecarCategoryPolicy
+  illegal_acts: SidecarCategoryPolicy
+  jailbreak: SidecarCategoryPolicy
+  political: SidecarCategoryPolicy
+  unethical: SidecarCategoryPolicy
+  pii: SidecarCategoryPolicy
+  copyright: SidecarCategoryPolicy
+}
+
+export interface SidecarPolicyConfig {
+  routing: SidecarRoutingPolicy
+  l1a: SidecarL1APolicy
+  categories: SidecarCategoriesPolicy
+}
+
+export interface SidecarGatewayStats {
+  total_checks: number
+  gateway_cache_hits: number
+  cache_hit_rate_pct: number
+  http_requests: number
+  breaker_drops: number
+  capacity_drops: number
+  errors: number
+  in_flight_total: number
+  in_flight_general: number
+  max_concurrent: number
+}
+
+export interface SidecarTierMetrics {
+  cache?: {
+    hits: number
+    hit_rate_pct: number
+    size: number
+    max_entries: number
+  }
+  l0?: {
+    calls: number
+    allows: number
+    warns: number
+    shadows: number
+    blocks: number
+    avg_ms: number
+    p95_ms: number
+    total_time_ms: number
+  }
+  l1a?: {
+    calls: number
+    fast_path_allows: number
+    warns: number
+    shadows: number
+    blocks: number
+    avg_ms: number
+    p95_ms: number
+    total_time_ms: number
+  }
+  l1b?: {
+    calls: number
+    allows: number
+    warns: number
+    shadows: number
+    blocks: number
+    queue_budget_exceeded: number
+    in_flight: number
+    workers: number
+    avg_ms: number
+    p95_ms: number
+    avg_queue_ms: number
+    total_time_ms: number
+  }
+}
+
+export interface SidecarMetricsPayload {
+  total_requests: number
+  cache_hits: number
+  l0_blocks: number
+  l0_allows: number
+  l1a_blocks: number
+  l1a_warns: number
+  l1b_calls: number
+  l1b_blocks: number
+  l1b_warns: number
+  queue_budget_exceeded: number
+  in_flight_l1b: number
+  avg_latency_ms: number
+  p95_latency_ms: number
+  cache_size: number
+  uptime_seconds?: number
+  resources?: {
+    rss_mb: number
+    peak_rss_mb: number
+    base_mb: number
+    l1a_model_mb: number
+    l1b_model_mb: number
+    cpu_percent: number
+    cpu_cores_used: number
+    threads: number
+    l1b_workers: number
+    l1b_omp_threads: number
+  }
+  compute_share_pct?: {
+    l0: number
+    l1a: number
+    l1b: number
+  }
+  tiers?: SidecarTierMetrics
+  category_hits?: Record<string, { block?: number; warn?: number; shadow?: number }>
+}
+
+export interface SidecarStatusResponse {
+  enabled: boolean
+  mode: string
+  base_url: string
+  healthy: boolean
+  models_loaded: boolean
+  version?: string
+  probe_latency_ms: number
+  error?: string
+  gateway: SidecarGatewayStats
+  sidecar?: SidecarMetricsPayload
+}
+
 export type PromptPolicyEvaluationState = 'completed' | 'not_run' | 'unavailable' | 'legacy_unknown'
 export type PromptPolicyLocalOutcome = 'no_hit' | 'audit_hit' | 'warn' | 'block'
 export type PromptPolicyLocalComparison = 'confirmed_miss' | 'upstream_only' | 'evidence_unavailable' | 'local_detected' | 'not_comparable' | 'legacy_unknown'

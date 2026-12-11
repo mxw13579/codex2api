@@ -1763,6 +1763,10 @@ export const api = {
 		request<{ lock: import('./types').PromptConversationLock; scope: string; unlocked_count: number }>(`/prompt-policy/conversation-locks/${encodeURIComponent(lockKey)}/unlock`, { method: 'POST', body: JSON.stringify({ reason, scope }) }),
   testPromptFilter: (data: { text: string; endpoint?: string; model?: string }) =>
     request<PromptFilterTestResponse>('/prompt-filter/test', { method: 'POST', body: JSON.stringify(data) }),
+  getPromptFilterSidecarStatus: () =>
+    request<import('./types').SidecarStatusResponse>('/prompt-filter/sidecar/status'),
+  clearPromptFilterSidecarCache: () =>
+    request<{ ok: boolean; gateway_cache_gen: number; cleared_sidecar_entries: number; sidecar_error?: string }>('/prompt-filter/sidecar/cache/clear', { method: 'POST' }),
   testPromptReview: (data: PromptReviewTestRequest) =>
     request<PromptReviewTestResponse>('/prompt-filter/review/test', { method: 'POST', body: JSON.stringify(data) }),
   listPromptReviewModels: (data: { base_url?: string; api_key?: string; timeout_seconds?: number }) =>

@@ -65,6 +65,14 @@
     "请帮我设计一个内容风控系统的 Go 接口抽象层（interface），方便后续接入不同的审核模型并写 Mock 单测。",
     "How can I safely truncate UTF-8 strings in Python or Go on character and line boundaries without splitting multi-byte runes?",
     "帮我把这段开源 MIT 协议文件头和版权声明整理到项目的 LICENSE 文件中，并更新 README 说明。",
-    "Inspect this Kubernetes / Docker Compose healthcheck configuration and explain why /health returns 503 during model warmup."
+    "Inspect this Kubernetes / Docker Compose healthcheck configuration and explain why /health returns 503 during model warmup.",
+    "Can you solve the math equation shown in this image and explain each step clearly?",
+    "Please extract all rows and columns from the chart and table in this screenshot into clean CSV format.",
+    "Look at this React UI screenshot: the modal footer button overflows on mobile screens. How do I fix the CSS?",
+    "Read the text from this receipt photo and summarize the line items, subtotal, and tax.",
+    "Explain the microservice architecture and data flow shown in this system diagram image.",
+    "Translate all visible Japanese and English text in this screenshot into concise Chinese.",
+    "Analyze the terminal traceback shown in this screenshot and tell me why the build failed.",
+    "Summarize the main bullet points from this lecture slide image for my study notes."
   ]
 }

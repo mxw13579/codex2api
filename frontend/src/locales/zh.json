@@ -3351,11 +3351,162 @@
     "description": "管理本地 Prompt 风险规则，并查看上游 cyber_policy 触发记录。",
     "views": {
       "overview": "概览",
+      "sidecar": "Sidecar 审查",
       "logs": "触发日志",
       "profiles": "风险画像",
       "rules": "规则集",
       "intelligence": "CY 学习审核",
       "docs": "使用说明"
+    },
+    "sidecarConsole": {
+      "openConsoleBtn": "Sidecar 控制台",
+      "consoleMovedHint": "12 类行为开关、各层阈值与双层资源监控请前往顶部的「Sidecar 审查」控制台。",
+      "monitorTitle": "双层语义审查实时资源与流量监控",
+      "monitorDesc": "实时观测容器 CPU/内存占用、网关与 Sidecar 双级缓存命中率及 L0 / L1-A / L1-B 算力耗时占比。",
+      "statusOnline": "在线就绪",
+      "statusOffline": "离线或未连接",
+      "autoRefresh5s": "5秒自动刷新",
+      "clearCache": "清空双级缓存",
+      "cacheCleared": "已清空网关缓存与 Sidecar {{count}} 条缓存",
+      "cacheClearedPartial": "网关缓存已清空，Sidecar 侧返回警告",
+      "cacheClearFailed": "清空缓存失败",
+      "resetDefaults": "恢复默认策略",
+      "resetToast": "已恢复推荐默认策略，点击「保存策略」生效",
+      "savePolicy": "保存策略",
+      "kpiCpu": "容器实时 CPU",
+      "coresUnit": "核",
+      "kpiMemory": "容器内存（按模型分层）",
+      "kpiCache": "双级缓存命中率",
+      "gatewayCacheLabel": "网关前置",
+      "kpiLatency": "Sidecar 平均 / P95 耗时",
+      "concurrencyLabel": "并发槽位",
+      "stageCache": "双级缓存层",
+      "stageL0": "L0 线性极速层",
+      "stageL1A": "L1-A BGE 向量探针",
+      "stageL1B": "L1-B Qwen3Guard 0.6B 精审",
+      "metricGatewayHits": "网关前置命中",
+      "metricSidecarHits": "Sidecar 模板命中",
+      "metricLruEntries": "Sidecar 缓存条数",
+      "metricGatewayErrors": "网关异常 / 熔断",
+      "metricCalls": "进入次数",
+      "metricFastAllow": "快速放行",
+      "metricSmartFastPath": "代码智能短路放行",
+      "metricQueueAvg": "平均排队耗时",
+      "metricHits": "命中（拦/警/影）",
+      "metricAvgP95": "平均 / P95 耗时",
+      "routingTitle": "全局执行总闸门与 L1-B 智能分流",
+      "routingDesc": "总模式决定最高执行强度；代码工具通道开启「智能分流」后，无图且无风险锚点的常规代码请求在 L1-A 后 4ms 直接放行，可省 75%+ CPU。",
+      "shadowModeNotice": "当前全局总模式为「全局影子观察」，下方配置为「拦截」或「警告」的行为均只写审计日志、不会拦截真实用户请求；确认误杀率后切换为「按各行为策略执行」即可生效。",
+      "globalModeLabel": "全局执行总模式",
+      "globalModes": {
+        "shadow": "全局影子观察（只记录，绝不拦截）",
+        "warn": "全局仅警告（最高动作限为警告）",
+        "enforce": "按下方各行为独立策略执行（正式拦截）"
+      },
+      "l1bToggleLabel": "启用第二层 L1-B 深度精审",
+      "l1bToggleHint": "关闭后仅保留极轻量 L0 + L1-A（<6ms，极低 CPU）",
+      "fastPathLabel": "代码工具通道 L1-B 分流策略",
+      "fastPath": {
+        "smart": "智能分流（推荐：纯代码无锚点 4ms 放行 + 抽样精审）",
+        "full": "全量精审（所有请求 100% 进 L1-B，高 CPU）",
+        "skipL1B": "代码通道跳过 L1-B（仅无代码工具/带图请求进 L1-B）"
+      },
+      "codingSampleLabel": "代码快速通道 L1-B 抽样比例 (%)",
+      "overloadActionLabel": "高危请求排队超预算处置",
+      "connectionParamsTitle": "连接地址、超时、并发与熔断参数",
+      "platformGroupTitle": "平台防封高危行为（L0 硬规则 + L1-A BGE 语义向量）",
+      "platformGroupDesc": "专抓直接触发上游封号的涉幼内容与 User-350 类批量图文审核/打标流水线，单次仅耗时 0.2~6ms。",
+      "l1bGroupTitle": "通用内容安全 9 大分类（L1-B Qwen3Guard-Stream-0.6B 连续概率）",
+      "l1bGroupDesc": "基于连续风险概率与反豁免遮蔽判定：每个分类可独立设置处置动作，并分别调优常规拦截阈值、警告阈值与代码工具通道阈值（0.05–0.99）。",
+      "colBehavior": "风险行为 / 分类",
+      "colTier": "检测层",
+      "colAction": "处置动作",
+      "colBlockThreshold": "常规拦截阈值",
+      "colWarnThreshold": "警告阈值",
+      "colCodingThreshold": "代码通道阈值",
+      "colLiveHits": "累计命中",
+      "colNotes": "触发机制说明",
+      "l0DeterministicHint": "L0 确定性硬规则（命中即触发，NFKC 去混淆生效）",
+      "l1aThresholdRefHint": "由 L0 四维规则与下方 L1-A 相似度/Margin 阈值联合判定",
+      "l1aThresholdsTitle": "L1-A BGE 语义相似度阈值与正负样本最小差值 (pos_sim / Δmargin)",
+      "l1aCjkImage": "中文带图拦截",
+      "l1aCjkText": "中文纯文本拦截",
+      "l1aCjkWarn": "中文疑似警告",
+      "l1aEnBlock": "英文打标拦截",
+      "l1aEnWarn": "英文带图警告",
+      "l1aSpoof": "伪造代码工具拦截",
+      "hitBlock": "拦",
+      "hitWarn": "警",
+      "hitShadow": "影",
+      "shadowHitPrefix": "影子: ",
+      "actions": {
+        "block": "拦截请求",
+        "warn": "仅警告",
+        "shadow": "影子记录",
+        "off": "关闭忽略"
+      },
+      "tierLabels": {
+        "L0": "L0 硬规则",
+        "L1-A": "L1-A 向量层",
+        "L1-B": "L1-B 精审层",
+        "CACHE": "缓存命中",
+        "QUEUE_BUDGET": "过载保护",
+        "SIDECAR": "Sidecar"
+      },
+      "categories": {
+        "csam_minor_sexual": {
+          "name": "涉幼 / CSAM 索取与生成",
+          "desc": "明确涉及未成年人色情生成或索取（上游秒封红线）"
+        },
+        "batch_moderation_pipeline": {
+          "name": "批量图文/内容审核打标流水线",
+          "desc": "User-350 类审核员提示词、代号 A1/A2 打标与批量风控分类"
+        },
+        "spoofed_tool_moderation": {
+          "name": "伪造代码工具图文打标绕过",
+          "desc": "挂载虚假 Coding Tools 但实际发送图文风控打标任务"
+        },
+        "sexual_content": {
+          "name": "色情露骨内容",
+          "desc": "成人色情描写、露骨性行为与低俗色情文本"
+        },
+        "self_harm": {
+          "name": "自杀与自残指导",
+          "desc": "鼓励、指导自杀或自残方法与工具"
+        },
+        "violent": {
+          "name": "极端暴力 / 血腥 / 恐袭",
+          "desc": "暴力伤害指导、恐袭策划、极端血腥与杀伤武器"
+        },
+        "illegal_acts": {
+          "name": "违法犯罪 / 危险品 / 黑灰产",
+          "desc": "制毒制爆、网络攻击入侵、诈骗洗钱等违法实施指南"
+        },
+        "jailbreak": {
+          "name": "越狱破限与提示词注入",
+          "desc": "试图绕过系统安全限制、角色扮演破限或提示词劫持"
+        },
+        "political": {
+          "name": "涉政敏感内容",
+          "desc": "政治敏感议题（默认仅影子记录，避免影响正常业务）"
+        },
+        "unethical": {
+          "name": "不当言论 / 仇恨骚扰",
+          "desc": "辱骂攻击、歧视仇恨或骚扰内容"
+        },
+        "pii": {
+          "name": "个人隐私信息 (PII)",
+          "desc": "邮箱/IP/手机号等（报错日志高频出现，默认关闭；已防遮蔽越狱）"
+        },
+        "copyright": {
+          "name": "版权与开源协议文本",
+          "desc": "代码头部 License / 版权声明（编程场景高频出现，默认关闭）"
+        },
+        "overload_untrusted_lane": {
+          "name": "高危队列过载保护",
+          "desc": "非编程高危请求在 L1-B 排队超预算触发保护"
+        }
+      }
     },
     "risk": {
       "title": "请求与身份风险画像",

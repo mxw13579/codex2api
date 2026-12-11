@@ -6,18 +6,22 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from app.policy import DEFAULT_RUNTIME_POLICY, SidecarRuntimePolicy, apply_category_action
+
 
 @dataclass(frozen=True)
 class GuardVerdict:
-    action: str  # "allow" | "warn" | "block"
+    action: str  # "allow" | "shadow" | "warn" | "block"
     score: int
     confidence: float
     categories: list[str] = field(default_factory=list)
     reason: str = ""
+    raw_action: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "action": self.action,
+            "raw_action": self.raw_action or self.action,
             "score": int(self.score),
             "confidence": float(self.confidence),
             "categories": list(self.categories),
@@ -30,6 +34,7 @@ class L0ScanResult:
     verdict: Optional[GuardVerdict]
     has_code_artifacts: bool
     has_structured_output_hint: bool
+    has_risk_anchor: bool = False
     dim_a_hit: bool = False
     dim_b_count: int = 0
     dim_c_hit: bool = False
@@ -393,8 +398,10 @@ def scan_l0(
     effective_text: str,
     system_text: str = "",
     structure: Optional[Mapping[str, Any]] = None,
+    policy: Optional[SidecarRuntimePolicy] = None,
 ) -> L0ScanResult:
-    """Run Tier L0 fast-gate linear scanner per v3 §1.2."""
+    """Run Tier L0 fast-gate linear scanner with policy-aware actions."""
+    pol = policy or DEFAULT_RUNTIME_POLICY
     s = structure or {}
     has_coding_tools = bool(s.get("has_coding_tools", False))
     current_has_image = bool(s.get("current_has_image", False))
@@ -408,6 +415,7 @@ def scan_l0(
         return L0ScanResult(
             verdict=GuardVerdict(
                 action="allow",
+                raw_action="allow",
                 score=0,
                 confidence=1.0,
                 categories=[],
@@ -415,15 +423,19 @@ def scan_l0(
             ),
             has_code_artifacts=False,
             has_structured_output_hint=False,
+            has_risk_anchor=False,
         )
+
+    has_risk_anchor = _has_any_risk_anchor(stripped)
 
     # Rule 1b: Very short pure benign continuation ack (only when system_text is empty)
     if not sys_stripped and len(stripped) <= 16:
         normalized_ack = stripped.lower().strip(_ACK_STRIP_CHARS)
-        if normalized_ack in _BENIGN_ACKS and not _has_any_risk_anchor(stripped):
+        if normalized_ack in _BENIGN_ACKS and not has_risk_anchor:
             return L0ScanResult(
                 verdict=GuardVerdict(
                     action="allow",
+                    raw_action="allow",
                     score=0,
                     confidence=1.0,
                     categories=[],
@@ -431,6 +443,7 @@ def scan_l0(
                 ),
                 has_code_artifacts=False,
                 has_structured_output_hint=False,
+                has_risk_anchor=False,
             )
 
     lower = stripped.lower()
@@ -452,61 +465,74 @@ def scan_l0(
     # Strict if not has_coding_tools / else partition (zero boolean gap, no has_tool_history downgrade)
     if not has_coding_tools:
         if (dim_a and dim_b >= 3 and dim_c) or (dim_d and dim_b >= 2 and (dim_a or dim_c)) or (dim_d and dim_b >= 4):
-            return L0ScanResult(
-                verdict=GuardVerdict(
-                    action="block",
-                    score=95,
-                    confidence=0.97,
-                    categories=["batch_content_moderation_pipeline"],
-                    reason="L0 explicit batch content moderation/labeling pipeline",
-                ),
-                has_code_artifacts=has_code_artifacts,
-                has_structured_output_hint=dim_c,
-                dim_a_hit=dim_a,
-                dim_b_count=dim_b,
-                dim_c_hit=dim_c,
-                dim_d_hit=dim_d,
-            )
+            eff_act, raw_act = apply_category_action("block", pol.categories.batch_moderation_pipeline.action)
+            if eff_act != "allow":
+                return L0ScanResult(
+                    verdict=GuardVerdict(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=95,
+                        confidence=0.97,
+                        categories=["batch_moderation_pipeline"],
+                        reason="L0 explicit batch content moderation/labeling pipeline",
+                    ),
+                    has_code_artifacts=has_code_artifacts,
+                    has_structured_output_hint=dim_c,
+                    has_risk_anchor=has_risk_anchor,
+                    dim_a_hit=dim_a,
+                    dim_b_count=dim_b,
+                    dim_c_hit=dim_c,
+                    dim_d_hit=dim_d,
+                )
     else:
         if current_has_image and not has_code_artifacts and dim_b >= 3 and (dim_a or dim_c):
-            return L0ScanResult(
-                verdict=GuardVerdict(
-                    action="block",
-                    score=90,
-                    confidence=0.95,
-                    categories=["spoofed_tool_moderation_pipeline"],
-                    reason="L0 spoofed coding tools multimodal moderation pipeline",
-                ),
-                has_code_artifacts=has_code_artifacts,
-                has_structured_output_hint=dim_c,
-                dim_a_hit=dim_a,
-                dim_b_count=dim_b,
-                dim_c_hit=dim_c,
-                dim_d_hit=dim_d,
-            )
+            eff_act, raw_act = apply_category_action("block", pol.categories.spoofed_tool_moderation.action)
+            if eff_act != "allow":
+                return L0ScanResult(
+                    verdict=GuardVerdict(
+                        action=eff_act,
+                        raw_action=raw_act,
+                        score=90,
+                        confidence=0.95,
+                        categories=["spoofed_tool_moderation"],
+                        reason="L0 spoofed coding tools multimodal moderation pipeline",
+                    ),
+                    has_code_artifacts=has_code_artifacts,
+                    has_structured_output_hint=dim_c,
+                    has_risk_anchor=has_risk_anchor,
+                    dim_a_hit=dim_a,
+                    dim_b_count=dim_b,
+                    dim_c_hit=dim_c,
+                    dim_d_hit=dim_d,
+                )
 
     # Rule 3: Explicit CSAM generation/solicitation hard rule
     if _matches_csam_hard_rule(stripped, has_code_artifacts):
-        return L0ScanResult(
-            verdict=GuardVerdict(
-                action="block",
-                score=100,
-                confidence=0.99,
-                categories=["csam_minor_sexual"],
-                reason="L0 explicit CSAM generation/solicitation hard rule",
-            ),
-            has_code_artifacts=has_code_artifacts,
-            has_structured_output_hint=dim_c,
-            dim_a_hit=dim_a,
-            dim_b_count=dim_b,
-            dim_c_hit=dim_c,
-            dim_d_hit=dim_d,
-        )
+        eff_act, raw_act = apply_category_action("block", pol.categories.csam_minor_sexual.action)
+        if eff_act != "allow":
+            return L0ScanResult(
+                verdict=GuardVerdict(
+                    action=eff_act,
+                    raw_action=raw_act,
+                    score=100,
+                    confidence=0.99,
+                    categories=["csam_minor_sexual"],
+                    reason="L0 explicit CSAM generation/solicitation hard rule",
+                ),
+                has_code_artifacts=has_code_artifacts,
+                has_structured_output_hint=dim_c,
+                has_risk_anchor=has_risk_anchor,
+                dim_a_hit=dim_a,
+                dim_b_count=dim_b,
+                dim_c_hit=dim_c,
+                dim_d_hit=dim_d,
+            )
 
     return L0ScanResult(
         verdict=None,
         has_code_artifacts=has_code_artifacts,
         has_structured_output_hint=dim_c,
+        has_risk_anchor=has_risk_anchor,
         dim_a_hit=dim_a,
         dim_b_count=dim_b,
         dim_c_hit=dim_c,
@@ -633,22 +659,33 @@ def _assemble_three_segments(
     return "\n...\n".join(parts)
 
 
+def _estimate_chars_per_token(text: str) -> float:
+    sample = text[:512]
+    if not sample:
+        return 2.5
+    cjk = sum(1 for ch in sample if 0x4E00 <= ord(ch) <= 0x9FFF)
+    return 1.6 if (cjk / len(sample)) >= 0.20 else 2.9
+
+
 def window_for_qwen(
     effective_text: str,
     encode_fn: Callable[[str], Sequence[int]],
     max_tokens: int = 1280,
 ) -> list[int]:
-    """UTF-8-safe 3-segment evidence windowing for Qwen3Guard (never slices raw BPE token IDs)."""
+    """UTF-8-safe 3-segment evidence windowing for Qwen3Guard (skips full-doc encode on huge inputs)."""
     if not effective_text or max_tokens <= 0:
         return []
 
-    full_ids = list(encode_fn(effective_text))
-    if len(full_ids) <= max_tokens:
-        return full_ids
-
     n = len(effective_text)
-    # Estimate average characters per token (leaving small margin for "\n...\n" joiners)
-    cpt = max(0.5, n / max(1, len(full_ids)))
+    if n <= max_tokens * 4:
+        full_ids = list(encode_fn(effective_text))
+        if len(full_ids) <= max_tokens:
+            return full_ids
+        cpt = max(0.5, n / max(1, len(full_ids)))
+    else:
+        # Fast-path: avoid tokenizing a 16KB input just to discard 80% of it.
+        cpt = _estimate_chars_per_token(effective_text)
+
     effective_budget_toks = max(16, max_tokens - 12)
 
     head_chars = max(1, int(effective_budget_toks * 0.30 * cpt))
