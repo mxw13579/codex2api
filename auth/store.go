@@ -4019,6 +4019,7 @@ func (a *Account) GetLastUsedAt() time.Time {
 
 // Store 多账号管理器（数据库 + Token 缓存）
 type Store struct {
+	retireConnections                  func(int64) // 在启动前注册，账号退出调度或换代理后调用
 	proxyAuditLabels                   map[string]ProxyAuditLabel
 	mu                                 sync.RWMutex
 	accountMutationMu                  sync.Mutex // serializes account-set and scheduler mutations without nesting their locks
@@ -6824,13 +6825,14 @@ func (s *Store) reconcileDispatchState(ctx context.Context) (bool, error) {
 			if s.intelligencePaused(ctx, row.ID) {
 				qualityPaused = 1
 			}
-			if atomic.SwapInt32(&acc.IntelligencePaused, qualityPaused) != qualityPaused {
+			qualityChanged := atomic.SwapInt32(&acc.IntelligencePaused, qualityPaused) != qualityPaused
+			dispatchChanged := atomic.SwapInt32(&acc.DispatchPaused, paused) != paused
+			if qualityChanged || dispatchChanged {
 				s.fastSchedulerUpdate(acc)
 				changed = true
-			}
-			if atomic.SwapInt32(&acc.DispatchPaused, paused) != paused {
-				changed = true
-				s.fastSchedulerUpdate(acc)
+				if (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
+					s.retireAccountConnections(acc.DBID)
+				}
 			}
 			continue
 		}
@@ -6857,6 +6859,7 @@ func (s *Store) reconcileDispatchState(ctx context.Context) (bool, error) {
 		if atomic.SwapInt32(&acc.DispatchPaused, 1) == 0 {
 			changed = true
 			s.fastSchedulerUpdate(acc)
+			s.retireAccountConnections(acc.DBID)
 		}
 	}
 	return changed, nil
@@ -10064,10 +10067,20 @@ func (s *Store) AddAccounts(accounts []*Account) {
 	s.notifySchedulerAvailability()
 }
 
+// SetAccountConnectionRetirer 在 Store.Init 前注册，回调只退役账号已有的连接。
+func (s *Store) SetAccountConnectionRetirer(retire func(int64)) {
+	s.retireConnections = retire
+}
+
+func (s *Store) retireAccountConnections(id int64) {
+	if s.retireConnections != nil {
+		s.retireConnections(id)
+	}
+}
+
 // RemoveAccount 从内存池移除账号
 func (s *Store) RemoveAccount(dbID int64) {
 	s.accountMutationMu.Lock()
-	defer s.accountMutationMu.Unlock()
 
 	removed := false
 	s.mu.Lock()
@@ -10082,6 +10095,7 @@ func (s *Store) RemoveAccount(dbID int64) {
 	}
 	s.mu.Unlock()
 	if !removed {
+		s.accountMutationMu.Unlock()
 		return
 	}
 
@@ -10091,6 +10105,8 @@ func (s *Store) RemoveAccount(dbID int64) {
 	if scheduler := s.GetRefreshScheduler(); scheduler != nil {
 		scheduler.CancelTask(dbID)
 	}
+	s.accountMutationMu.Unlock()
+	s.retireAccountConnections(dbID)
 }
 
 // FindByID 通过数据库 ID 查找运行时账号
@@ -10747,7 +10763,7 @@ func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.Ac
 	if loadedPersistedConfig {
 		acc.ResponsesUpstreamTransport = NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey))
 	}
-	acc.ProxyURL = strings.TrimSpace(proxyURL)
+	proxyChanged := acc.setProxyURLLocked(proxyURL)
 	acc.Email = acc.BaseURL
 	acc.PlanType = "api"
 	if identityChanged {
@@ -10774,6 +10790,9 @@ func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.Ac
 	}
 	acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
 	acc.mu.Unlock()
+	if proxyChanged {
+		s.retireAccountConnections(dbID)
+	}
 	if identityChanged {
 		atomic.StoreInt32(&acc.Disabled, 0)
 		s.deleteCachedAccountCooldown(acc.DBID)
@@ -10808,14 +10827,24 @@ func (s *Store) ApplyAccountModels(dbID int64, models []string) bool {
 	return true
 }
 
+func (a *Account) setProxyURLLocked(proxyURL string) bool {
+	proxyURL = strings.TrimSpace(proxyURL)
+	changed := a.ProxyURL != proxyURL
+	a.ProxyURL = proxyURL
+	return changed
+}
+
 func (s *Store) ApplyAccountProxyURL(dbID int64, proxyURL string) bool {
 	acc := s.FindByID(dbID)
 	if acc == nil {
 		return false
 	}
 	acc.mu.Lock()
-	acc.ProxyURL = strings.TrimSpace(proxyURL)
+	changed := acc.setProxyURLLocked(proxyURL)
 	acc.mu.Unlock()
+	if changed {
+		s.retireAccountConnections(dbID)
+	}
 	return true
 }
 
@@ -10831,11 +10860,13 @@ func (s *Store) ClearAccountProxyURLIfMatches(dbID int64, proxyURLs []string) bo
 		return false
 	}
 	acc.mu.Lock()
-	defer acc.mu.Unlock()
 	if _, ok := expected[strings.TrimSpace(acc.ProxyURL)]; !ok {
+		acc.mu.Unlock()
 		return false
 	}
 	acc.ProxyURL = ""
+	acc.mu.Unlock()
+	s.retireAccountConnections(dbID)
 	return true
 }
 
@@ -10871,8 +10902,8 @@ func (s *Store) ApplyAccountEnabled(dbID int64, enabled bool) bool {
 	atomic.StoreInt32(&acc.IntelligencePaused, 0) // DB manual write revoked detection ownership.
 	if enabled {
 		atomic.StoreInt32(&acc.DispatchPaused, 0)
-	} else {
-		atomic.StoreInt32(&acc.DispatchPaused, 1)
+	} else if atomic.SwapInt32(&acc.DispatchPaused, 1) == 0 {
+		s.retireAccountConnections(dbID)
 	}
 	s.fastSchedulerUpdate(acc)
 	return true
@@ -12449,7 +12480,6 @@ func (s *Store) RemoveAccounts(dbIDs []int64) {
 	}
 
 	s.accountMutationMu.Lock()
-	defer s.accountMutationMu.Unlock()
 
 	removeSet := make(map[int64]struct{}, len(dbIDs))
 	for _, id := range dbIDs {
@@ -12479,6 +12509,10 @@ func (s *Store) RemoveAccounts(dbIDs []int64) {
 		}
 	}
 	s.invalidateRoutingSchedulers()
+	s.accountMutationMu.Unlock()
+	for _, id := range removedIDs {
+		s.retireAccountConnections(id)
+	}
 }
 
 func (s *Store) parallelProbeUsage(ctx context.Context) {

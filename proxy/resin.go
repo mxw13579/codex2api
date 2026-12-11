@@ -199,6 +199,7 @@ func getResinHTTPClient(account *auth.Account) *http.Client {
 	}
 
 	entry := &poolEntry{
+		accountID: account.ID(),
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   0, // 流式响应不设超时

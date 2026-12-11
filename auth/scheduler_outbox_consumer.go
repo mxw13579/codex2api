@@ -497,7 +497,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.Email = src.Email
 	dst.PlanType = src.PlanType
 	dst.AntigravityPlanKey = src.AntigravityPlanKey
-	dst.ProxyURL = src.ProxyURL
+	proxyChanged := dst.setProxyURLLocked(src.ProxyURL)
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
 	dst.BaseURL = src.BaseURL
@@ -609,11 +609,15 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	} else {
 		atomic.StoreInt32(&dst.Locked, 0)
 	}
-	atomic.StoreInt32(&dst.IntelligencePaused, atomic.LoadInt32(&src.IntelligencePaused))
-	if enabled {
-		atomic.StoreInt32(&dst.DispatchPaused, 0)
-	} else {
-		atomic.StoreInt32(&dst.DispatchPaused, 1)
+	qualityPaused := atomic.LoadInt32(&src.IntelligencePaused)
+	qualityChanged := atomic.SwapInt32(&dst.IntelligencePaused, qualityPaused) != qualityPaused
+	var paused int32
+	if !enabled {
+		paused = 1
+	}
+	dispatchChanged := atomic.SwapInt32(&dst.DispatchPaused, paused) != paused
+	if proxyChanged || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
+		s.retireAccountConnections(dst.DBID)
 	}
 	if routingChanged {
 		s.invalidateRoutingSchedulers()

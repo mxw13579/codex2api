@@ -1708,12 +1708,15 @@ func (s *Store) ApplyGrokConfig(dbID int64, baseURL, apiKey string, models []str
 	}
 	acc.Models = normalizeModelList(models)
 	acc.ModelMapping = strings.TrimSpace(modelMapping)
-	acc.ProxyURL = strings.TrimSpace(proxyURL)
+	proxyChanged := acc.setProxyURLLocked(proxyURL)
 	if acc.Status != StatusError {
 		acc.HealthTier = HealthTierHealthy
 	}
 	acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
 	acc.mu.Unlock()
+	if proxyChanged {
+		s.retireAccountConnections(dbID)
+	}
 	s.invalidateRoutingSchedulers()
 	s.fastSchedulerUpdate(acc)
 	return true

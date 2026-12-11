@@ -443,6 +443,10 @@ func main() {
 	// 5. 初始化账号管理器
 	auth.CodexOAuthIdentityHeaders = proxy.CodexOAuthIdentityHeaders
 	store := auth.NewStore(db, tc, settings)
+	store.SetAccountConnectionRetirer(func(accountID int64) {
+		proxy.RetireAccountHTTPClients(accountID)
+		wsrelay.RetireAccountConnections(accountID)
+	})
 	store.SetSchedulerWaitLimits(cfg.SchedulerMaxWaiters, cfg.SchedulerMaxWaitersPerKey)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

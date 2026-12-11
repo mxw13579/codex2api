@@ -722,7 +722,7 @@ func (s *Store) ApplyOpenCodeAccountRow(row *database.AccountRow) bool {
 	acc.Models = normalizeModelList(row.GetCredentialStringSlice("models"))
 	acc.ModelMapping = strings.TrimSpace(row.GetCredential("model_mapping"))
 	acc.CustomHeaders = row.GetCredentialStringMap("custom_headers")
-	acc.ProxyURL = strings.TrimSpace(row.ProxyURL)
+	proxyChanged := acc.setProxyURLLocked(row.ProxyURL)
 	acc.Email = strings.TrimSpace(row.GetCredential("email"))
 	acc.OpenCode = OpenCodeCredentialFromRow(row)
 	if acc.OpenCode.Mode == OpenCodeModeZen {
@@ -732,6 +732,9 @@ func (s *Store) ApplyOpenCodeAccountRow(row *database.AccountRow) bool {
 	}
 	acc.projectOpenCodeUsageWindowsLocked()
 	acc.mu.Unlock()
+	if proxyChanged {
+		s.retireAccountConnections(row.ID)
+	}
 	s.rebuildFastScheduler()
 	return true
 }

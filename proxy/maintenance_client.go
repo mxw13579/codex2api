@@ -78,6 +78,9 @@ func getMaintenanceClient(account *auth.Account, proxyURL, purpose string, force
 			Timeout: 0,
 		},
 	}
+	if account != nil {
+		entry.accountID = account.ID()
+	}
 	entry.touch()
 
 	if v, loaded := clientPool.LoadOrStore(key, entry); loaded {

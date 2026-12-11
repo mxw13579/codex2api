@@ -91,10 +91,11 @@ func enableCodexHTTP2KeepAlive(transport *http.Transport) *http2.Transport {
 // 设计要点：
 //   - 按账号隔离：避免同一 TCP 连接被不同 token 复用（会被服务端检测）
 //   - TTL 淘汰：只有活跃账号持有连接，不活跃的自动清理，几万账号也不爆内存
-//   - 空闲连接极简：每账号只保留 1 条空闲连接，空闲 30s 后自动关闭
+//   - 每个标准 transport 每个主机最多保留 4 条空闲连接，空闲 90s 后回收
 
 // poolEntry 包装 http.Client，追踪最后使用时间用于 TTL 淘汰
 type poolEntry struct {
+	accountID int64
 	client    *http.Client
 	lastUsed  atomic.Int64 // UnixNano 时间戳
 	createdAt int64        // UnixNano，用于最大寿命轮转
@@ -159,13 +160,11 @@ func evictExpiredClients() {
 		if !idle && !aged {
 			return true
 		}
-		// LoadAndDelete 保证只有一个清理者真正释放这个 entry；被并发的
-		// getPooledClient 换上的新 entry 不会被误删。
-		if actual, ok := clientPool.LoadAndDelete(key); ok {
-			released := actual.(*poolEntry)
-			releaseEvictedClient(released.client)
+		// 只移除刚检查过的实例，避免并发换池时误删新客户端。
+		if clientPool.CompareAndDelete(key, entry) {
+			releaseEvictedClient(entry.client)
 			if aged && !idle {
-				log.Printf("[CodexTransport] 连接寿命到期轮转: key=%s age=%s", key, time.Duration(nowNanos-released.createdAt).Truncate(time.Second))
+				log.Printf("[CodexTransport] 连接寿命到期轮转: account=%d age=%s", entry.accountID, time.Duration(nowNanos-entry.createdAt).Truncate(time.Second))
 			}
 		}
 		return true
@@ -232,6 +231,17 @@ func recyclePooledClientForRoute(account *auth.Account, proxyURL string, account
 	if v, ok := clientPool.LoadAndDelete(key); ok {
 		releaseEvictedClient(v.(*poolEntry).client)
 	}
+}
+
+// RetireAccountHTTPClients 摘除该账号各出口和用途的客户端，复用淘汰流程排空在途请求。
+func RetireAccountHTTPClients(accountID int64) {
+	clientPool.Range(func(key, value any) bool {
+		entry := value.(*poolEntry)
+		if entry.accountID == accountID && clientPool.CompareAndDelete(key, entry) {
+			releaseEvictedClient(entry.client)
+		}
+		return true
+	})
 }
 
 // CloseIdlePooledClientConnections 关闭所有池化 HTTP 上游 Client 的空闲连接（排空模式用）。
@@ -367,6 +377,7 @@ func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBoun
 	}
 
 	entry := &poolEntry{
+		accountID: account.ID(),
 		createdAt: time.Now().UnixNano(),
 		rotatable: transportMode == codexTransportModeStandard,
 		client: &http.Client{
