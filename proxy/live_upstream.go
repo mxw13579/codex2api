@@ -26,6 +26,7 @@ type liveCallCreated struct {
 
 type liveCreateInput struct {
 	Account    *auth.Account
+	ProxyURL   string
 	Request    *liveCallRequest
 	Downstream http.Header
 	APIKey     string
@@ -52,11 +53,7 @@ func (h *Handler) createUpstreamLiveCall(ctx context.Context, input liveCreateIn
 		return liveCreateResult{err: errors.New("failed to protect the Live attestation"), local: true}
 	}
 	created := &liveCallCreated{attestationCiphertext: ciphertext, identity: liveIdentityFromHeaders(req.Header)}
-	proxyURL := ""
-	if h.store != nil {
-		proxyURL = h.store.ResolveProxyForAccount(input.Account)
-	}
-	resp, err := getCodexMaintenanceClient(input.Account, proxyURL).Do(req)
+	resp, err := getCodexMaintenanceClient(input.Account, input.ProxyURL).Do(req)
 	if err != nil {
 		return liveCreateResult{err: err}
 	}

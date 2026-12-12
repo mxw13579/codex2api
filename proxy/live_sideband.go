@@ -125,11 +125,23 @@ func (h *Handler) dialLiveSideband(ctx context.Context, record *liveCallRecord) 
 	account := h.liveAccountForRecord(record)
 	target := liveSidebandTarget(record.CallID)
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
-	if account != nil && h.store != nil {
-		if proxyURL := strings.TrimSpace(h.store.ResolveProxyForAccount(account)); proxyURL != "" {
-			if parsed, parseErr := url.Parse(proxyURL); parseErr == nil {
-				dialer.Proxy = http.ProxyURL(parsed)
-			}
+	if account == nil {
+		return nil, errLiveCallNotFound
+	}
+	if record.MultiProxy || account.MultiProxyEnabled() {
+		// 多代理配置可能在建连后被关闭或删改，只允许使用原 ID 对应的出口。
+		proxyURL := account.MultiProxyURL(record.UpstreamProxyID)
+		if proxyURL == "" {
+			return nil, fmt.Errorf("live sideband proxy unavailable")
+		}
+		proxyDialer, err := buildProxyDialer(proxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid live sideband proxy")
+		}
+		dialer.NetDial = proxyDialer.Dial
+	} else if proxyURL := strings.TrimSpace(h.store.ResolveProxyForAccount(account)); proxyURL != "" {
+		if parsed, parseErr := url.Parse(proxyURL); parseErr == nil {
+			dialer.Proxy = http.ProxyURL(parsed)
 		}
 	}
 	conn, resp, err := dialer.DialContext(ctx, target, headers)
@@ -178,6 +190,9 @@ func (h *Handler) liveAccountForRecord(record *liveCallRecord) *auth.Account {
 		return nil
 	}
 	if session := h.liveCalls().localSession(record.CallHash); session != nil && session.account != nil {
+		if record.MultiProxy && h.store.FindByID(record.AccountID) != session.account {
+			return nil
+		}
 		return session.account
 	}
 	return h.store.FindByID(record.AccountID)

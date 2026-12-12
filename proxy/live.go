@@ -68,6 +68,7 @@ type liveCallRecord struct {
 	InboundEndpoint       string                `json:"inbound_endpoint,omitempty"`
 	RequestID             string                `json:"request_id,omitempty"`
 	UpstreamRequestID     string                `json:"upstream_request_id,omitempty"`
+	MultiProxy            bool                  `json:"multi_proxy,omitempty"`
 	UpstreamProxyID       int64                 `json:"upstream_proxy_id,omitempty"`
 	UpstreamProxyName     string                `json:"upstream_proxy_name,omitempty"`
 	UsageLogged           bool                  `json:"usage_logged,omitempty"`

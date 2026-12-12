@@ -107,21 +107,41 @@ func (s *liveCallStore) claimProxy(ctx context.Context, record *liveCallRecord) 
 	if record == nil {
 		return "", false, errLiveCallNotFound
 	}
+	owner := uuid.NewString()
+	if record.MultiProxy && s.handler != nil && s.handler.cache != nil {
+		// 创建实例的本地快照可能落后于远端接管或关闭。只在认领期间串行复核和写入。
+		ttl := min(time.Until(record.ExpiresAt), liveLeaseRefreshInterval)
+		if ttl <= 0 {
+			return "", false, nil
+		}
+		cache := s.handler.cache
+		ok, err := cache.AcquireLease(ctx, liveCallCacheNamespace, record.CallHash, owner, ttl)
+		if err != nil || !ok {
+			return "", false, err
+		}
+		defer cache.ReleaseLease(context.Background(), liveCallCacheNamespace, record.CallHash, owner)
+		shared, ok, err := s.load(ctx, record.CallHash)
+		if err != nil || !ok || shared.LeaseID != record.LeaseID || shared.Controller != liveControllerObserver {
+			return "", false, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := record
 	if session := s.sessions[record.CallHash]; session != nil && session.record != nil {
 		current = session.record
 	}
-	if current.Controller == liveControllerClosed || current.Controller == liveControllerProxy {
+	if current.LeaseID != record.LeaseID || current.Controller == liveControllerClosed || current.Controller == liveControllerProxy {
 		return "", false, nil
 	}
-	owner := uuid.NewString()
-	current.Controller = liveControllerProxy
-	current.ControllerOwner = owner
-	if err := s.persistLocked(ctx, current); err != nil {
+	next := *current
+	next.Controller = liveControllerProxy
+	next.ControllerOwner = owner
+	if err := s.persistLocked(ctx, &next); err != nil {
 		return "", false, err
 	}
+	current.Controller = next.Controller
+	current.ControllerOwner = next.ControllerOwner
 	return owner, true, nil
 }
 
@@ -153,17 +173,44 @@ func (s *liveCallStore) finalize(record *liveCallRecord) {
 		session.cancel()
 	}
 	s.releaseLeases(context.Background(), current)
-	if session != nil && session.reserved && session.account != nil && s.handler != nil && s.handler.store != nil {
-		s.handler.store.Release(session.account)
-		session.reserved = false
-	}
-	if session != nil && session.releaseKey != nil {
-		session.releaseKey()
-		session.releaseKey = nil
-	}
+	s.releaseSession(session)
 	if !usageLogged && s.handler != nil {
 		s.handler.logLiveUsage(current)
 	}
+}
+
+func (s *liveCallStore) releaseSession(session *liveSession) {
+	if session == nil {
+		return
+	}
+	if session.reserved && session.account != nil && s.handler != nil && s.handler.store != nil {
+		s.handler.store.Release(session.account)
+		session.reserved = false
+	}
+	if session.releaseKey != nil {
+		session.releaseKey()
+		session.releaseKey = nil
+	}
+}
+
+// 共享记录的 TTL 已覆盖整个通话。其他实例可能已接管并关闭 sideband，
+// 创建实例只回收本地预留，避免用旧状态覆盖关闭记录或重复计费。
+func (s *liveCallStore) syncMultiProxyCall(ctx context.Context, session *liveSession) {
+	record := session.record
+	shared, ok, err := s.load(ctx, record.CallHash)
+	if err != nil || !ok || shared.LeaseID != record.LeaseID || shared.Controller != liveControllerClosed {
+		return
+	}
+	s.mu.Lock()
+	if s.sessions[record.CallHash] != session {
+		s.mu.Unlock()
+		return
+	}
+	record.Controller = liveControllerClosed
+	delete(s.sessions, record.CallHash)
+	s.mu.Unlock()
+	session.cancel()
+	s.releaseSession(session)
 }
 
 func (s *liveCallStore) watch(ctx context.Context, session *liveSession) {
@@ -182,6 +229,10 @@ func (s *liveCallStore) watch(ctx context.Context, session *liveSession) {
 			s.finalize(session.record)
 			return
 		case <-refresh.C:
+			if session.record.MultiProxy {
+				s.syncMultiProxyCall(ctx, session)
+				continue
+			}
 			s.mu.Lock()
 			closed := session.record.Controller == liveControllerClosed
 			s.mu.Unlock()
