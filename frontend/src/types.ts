@@ -467,6 +467,7 @@ export interface SubscriptionRefreshResponse {
 
 export interface ProxyMonitorExit {
   index: number
+  draining?: boolean
   proxy_id?: number
   endpoint: string
   available: boolean
@@ -502,8 +503,20 @@ export interface AccountMultiProxy {
   proxies: Array<{ proxy_id?: number; proxy_url?: string; concurrency: number }>
 }
 
+export interface AccountEgressRuntime {
+  revision: string
+  can_switch: boolean
+  fixed_pinned: boolean
+  draining_ids: number[]
+  removable_ids: number[]
+  /** Zero-based positions in multi_proxy.proxies, including manual entries. */
+  draining_indexes: number[]
+  removable_indexes: number[]
+}
+
 export interface AccountRow {
   multi_proxy?: AccountMultiProxy
+  egress_runtime?: AccountEgressRuntime
   codex_last_refresh_at?: string
   codex_refresh_error?: string
   claude_last_refresh_at?: string
@@ -1754,6 +1767,8 @@ export interface GrokBatchImportResponse {
 }
 
 export interface UpdateAccountSchedulerRequest {
+  expected_revision?: string
+  draining_indexes?: number[]
   multi_proxy?: AccountMultiProxy
   upstream_request_id_header?: string | null
   score_bias_override?: number | null
@@ -1781,7 +1796,7 @@ export interface UpdateAccountSchedulerRequest {
   account_href?: string | null
 }
 
-export interface BatchUpdateAccountsRequest extends Omit<UpdateAccountSchedulerRequest, 'multi_proxy'> {
+export interface BatchUpdateAccountsRequest extends Omit<UpdateAccountSchedulerRequest, 'multi_proxy' | 'expected_revision' | 'draining_indexes'> {
   ids?: number[]
   selector?: AccountOperationSelector
   enabled?: boolean

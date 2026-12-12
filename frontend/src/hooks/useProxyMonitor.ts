@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AdminAPIError, api } from '../api'
+import { createProxyMonitorReader, proxyExitControls, type ExitAction } from '../lib/accountProxyMonitor'
 import type { AccountRow, ProxyMonitorSnapshot } from '../types'
+
+type MonitorSelection = {
+  id: number
+  paused: boolean
+  saving: boolean
+  notice?: 'saved' | 'conflict' | 'saveFailed'
+}
 
 export function isProxyMonitorAccount(account: AccountRow) {
   return (
@@ -16,7 +24,10 @@ export function isProxyMonitorAccount(account: AccountRow) {
 }
 
 export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
-  const [detail, setDetail] = useState<{ id: number; paused: boolean } | null>(null)
+  const [selection, setSelection] = useState<MonitorSelection | null>(null)
+  const [detail, setDetail] = useState<AccountRow>()
+  const [detailFailed, setDetailFailed] = useState(false)
+  const writing = useRef(new Set<number>())
   const [snapshots, setSnapshots] = useState<Record<string, ProxyMonitorSnapshot>>()
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -32,15 +43,25 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
       .sort((a, b) => a - b)
       .join(',')
   }, [accounts, visible])
-  const account = visible && detail
-    ? accounts.find(row => row.id === detail.id && isProxyMonitorAccount(row))
+  const account = visible && selection
+    ? accounts.find(row => row.id === selection.id && isProxyMonitorAccount(row))
     : undefined
   const detailId = account?.id
-  const paused = !!account && !!detail?.paused
+  const paused = !!account && !!selection?.paused
+  const saving = !!account && !!selection?.saving
+  const currentDetail = detail && detail.id === detailId ? detail : undefined
+  const snapshot = detailId === undefined ? undefined : snapshots?.[detailId]
+  const controls = useMemo(() => failed ? null : proxyExitControls(currentDetail, snapshot),
+    [failed, currentDetail, snapshot])
+  const disabled = paused || loading || failed || detailFailed || saving
 
   useEffect(() => {
-    if (detail && detailId === undefined) setDetail(null)
-  }, [detail, detailId])
+    if (detailId === undefined) {
+      setSelection(null)
+      setDetail(undefined)
+      setDetailFailed(false)
+    }
+  }, [detailId])
 
   useEffect(() => {
     if (!idsKey) {
@@ -49,7 +70,8 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
       setFailed(unavailable.current)
       return
     }
-    const ids = idsKey.split(',').map(Number)
+    if (saving) return
+    const read = createProxyMonitorReader(api, idsKey.split(',').map(Number), detailId)
     const interval = detailId === undefined ? 5000 : 3000
     let timer: number | undefined
     let current: AbortController | undefined
@@ -60,7 +82,7 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
       current = undefined
     }
 
-    const poll = async () => {
+    const poll = async (forceDetail = false) => {
       if (document.hidden) return
       cancel()
       const request = new AbortController()
@@ -68,11 +90,15 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
       setLoading(detailId !== undefined)
       timer = window.setTimeout(() => request.abort(), 10000)
       try {
-        const response = await api.getAccountProxyMonitor(ids, request.signal)
+        const sample = await read(request.signal, forceDetail)
         if (current !== request) return
-        setSnapshots(response.accounts)
+        setSnapshots(sample.snapshots)
         unavailable.current = false
         setFailed(false)
+        if (sample.detail !== undefined) {
+          setDetail(sample.detail ?? undefined)
+          setDetailFailed(sample.detail === null)
+        }
       } catch (error) {
         // A timeout still belongs to this request. Superseded requests are ignored.
         if (current !== request) return
@@ -95,10 +121,10 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
         cancel()
         setLoading(false)
       } else {
-        void poll()
+        void poll(true)
       }
     }
-    refreshRef.current = poll
+    refreshRef.current = () => void poll(true)
     document.addEventListener('visibilitychange', syncVisibility)
     syncVisibility()
     return () => {
@@ -106,13 +132,41 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
       refreshRef.current = null
       cancel()
     }
-  }, [idsKey, detailId, paused])
+  }, [idsKey, detailId, selection, paused, saving])
+
+  const apply = async (index: number, action: ExitAction) => {
+    if (!selection || !controls || disabled || writing.current.has(selection.id) || document.hidden) return
+    const patch = controls.patch(index, action)
+    if (!patch) return
+    const pending = { ...selection, saving: true }
+    writing.current.add(selection.id)
+    setSelection(pending)
+    setDetail(undefined)
+    let notice: MonitorSelection['notice'] = 'saved'
+    try {
+      await api.updateAccountScheduler(selection.id, patch)
+    } catch (error) {
+      notice = error instanceof AdminAPIError && error.status === 409 ? 'conflict' : 'saveFailed'
+    } finally {
+      // Restart both reads on success, conflict or ambiguous failure. A reopened
+      // dialog for this account also needs fresh data, but not the old notice.
+      writing.current.delete(selection.id)
+      setSelection(prev => prev?.id === selection.id
+        ? { ...prev, saving: false, notice: prev === pending ? notice : undefined }
+        : prev)
+    }
+  }
 
   return {
-    account, snapshots, paused, loading, failed,
-    open: (row: AccountRow) => setDetail({ id: row.id, paused: false }),
-    close: () => setDetail(null),
-    togglePause: () => setDetail(prev => prev && { ...prev, paused: !prev.paused }),
+    account, snapshots, paused, loading, failed, detailFailed, saving,
+    detail: currentDetail, controls, disabled, apply, notice: selection?.notice,
+    open: (row: AccountRow) => {
+      setDetail(undefined)
+      setDetailFailed(false)
+      setSelection({ id: row.id, paused: false, saving: writing.current.has(row.id) })
+    },
+    close: () => setSelection(null),
+    togglePause: () => setSelection(prev => prev && { ...prev, paused: !prev.paused }),
     refresh: () => refreshRef.current?.(),
   }
 }

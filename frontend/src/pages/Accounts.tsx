@@ -3573,7 +3573,25 @@ export default function Accounts() {
     providerView === "codex" && !showRecycleBin && !showInvite &&
       (isPersonalMode || viewMode === "grid" || visibleColumns.proxy),
   );
-  const monitoredAccount = proxyMonitor.account;
+  const monitoredDetail = proxyMonitor.detail;
+  const monitoredAccount = monitoredDetail ?? proxyMonitor.account;
+  useEffect(() => {
+    if (!monitoredDetail?.multi_proxy) return;
+    // Reuse the dialog read for the list and its quick editor. Keep live row
+    // fields and the detail-only revision out of this projection.
+    const { id, multi_proxy, base_concurrency_effective } = monitoredDetail;
+    setData((current) => {
+      const row = current.accounts.find((item) => item.id === id);
+      if (!row || (row.base_concurrency_effective === base_concurrency_effective &&
+        JSON.stringify(row.multi_proxy) === JSON.stringify(multi_proxy))) return current;
+      return {
+        ...current,
+        accounts: current.accounts.map((item) => item.id === id
+          ? { ...item, multi_proxy, base_concurrency_effective }
+          : item),
+      };
+    });
+  }, [monitoredDetail, setData]);
   const pageSelectedCount = useMemo(
     () =>
       pagedAccountIds.reduce(
@@ -10579,12 +10597,8 @@ export default function Accounts() {
               account={monitoredAccount}
               ctx={proxyBindingCtx}
               snapshot={proxyMonitor.snapshots?.[monitoredAccount.id]}
-              paused={proxyMonitor.paused}
-              loading={proxyMonitor.loading}
-              failed={proxyMonitor.failed}
-              onPause={proxyMonitor.togglePause}
-              onRefresh={proxyMonitor.refresh}
-              onClose={proxyMonitor.close}
+              key={monitoredAccount.id}
+              monitor={proxyMonitor}
               onEdit={() => rowActions.openQuickProxyEditor(monitoredAccount)}
             />
           )}

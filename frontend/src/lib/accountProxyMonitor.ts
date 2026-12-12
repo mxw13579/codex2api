@@ -1,4 +1,5 @@
-import type { AccountRow, ProxyMonitorExit, ProxyMonitorSnapshot } from "../types";
+import type { api } from "../api";
+import type { AccountRow, ProxyMonitorExit, ProxyMonitorSnapshot, UpdateAccountSchedulerRequest } from "../types";
 import {
   formatProxyCountry,
   formatProxyEndpoint,
@@ -10,8 +11,115 @@ const exitColors = ["#0ea5e9", "#8b5cf6", "#14b8a6", "#f59e0b", "#ec4899", "#636
 const errorCodes = new Set(["dial_timeout", "dial_failed", "transport", "rate_limit", "server", "upstream"]);
 
 function displayEndpoint(endpoint: string) {
+  if (!endpoint) return "—";
   const host = endpoint.includes("://") ? formatProxyEndpoint(endpoint).split("://")[1] : endpoint;
   return host && /^(?:[\w.*-]+|\[[a-f\d:.*]+\])(?::\d+)?$/i.test(host) ? host : "—";
+}
+
+function matchesManualEndpoint(url: string | undefined, endpoint: string) {
+  if (!url || !endpoint) return false;
+  try {
+    const config = new URL(url);
+    const host = displayEndpoint(endpoint);
+    if (!config.host || host === "—") return false;
+    // URL normalizes explicit default ports, e.g. :80 on HTTP proxies.
+    return new URL(`${config.protocol}//${host}`).host === config.host;
+  } catch {
+    return false;
+  }
+}
+
+// A reader belongs to one visible batch and one dialog lifetime. Undefined
+// detail keeps the last read, while null invalidates it after a failed read.
+export function createProxyMonitorReader(
+  source: Pick<typeof api, "getAccount" | "getAccountProxyMonitor">,
+  ids: number[],
+  detailId?: number,
+) {
+  let refreshDetail = true;
+  return async (signal: AbortSignal, force = false) => {
+    const readNow = detailId !== undefined && (force || refreshDetail);
+    const [batch, initial] = await Promise.allSettled([
+      source.getAccountProxyMonitor(ids, signal),
+      readNow ? source.getAccount(detailId, signal) : undefined,
+    ]);
+    signal.throwIfAborted();
+    if (batch.status === "rejected") throw batch.reason;
+    const snapshots = batch.value.accounts;
+    if (detailId === undefined) return { snapshots };
+    // An external drain can first appear in a monitor-only sample.
+    const sampledDrain = !!snapshots[detailId]?.exits?.some(exit => exit.draining);
+    if (!readNow && !sampledDrain) return { snapshots };
+    try {
+      if (initial.status === "rejected") throw initial.reason;
+      const detail = readNow ? initial.value : await source.getAccount(detailId, signal);
+      signal.throwIfAborted();
+      refreshDetail = sampledDrain || !!detail?.egress_runtime?.draining_indexes?.length;
+      return { snapshots, detail: detail?.id === detailId ? detail : null };
+    } catch {
+      signal.throwIfAborted();
+      refreshDetail = sampledDrain;
+      return { snapshots, detail: null };
+    }
+  };
+}
+
+export type ExitAction = "drain" | "cancel" | "remove";
+
+function validIndexes(indexes: number[], count: number) {
+  return Array.isArray(indexes) && new Set(indexes).size === indexes.length &&
+    indexes.every((index) => Number.isSafeInteger(index) && index >= 0 && index < count);
+}
+
+// Only a detail response can supply the revision and the ordered configuration.
+// A manual URL may also have a pool display ID, which is never a write target.
+export function proxyExitControls(detail?: AccountRow, snapshot?: ProxyMonitorSnapshot) {
+  const runtime = detail?.egress_runtime;
+  const config = detail?.multi_proxy;
+  if (!runtime || typeof runtime.revision !== "string" || !runtime.revision.trim() ||
+      !config?.enabled || !Array.isArray(config.proxies) || !config.proxies.length ||
+      !snapshot?.sampled_at || !Array.isArray(snapshot.exits) || snapshot.exits.length !== config.proxies.length) return null;
+
+  const { proxies } = config;
+  const { revision, draining_indexes, removable_indexes } = runtime;
+  if (!validIndexes(draining_indexes, proxies.length) || !validIndexes(removable_indexes, proxies.length)) return null;
+  const draining = new Set(draining_indexes);
+  const serving = new Set<number>();
+  const seen = new Set<number>();
+  for (const exit of snapshot.exits) {
+    const { index, proxy_id, concurrency, available } = exit;
+    const proxy = proxies[index];
+    if (!Number.isSafeInteger(index) || !proxy || seen.has(index) || typeof available !== "boolean" ||
+        exit.draining !== draining.has(index) || !Number.isSafeInteger(concurrency) ||
+        concurrency <= 0 || concurrency !== proxy.concurrency || proxy_id !== proxy.proxy_id) return null;
+    if (proxy_id === undefined) {
+      if (!matchesManualEndpoint(proxy.proxy_url, exit.endpoint)) return null;
+    } else if (!Number.isSafeInteger(proxy_id) || proxy_id <= 0) return null;
+    seen.add(index);
+    if (available && !exit.draining) serving.add(index);
+  }
+
+  function canDrain(index: number) {
+    return seen.has(index) && !draining.has(index) && serving.size > (serving.has(index) ? 1 : 0);
+  }
+  function canRemove(index: number) {
+    return serving.size > 0 && draining.has(index) && removable_indexes.includes(index);
+  }
+  function patch(index: number, action: ExitAction): UpdateAccountSchedulerRequest | null {
+    if (action === "remove") {
+      if (!canRemove(index)) return null;
+      return {
+        expected_revision: revision,
+        multi_proxy: { enabled: true, proxies: proxies.filter((_, position) => position !== index) },
+      };
+    }
+    const next = new Set(draining);
+    if (action === "drain" && canDrain(index)) next.add(index);
+    else if (action === "cancel" && draining.has(index)) next.delete(index);
+    else return null;
+    return { expected_revision: revision, draining_indexes: [...next].sort((a, b) => a - b) };
+  }
+  return { revision, canDrain, canRemove, patch };
 }
 
 // Keep failing exits in the compact list even when they are configured last.
@@ -38,11 +146,12 @@ export function proxyMonitorRows(
   ctx: ProxyBindingContext,
   snapshot: ProxyMonitorSnapshot,
 ) {
-  return snapshot.exits.map((exit) => {
-    const config = account.multi_proxy?.proxies[exit.index];
-    const proxy = exit.proxy_id === undefined
-      ? ctx.managed.get(config?.proxy_url?.trim() ?? "")
-      : ctx.byId.get(exit.proxy_id);
+  return (snapshot.exits ?? []).map((exit) => {
+    const config = account.multi_proxy?.proxies?.[exit.index];
+    const manualUrl = config?.proxy_url?.trim();
+    const proxy = exit.proxy_id !== undefined
+      ? ctx.byId.get(exit.proxy_id)
+      : manualUrl && matchesManualEndpoint(manualUrl, exit.endpoint) ? ctx.managed.get(manualUrl) : undefined;
     // A sticky session or an idle socket alone does not indicate recent traffic.
     const active = exit.dispatches_60s > 0 || exit.success_60s > 0 || exit.occupied > 0 ||
       exit.ws_busy > 0 || exit.ws_dialing > 0;
@@ -69,7 +178,7 @@ export function proxyMonitorTotals(rows: MonitorRow[]) {
     totals.assigned += row.dispatches_60s;
     if (row.success_60s > 0) totals.active++;
     totals.occupied += row.occupied;
-    if (row.available) totals.capacity += row.concurrency;
+    if (row.available && !row.draining) totals.capacity += row.concurrency;
     totals.sticky += row.sticky_sessions;
     totals.errors += row.errors_60s;
   }
@@ -78,7 +187,8 @@ export function proxyMonitorTotals(rows: MonitorRow[]) {
 
 export function compactProxyRows(rows: MonitorRow[]) {
   if (rows.length <= 4) return rows;
-  return [...rows].sort((a, b) => statusPriority[a.status] - statusPriority[b.status]).slice(0, 4);
+  return [...rows].sort((a, b) => Number(!!b.draining) - Number(!!a.draining) ||
+    statusPriority[a.status] - statusPriority[b.status]).slice(0, 4);
 }
 
 export function proxySuccessBuckets(rows: MonitorRow[]) {

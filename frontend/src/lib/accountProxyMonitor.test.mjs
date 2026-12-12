@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { buildProxyBindingContext } from "./accountProxyBinding.ts";
 import {
-  compactProxyRows, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
+  compactProxyRows, createProxyMonitorReader, proxyExitControls, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
 } from "./accountProxyMonitor.ts";
 
 function exit(index, overrides = {}) {
@@ -81,6 +81,176 @@ test("12 five-second buckets sum only successes in oldest-to-newest order", () =
   const buckets = proxySuccessBuckets(rowsFor([first, second]));
   assert.deepEqual(buckets.map((bucket) => bucket.total), [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
   assert.deepEqual(buckets[11].parts.map((row) => row.index), [0, 1]);
+});
+
+function mix(draining = [], removable = []) {
+  const proxies = [
+    { proxy_id: 31, concurrency: 3 },
+    { proxy_url: "socks5://manual.example:1080", concurrency: 2 },
+    { proxy_url: "http://other.example:80", concurrency: 4 },
+    { proxy_id: 16, concurrency: 1 },
+  ];
+  const ids = (indexes) => indexes.map(index => proxies[index].proxy_id).filter(Boolean);
+  const detail = {
+    id: 42, multi_proxy: { enabled: true, proxies },
+    egress_runtime: {
+      revision: "rev-A", can_switch: false, fixed_pinned: false,
+      draining_ids: ids(draining), removable_ids: ids(removable),
+      draining_indexes: draining, removable_indexes: removable,
+    },
+  };
+  const snapshot = {
+    sampled_at: "2026-01-01T00:00:00Z",
+    exits: proxies.map(({ proxy_id, concurrency }, index) => exit(index, {
+      proxy_id, concurrency, draining: draining.includes(index),
+      endpoint: ["pool.example:80", "manual.example:1080", "other.example:80", "pool.example:81"][index],
+    })),
+  };
+  return { detail, snapshot };
+}
+
+test("drain and cancel replace the full set of configuration positions, including manual exits", () => {
+  const { detail, snapshot } = mix([1, 3]);
+  snapshot.exits.reverse();
+  const controls = proxyExitControls(detail, snapshot);
+  const expected = (draining_indexes) => ({ expected_revision: "rev-A", draining_indexes });
+  assert.deepEqual(controls.patch(0, "drain"), expected([0, 1, 3]));
+  assert.deepEqual(controls.patch(2, "drain"), expected([1, 2, 3]));
+  assert.deepEqual(controls.patch(1, "cancel"), expected([3]));
+  assert.deepEqual(controls.patch(3, "cancel"), expected([1]));
+  assert.equal(controls.patch(1, "drain"), null);
+  assert.equal(controls.patch(2, "cancel"), null);
+  assert.equal(controls.patch(4, "drain"), null);
+  assert.deepEqual(detail.egress_runtime.draining_indexes, [1, 3]);
+  const last = mix([1]);
+  assert.deepEqual(proxyExitControls(last.detail, last.snapshot).patch(1, "cancel"), expected([]));
+});
+
+test("removal requires a drained, removable index and preserves the latest detail order and values", () => {
+  const { detail, snapshot } = mix([0, 1, 2], [0, 1]);
+  detail.egress_runtime.revision = "rev-B";
+  snapshot.exits.reverse();
+  const controls = proxyExitControls(detail, snapshot);
+  const [pool, manual, other, remaining] = detail.multi_proxy.proxies;
+  const expected = (proxies) => ({ expected_revision: "rev-B", multi_proxy: { enabled: true, proxies } });
+  assert.deepEqual(controls.patch(0, "remove"), expected([manual, other, remaining]));
+  assert.deepEqual(controls.patch(1, "remove"), expected([pool, other, remaining]));
+  assert.equal(controls.patch(2, "remove"), null);
+  assert.equal(controls.patch(3, "remove"), null);
+  assert.equal(detail.multi_proxy.proxies.length, 4);
+});
+
+test("new traffic capacity excludes draining and unavailable exits, but counts their live occupancy", () => {
+  const { detail, snapshot } = mix([1, 3], [3]);
+  snapshot.exits[2].available = false;
+  snapshot.exits[1].occupied = 2;
+  const totals = proxyMonitorTotals(rowsFor(snapshot.exits));
+  assert.equal(totals.capacity, 3);
+  assert.equal(totals.occupied, 2);
+  const controls = proxyExitControls(detail, snapshot);
+  assert.equal(controls.patch(0, "drain"), null);
+  assert.equal(controls.canRemove(3), true);
+  snapshot.exits[0].available = false;
+  const isolated = proxyExitControls(detail, snapshot);
+  assert.equal(isolated.patch(3, "remove"), null);
+  assert.deepEqual(isolated.patch(1, "cancel").draining_indexes, [3]);
+  const rows = rowsFor([exit(0), exit(1), exit(2), exit(3), exit(4, { draining: true, success_60s: 2 })]);
+  assert.equal(compactProxyRows(rows)[0].index, 4);
+});
+
+test("missing, legacy, incomplete and misaligned samples cannot enable writes", () => {
+  assert.equal(proxyExitControls(), null);
+  assert.equal(proxyExitControls(mix().detail), null);
+  for (const mutate of [
+    ({ detail }) => delete detail.egress_runtime,
+    ({ detail }) => { detail.egress_runtime.revision = " "; },
+    ({ detail }) => { detail.multi_proxy.enabled = false; },
+    ({ detail }) => delete detail.egress_runtime.draining_indexes,
+    ({ detail }) => { detail.egress_runtime.removable_indexes = [4]; },
+    ({ detail }) => { detail.egress_runtime.draining_indexes = [1, 1]; },
+    ({ snapshot }) => { snapshot.exits = null; },
+    ({ snapshot }) => { snapshot.exits = []; },
+    ({ snapshot }) => snapshot.exits.pop(),
+    ({ snapshot }) => { snapshot.exits[1].index = 2; },
+    ({ snapshot }) => { snapshot.exits[2].index = -1; },
+    ({ snapshot }) => { snapshot.exits[0].proxy_id = 16; },
+    ({ snapshot }) => { snapshot.exits[1].proxy_id = 31; },
+    ({ snapshot }) => { snapshot.exits[1].endpoint = "other.example:1080"; },
+    ({ snapshot }) => { snapshot.exits[1].concurrency = 6; },
+    ({ snapshot }) => { snapshot.exits[1].draining = false; },
+    ({ snapshot }) => delete snapshot.exits[2].draining,
+  ]) {
+    const fixture = mix([1]);
+    mutate(fixture);
+    assert.equal(proxyExitControls(fixture.detail, fixture.snapshot), null, String(mutate));
+  }
+});
+
+test("lists never read details, dialogs refresh on demand and while an external drain is active", async () => {
+  let data = mix();
+  const reads = [];
+  const source = {
+    getAccountProxyMonitor: async () => ({ accounts: { 42: data.snapshot } }),
+    getAccount: async id => { reads.push(id); return data.detail; },
+  };
+  const signal = new AbortController().signal;
+  const list = createProxyMonitorReader(source, [41, 42]);
+  await list(signal, true);
+  assert.deepEqual(reads, []);
+  const read = createProxyMonitorReader(source, [41, 42], 42);
+  assert.equal((await read(signal)).detail, data.detail);
+  assert.equal((await read(signal)).detail, undefined);
+  await read(signal, true);
+  assert.deepEqual(reads, [42, 42]);
+  data = mix([1]);
+  await list(signal);
+  assert.equal((await read(signal)).detail, data.detail);
+  data = mix([1], [1]);
+  assert.deepEqual((await read(signal)).detail.egress_runtime.removable_indexes, [1]);
+  data = mix();
+  assert.equal((await read(signal)).detail, data.detail);
+  assert.equal((await read(signal)).detail, undefined);
+  assert.equal(reads.length, 5);
+});
+
+test("a missing snapshot and legacy detail stay read-only until a matching manual refresh", async () => {
+  const { detail, snapshot } = mix();
+  const source = {
+    getAccountProxyMonitor: async () => ({ accounts: {} }),
+    getAccount: async () => ({ ...detail, egress_runtime: undefined }),
+  };
+  const signal = new AbortController().signal;
+  const read = createProxyMonitorReader(source, [42], 42);
+  const first = await read(signal);
+  assert.equal(proxyExitControls(first.detail, first.snapshots[42]), null);
+  source.getAccountProxyMonitor = async () => ({ accounts: { 42: snapshot } });
+  source.getAccount = async () => detail;
+  const sample = await read(signal);
+  assert.equal(sample.detail, undefined);
+  assert.equal(proxyExitControls(first.detail, sample.snapshots[42]), null);
+  const refreshed = await read(signal, true);
+  assert.equal(proxyExitControls(refreshed.detail, refreshed.snapshots[42]).canDrain(0), true);
+});
+
+test("a failed or wrong-account detail invalidates controls and an aborted read cannot publish a stale sample", async () => {
+  const { detail, snapshot } = mix([1]);
+  let resolve;
+  const source = {
+    getAccountProxyMonitor: async () => ({ accounts: { 42: snapshot } }),
+    getAccount: async () => { throw new Error("fixture"); },
+  };
+  const read = createProxyMonitorReader(source, [42], 42);
+  const controller = new AbortController();
+  assert.deepEqual(await read(controller.signal), { snapshots: { 42: snapshot }, detail: null });
+  source.getAccount = async () => ({ ...detail, id: 41 });
+  assert.equal((await read(controller.signal)).detail, null);
+  source.getAccount = () => new Promise(done => { resolve = done; });
+  const old = read(controller.signal);
+  controller.abort();
+  source.getAccount = async () => detail;
+  assert.equal((await read(new AbortController().signal)).detail, detail);
+  resolve(mix().detail);
+  await assert.rejects(old, { name: "AbortError" });
 });
 
 test("monitor translations have the same keys and interpolation variables", () => {

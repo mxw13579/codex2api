@@ -2,9 +2,10 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity, AlertTriangle, Ban, CircleCheck, CircleDashed, Gauge, Pause,
-  Pencil, PhoneOff, Play, Radio, RefreshCw, Send,
+  Hourglass, Pencil, PhoneOff, Play, Radio, RefreshCw, Send, Trash2, Undo2,
 } from "lucide-react";
 import type { AccountRow, ProxyMonitorSnapshot } from "../types";
+import type { useProxyMonitor } from "../hooks/useProxyMonitor";
 import type { ProxyBindingContext } from "../lib/accountProxyBinding";
 import {
   compactProxyRows, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
@@ -22,13 +23,11 @@ interface MonitorProps {
   onEdit: () => void;
 }
 
+type Monitor = ReturnType<typeof useProxyMonitor>;
+type ExitActions = Pick<Monitor, "controls" | "disabled" | "apply">;
+
 interface MonitorDialogProps extends MonitorProps {
-  paused: boolean;
-  loading: boolean;
-  failed: boolean;
-  onPause: () => void;
-  onRefresh: () => void;
-  onClose: () => void;
+  monitor: Monitor;
 }
 
 const danger = "text-rose-700 dark:text-rose-300";
@@ -59,13 +58,15 @@ export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: Mon
   const visible = compactProxyRows(rows);
   const totals = proxyMonitorTotals(rows);
   const peak = Math.max(1, ...rows.map((row) => row.success_60s));
-  const count = snapshot ? rows.length : account.multi_proxy?.proxies.length ?? 0;
+  const count = snapshot ? rows.length : account.multi_proxy?.proxies?.length ?? 0;
   const summary = t("accounts.proxyMonitor.activeCount", { active: snapshot ? totals.active : "—", total: count });
   const descriptions = rows.map((row) => [
     `E${row.index + 1}`,
-    row.displayId === undefined ? t("accounts.proxyMonitor.manual") : `#${row.displayId}`,
+    row.proxy_id === undefined && t("accounts.proxyMonitor.manual"),
+    row.displayId !== undefined && `#${row.displayId}`,
     row.country,
     row.endpoint,
+    row.draining && t("accounts.proxyMonitor.draining"),
     t(`accounts.proxyMonitor.status.${row.status}`),
     t("accounts.proxyMonitor.traffic", { assigned: row.dispatches_60s, success: row.success_60s }),
   ].filter(Boolean).join(" · "));
@@ -92,10 +93,10 @@ export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: Mon
                   width: `${row.success_60s / peak * 100}%`, minWidth: row.success_60s ? 3 : 0, backgroundColor: row.color,
                 }} />
               </span>
-              <span className={cn("inline-flex min-w-0 items-center gap-1", tone)}>
-                <Icon className="size-3" />
+              <span className={cn("inline-flex min-w-0 items-center gap-1", row.draining ? warning : tone)}>
+                {row.draining ? <Hourglass className="size-3" /> : <Icon className="size-3" />}
                 {row.success_60s === 0 && (
-                  <span className="truncate">{t(`accounts.proxyMonitor.status.${row.status}`)}</span>
+                  <span className="truncate">{t(row.draining ? "accounts.proxyMonitor.draining" : `accounts.proxyMonitor.status.${row.status}`)}</span>
                 )}
                 {row.success_60s > 0 && <span className="min-w-3 text-right">{row.success_60s}</span>}
               </span>
@@ -123,14 +124,15 @@ function Overview({ rows }: { rows: MonitorRow[] }) {
     [t("accounts.proxyMonitor.rpm"), totals.success],
     [t("accounts.proxyMonitor.active"), `${totals.active} / ${rows.length}`],
     [t("accounts.proxyMonitor.sticky"), totals.sticky],
-    [t("accounts.proxyMonitor.occupied"), `${totals.occupied} / ${totals.capacity}`],
+    [t("accounts.proxyMonitor.inUse"), totals.occupied],
+    [t("accounts.proxyMonitor.capacity"), totals.capacity],
     [t("accounts.proxyMonitor.errors"), totals.errors, totals.errors > 0 && danger],
   ] as const;
   return (
     <>
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-5">
+      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-3 md:grid-cols-6">
         {metrics.map(([label, value, tone]) => (
-          <div key={label} className="bg-card px-3 py-2 first:col-span-2 sm:first:col-span-1">
+          <div key={label} className="bg-card px-3 py-2">
             <dt className="text-[11px] text-muted-foreground">{label}</dt>
             <dd className={cn("text-lg font-semibold tracking-tight", tone)}>{value}</dd>
           </div>
@@ -213,7 +215,60 @@ function SuccessChart({ rows, traffic }: { rows: MonitorRow[]; traffic: string }
   );
 }
 
-function ExitDetails({ row }: { row: MonitorRow }) {
+function ExitControls({ row, actions }: { row: MonitorRow; actions: ExitActions }) {
+  const { t } = useTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const { controls, disabled, apply } = actions;
+  const removable = controls?.canRemove(row.index);
+  const last = controls && !row.draining && !controls.canDrain(row.index);
+  const label = `E${row.index + 1}`;
+  const toggle = t(row.draining ? "accounts.proxyMonitor.cancelDrain" : "accounts.proxyMonitor.startDrain");
+  const remove = t("accounts.multiProxyRemove");
+
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      {row.draining && controls && (
+        <span className={cn("mr-auto inline-flex items-center gap-1", removable ? statusStyle.healthy.tone : warning)}>
+          {removable ? <CircleCheck className="size-3.5" /> : <Hourglass className="size-3.5" />}
+          {t(removable ? "accounts.proxyMonitor.removable" : "accounts.proxyMonitor.waiting")}
+        </span>
+      )}
+      {last && <span className="mr-auto text-muted-foreground">{t("accounts.proxyMonitor.lastExit")}</span>}
+      <Button type="button" size="sm" variant="outline" className="h-10 text-xs sm:h-8"
+        disabled={disabled || !controls || !!last} aria-label={`${toggle} ${label}`}
+        onClick={() => void apply(row.index, row.draining ? "cancel" : "drain")}>
+        {row.draining ? <Undo2 /> : <Hourglass />}{toggle}
+      </Button>
+      {row.draining && (
+        <Button type="button" size="sm" variant="outline" className={cn("h-10 text-xs sm:h-8", danger)}
+          disabled={disabled || !removable} aria-label={`${remove} ${label}`} onClick={() => setConfirming(true)}>
+          <Trash2 />{remove}
+        </Button>
+      )}
+      {removable && confirming && (
+        <Dialog open onOpenChange={setConfirming}>
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>{remove}</DialogTitle>
+              <DialogDescription className="break-all">
+                {t("accounts.proxyMonitor.confirmRemove", { exit: `${label} · ${row.endpoint}` })}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setConfirming(false)}>{t("common.cancel")}</Button>
+              <Button type="button" variant="destructive" disabled={disabled} onClick={() => {
+                setConfirming(false);
+                void apply(row.index, "remove");
+              }}>{remove}</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+function ExitDetails({ row, actions }: { row: MonitorRow; actions: ExitActions }) {
   const { t } = useTranslation();
   const { icon: Icon, tone } = statusStyle[row.status];
   const usage = row.concurrency > 0 ? Math.min(100, row.occupied / row.concurrency * 100) : 0;
@@ -231,6 +286,9 @@ function ExitDetails({ row }: { row: MonitorRow }) {
     <article className="min-w-0 space-y-2 px-3 py-3">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <ExitMark row={row} />
+        {row.draining && <span className={cn("inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 font-medium", warning)}>
+          <Hourglass className="size-3" />{t("accounts.proxyMonitor.draining")}
+        </span>}
         <span className="font-medium">{row.country || t("accounts.multiProxyUnknownCountry")}</span>
         {row.displayId !== undefined && <span className="font-mono text-muted-foreground">#{row.displayId}</span>}
         {row.proxy_id === undefined && <span className="text-muted-foreground">{t("accounts.proxyMonitor.manual")}</span>}
@@ -273,19 +331,21 @@ function ExitDetails({ row }: { row: MonitorRow }) {
           <span className={cn(row.errors_60s > 0 && danger)}>{t("accounts.proxyMonitor.lastError")} {latestError || "—"}</span>
         </div>
       </div>
+      <ExitControls key={`${actions.controls?.revision}-${actions.controls?.canRemove(row.index)}`} row={row} actions={actions} />
     </article>
   );
 }
 
 export function AccountProxyMonitor({
-  account, ctx, snapshot, paused, loading, failed, onPause, onRefresh, onClose, onEdit,
+  account, ctx, snapshot, monitor, onEdit,
 }: MonitorDialogProps) {
   const { t } = useTranslation();
+  const { paused, loading, failed, detailFailed, saving, notice, controls } = monitor;
   const rows = snapshot ? proxyMonitorRows(account, ctx, snapshot) : [];
   const pauseAction = t(paused ? "accounts.proxyMonitor.resume" : "accounts.proxyMonitor.pause");
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog open onOpenChange={(open) => { if (!open) monitor.close(); }}>
       <DialogContent className="flex flex-col gap-0 overflow-hidden p-0 sm:max-w-[min(48rem,calc(100%-2rem))] sm:p-0">
         <DialogHeader className="shrink-0 gap-2 border-b px-4 py-3 text-left">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pr-7">
@@ -297,29 +357,38 @@ export function AccountProxyMonitor({
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button type="button" size="sm" variant="outline" className={cn("text-xs", !paused && !failed && statusStyle.healthy.tone)}
-              onClick={onPause} title={pauseAction} aria-label={pauseAction}>
+              disabled={saving} onClick={monitor.togglePause} title={pauseAction} aria-label={pauseAction}>
               {paused ? <Play className="size-3" /> : <Pause className="size-3" />}
               {t(paused ? "accounts.proxyMonitor.paused" : "accounts.proxyMonitor.live")}
             </Button>
-            <Button type="button" size="icon-sm" variant="ghost" disabled={loading} onClick={onRefresh}
+            <Button type="button" size="icon-sm" variant="ghost" disabled={loading || saving} onClick={monitor.refresh}
               title={t("common.refresh")} aria-label={t("common.refresh")}>
               <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
             </Button>
-            <Button type="button" size="sm" variant="ghost" className="text-xs" onClick={onEdit}>
+            <Button type="button" size="sm" variant="ghost" className="text-xs" disabled={saving || (loading && !monitor.detail)} onClick={onEdit}>
               <Pencil className="size-3" />{t("accounts.proxyMonitor.edit")}
             </Button>
             {snapshot && <span className="ml-auto text-[11px] tabular-nums text-muted-foreground">
               {t("accounts.proxyMonitor.updated", { time: formatBeijingTime(snapshot.sampled_at) })}
             </span>}
           </div>
-          {failed && <p role="alert" className={cn("text-xs", danger)}>{t("accounts.proxyMonitor.failed")}</p>}
+          {saving ? <p role="status" className="text-xs">{t("accounts.proxyMonitor.saving")}</p> : notice && (
+            <p role={notice === "saved" ? "status" : "alert"} className={cn("text-xs", notice === "saved" ? statusStyle.healthy.tone : danger)}>
+              {t(`accounts.proxyMonitor.${notice}`)}
+            </p>
+          )}
+          {(failed || detailFailed) ? (
+            <p role="alert" className={cn("text-xs", danger)}>{t("accounts.proxyMonitor.failed")}</p>
+          ) : !controls && !saving && monitor.detail && rows.length > 0 && (
+            <p role="status" className={cn("text-xs", warning)}>{t("accounts.proxyMonitor.readOnly")}</p>
+          )}
         </DialogHeader>
         <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-3 text-xs tabular-nums sm:p-4">
           {rows.length ? (
             <>
               <Overview rows={rows} />
               <section className="divide-y overflow-hidden rounded-xl border bg-card text-card-foreground">
-                {rows.map((row) => <ExitDetails key={row.index} row={row} />)}
+                {rows.map((row) => <ExitDetails key={row.index} row={row} actions={monitor} />)}
               </section>
               <p className="text-[11px] text-muted-foreground">{t("accounts.proxyMonitor.scope")}</p>
             </>
