@@ -1887,7 +1887,7 @@ type accountResponse struct {
 	BaseConcurrencyOverride       *int64                      `json:"base_concurrency_override"`
 	BaseConcurrencyEffective      int64                       `json:"base_concurrency_effective"`
 	ConcurrencyCap                int64                       `json:"dynamic_concurrency_limit"`
-	MultiProxy                    *auth.MultiProxyConfig      `json:"multi_proxy,omitempty"`
+	MultiProxy                    *accountMultiProxyResponse  `json:"multi_proxy,omitempty"`
 	EgressRuntime                 *auth.EgressRuntime         `json:"egress_runtime,omitempty"`
 	ProxyURL                      string                      `json:"proxy_url"`
 	CreatedAt                     string                      `json:"created_at"`
@@ -2291,7 +2291,7 @@ type accountLiteResponse struct {
 	AgentIdentity      bool   `json:"agent_identity"`
 	GrokAuthKind       string `json:"grok_auth_kind,omitempty"`
 
-	MultiProxy *auth.MultiProxyConfig `json:"multi_proxy,omitempty"`
+	MultiProxy *accountMultiProxyResponse `json:"multi_proxy,omitempty"`
 }
 
 func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
@@ -2782,6 +2782,7 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		updateAccountSchedulerReq
 		MultiProxy       json.RawMessage `json:"multi_proxy"`
 		DrainingIDs      json.RawMessage `json:"draining_ids"`
+		DrainingIndexes  json.RawMessage `json:"draining_indexes"`
 		ExpectedRevision json.RawMessage `json:"expected_revision"`
 	}
 	decoder := json.NewDecoder(c.Request.Body)
@@ -2815,6 +2816,10 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		expected = []string{revision}
 	}
 	guarded := len(expected) > 0
+	if len(req.DrainingIndexes) > 0 && (!guarded || len(req.DrainingIDs) > 0 || multiProxy != nil) {
+		writeError(c, http.StatusBadRequest, "draining_indexes 需提供 expected_revision，且不能与 draining_ids 或 multi_proxy 同时提交")
+		return
+	}
 	if multiProxy != nil || len(req.DrainingIDs) != 0 || guarded {
 		row, err := h.db.GetAccountByID(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -2843,8 +2848,8 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 			update.ProxyURL = database.OptionalString{}
 			update.BaseConcurrencyOverride = database.OptionalNullInt64{}
 		}
-		if multiProxy != nil || len(req.DrainingIDs) > 0 {
-			multiProxy, ok = prepareProxyDrains(c, row, multiProxy, req.DrainingIDs)
+		if multiProxy != nil || len(req.DrainingIDs) > 0 || len(req.DrainingIndexes) > 0 {
+			multiProxy, ok = prepareProxyDrains(c, row, multiProxy, req.DrainingIDs, req.DrainingIndexes)
 			if !ok {
 				return
 			}

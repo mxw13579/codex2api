@@ -40,6 +40,19 @@ func ParseMultiProxyConfig(raw string) MultiProxyConfig {
 	return cfg
 }
 
+// RouteID is the lease and drain key. Manual IDs stay internal because an
+// int64 hash cannot be round-tripped through a JavaScript number.
+func (entry MultiProxyEntry) RouteID() int64 {
+	if entry.ProxyID == 0 && strings.TrimSpace(entry.ProxyURL) != "" {
+		return manualProxyID(strings.TrimSpace(entry.ProxyURL))
+	}
+	return entry.ProxyID
+}
+
+func (cfg MultiProxyConfig) IsDraining(entry MultiProxyEntry) bool {
+	return len(cfg.DrainingIDs) != 0 && slices.Contains(cfg.DrainingIDs, entry.RouteID())
+}
+
 func manualProxyID(url string) int64 {
 	return int64(affinityKeyHash(url)) | (-1 << 63)
 }
@@ -163,7 +176,7 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 				url = (*index)[entry.ProxyID]
 			} else if entry.ProxyID == 0 && url != "" {
 				// 手填出口只在运行时分配稳定的负数标识，供重试、在途计数和 Live 续接使用。
-				entry.ProxyID = manualProxyID(url)
+				entry.ProxyID = entry.RouteID()
 			} else {
 				continue
 			}
@@ -173,7 +186,7 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 			if _, err := security.ParseProxyURL(url); err != nil {
 				continue
 			}
-			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: slices.Contains(cfg.DrainingIDs, entry.ProxyID)})
+			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: cfg.IsDraining(entry)})
 			capacity += entry.Concurrency
 		}
 	}

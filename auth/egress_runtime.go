@@ -11,11 +11,13 @@ import (
 )
 
 type EgressRuntime struct {
-	Revision     string  `json:"revision"`
-	RemovableIDs []int64 `json:"removable_ids"`
-	DrainingIDs  []int64 `json:"draining_ids"`
-	CanSwitch    bool    `json:"can_switch"`
-	FixedPinned  bool    `json:"fixed_pinned"`
+	Revision         string  `json:"revision"`
+	RemovableIDs     []int64 `json:"removable_ids"`
+	DrainingIDs      []int64 `json:"draining_ids"`
+	DrainingIndexes  []int   `json:"draining_indexes"`
+	RemovableIndexes []int   `json:"removable_indexes"`
+	CanSwitch        bool    `json:"can_switch"`
+	FixedPinned      bool    `json:"fixed_pinned"`
 }
 
 // SetEgressBindings registers the WS continuation lookup before Store.Init.
@@ -76,17 +78,35 @@ func (s *Store) egressRuntimeLocked(a *Account, row *database.AccountRow, cfg Mu
 			r.CanSwitch = false
 		}
 	}
-	for _, id := range cfg.DrainingIDs {
+	for _, i := range r.DrainingIndexes {
+		id := cfg.Proxies[i].RouteID()
 		url := a.multiProxyURLLocked(id)
 		if occupied[id] == 0 && !bindings.Live[id] && !bindings.Live[0] && !bindings.Sessions[url] && (url != "" || len(bindings.Sessions) == 0) {
-			r.RemovableIDs = append(r.RemovableIDs, id)
+			r.RemovableIndexes = append(r.RemovableIndexes, i)
+			if id > 0 {
+				r.RemovableIDs = append(r.RemovableIDs, id)
+			}
 		}
 	}
+	slices.Sort(r.RemovableIDs)
 	return r
 }
 
 func emptyEgressRuntime(row *database.AccountRow, cfg MultiProxyConfig) EgressRuntime {
-	return EgressRuntime{Revision: row.EgressRevision(), RemovableIDs: []int64{}, DrainingIDs: append([]int64{}, cfg.DrainingIDs...)}
+	r := EgressRuntime{
+		Revision: row.EgressRevision(), RemovableIDs: []int64{}, DrainingIDs: []int64{},
+		DrainingIndexes: []int{}, RemovableIndexes: []int{},
+	}
+	for i, entry := range cfg.Proxies {
+		if cfg.IsDraining(entry) {
+			r.DrainingIndexes = append(r.DrainingIndexes, i)
+			if entry.ProxyID > 0 {
+				r.DrainingIDs = append(r.DrainingIDs, entry.ProxyID)
+			}
+		}
+	}
+	slices.Sort(r.DrainingIDs)
+	return r
 }
 
 func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountRow) EgressRuntime {
@@ -106,7 +126,7 @@ func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountR
 		}
 		local := s.egressRuntimeLocked(a, row, cfg, cache.EgressBindings{Sessions: make(map[string]bool)}, fixed)
 		a.mu.RUnlock()
-		if s.tokenCache == nil || (!local.CanSwitch && len(local.RemovableIDs) == 0) {
+		if s.tokenCache == nil || (!local.CanSwitch && len(local.RemovableIndexes) == 0) {
 			return local
 		}
 	}
@@ -122,8 +142,7 @@ func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountR
 	return s.egressRuntimeLocked(a, row, cfg, bindings, fixed)
 }
 
-// A fixed route survives promotion only if the new proxy index resolves the
-// exact URL. Never treat an empty direct/group/pool policy as a fixed route.
+// Preserve the exact fixed URL for both managed and hand-entered routes.
 func (s *Store) retainedEgress(old, next MultiProxyConfig, fixed, target string) string {
 	if fixed == "" || fixed != target {
 		return ""
@@ -131,7 +150,7 @@ func (s *Store) retainedEgress(old, next MultiProxyConfig, fixed, target string)
 	if !old.Enabled && next.Enabled {
 		index := s.enabledProxies.Load()
 		for _, entry := range next.Proxies {
-			if index != nil && (*index)[entry.ProxyID] == fixed {
+			if strings.TrimSpace(entry.ProxyURL) == fixed || (index != nil && (*index)[entry.ProxyID] == fixed) {
 				return fixed
 			}
 		}
@@ -147,17 +166,18 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 	old := ParseMultiProxyConfig(row.GetCredential(MultiProxyCredentialKey))
 	fixed := strings.TrimSpace(row.ProxyURL)
 	switching := old.Enabled != next.Enabled || fixed != target
-	var removedIDs []int64
-	for _, entry := range old.Proxies {
-		if !slices.ContainsFunc(next.Proxies, func(p MultiProxyEntry) bool { return entry.ProxyID == p.ProxyID }) {
-			removedIDs = append(removedIDs, entry.ProxyID)
+	var removedIndexes []int
+	for i, entry := range old.Proxies {
+		id := entry.RouteID()
+		if !slices.ContainsFunc(next.Proxies, func(p MultiProxyEntry) bool { return id == p.RouteID() }) {
+			removedIndexes = append(removedIndexes, i)
 		}
 	}
 	// A legacy form must not bypass an already active drain. Read remote
 	// bindings before taking the publication lock; recheck local state and
 	// the database revision before committing.
 	guarded = guarded || len(old.DrainingIDs) > 0
-	check := guarded && (switching || len(removedIDs) > 0)
+	check := guarded && (switching || len(removedIndexes) > 0)
 	var bindings cache.EgressBindings
 	if check {
 		var err error
@@ -201,11 +221,11 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 			unlock()
 			return database.ErrEgressConflict
 		}
-		for _, id := range removedIDs {
-			if !next.Enabled && target != "" && a.multiProxyURLLocked(id) == target {
+		for _, i := range removedIndexes {
+			if !next.Enabled && target != "" && a.multiProxyURLLocked(old.Proxies[i].RouteID()) == target {
 				continue
 			}
-			if !slices.Contains(r.RemovableIDs, id) {
+			if !slices.Contains(r.RemovableIndexes, i) {
 				unlock()
 				return database.ErrEgressConflict
 			}

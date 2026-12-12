@@ -899,6 +899,10 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 单条托管线路也使用 `multi_proxy.enabled=true`。若要撤销尚未完成的退出，单独提交当前版本及 `draining_ids: []`。省略该数组会保留仍在配置中的退出线路。带版本的写入遇到版本变化、仍有占用或绑定冲突会返回 409，调用方应重新读取并计算目标。写入结果不明时先读回确认。
 
+手填和混合出口使用 `egress_runtime.draining_indexes` 和 `removable_indexes`。下标从 0 开始，按同一次详情响应的 `multi_proxy.proxies` 顺序计算，包含暂不可用的出口。`draining_ids` 和 `removable_ids` 只列出代理池中的正数 ID，监控里的展示 ID 不能用来操作手填地址。
+
+例如排空第二个出口，提交 `{"expected_revision":"<本次详情返回的 revision>","draining_indexes":[1]}`。数组代表完整排空集合，`[]` 撤销全部排空。使用下标时必须提供版本，且不能同时提交 `draining_ids` 或 `multi_proxy`。配置重排后，排空状态跟随原出口。移除时重新读取详情，确认目标下标出现在 `removable_indexes` 中，再提交最新版本及保留的 `multi_proxy` 配置，省略两种排空数组。收到 409 后重新读取详情并核对目标出口。
+
 普通请求及 WebSocket 连接的占用由当前服务进程核对。共享 Redis 能补充会话亲和及 Live 记录。同一账号由多个实例同时服务时，需在实例间协调排空。
 
 **请求:**

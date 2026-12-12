@@ -38,15 +38,21 @@ func supportsMultiProxy(row *database.AccountRow) bool {
 		(upstream == "" || strings.EqualFold(upstream, database.UpstreamChannelCodex))
 }
 
-func accountMultiProxy(row *database.AccountRow) *auth.MultiProxyConfig {
+// The editable payload never exposes internal route keys. Keep the drain
+// state locally to compute capacity for accounts absent from the scheduler.
+type accountMultiProxyResponse struct {
+	Enabled     bool                   `json:"enabled"`
+	Proxies     []auth.MultiProxyEntry `json:"proxies"`
+	drainingIDs []int64
+}
+
+func accountMultiProxy(row *database.AccountRow) *accountMultiProxyResponse {
 	raw := row.GetCredential(auth.MultiProxyCredentialKey)
 	if raw == "" || !supportsMultiProxy(row) {
 		return nil
 	}
 	cfg := auth.ParseMultiProxyConfig(raw)
-	// Drain state belongs to detail.egress_runtime, not the legacy form.
-	cfg.DrainingIDs = nil
-	return &cfg
+	return &accountMultiProxyResponse{Enabled: cfg.Enabled, Proxies: cfg.Proxies, drainingIDs: cfg.DrainingIDs}
 }
 
 func multiProxyUnavailable(row *database.ProxyRow) bool {
@@ -80,6 +86,9 @@ func (h *Handler) fillMultiProxyCapacity(ctx context.Context, accounts ...*accou
 	for _, account := range accounts {
 		account.BaseConcurrencyEffective = 0
 		for _, entry := range account.MultiProxy.Proxies {
+			if slices.Contains(account.MultiProxy.drainingIDs, entry.RouteID()) {
+				continue
+			}
 			available := usable[entry.ProxyID]
 			if entry.ProxyURL != "" {
 				_, err := security.ParseProxyURL(entry.ProxyURL)
@@ -130,7 +139,7 @@ func (h *Handler) prepareMultiProxy(c *gin.Context, raw json.RawMessage) (*multi
 }
 
 // An omitted drain list preserves retained routes. An explicit [] cancels it.
-func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multiProxySetting, raw json.RawMessage) (*multiProxySetting, bool) {
+func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multiProxySetting, raw, indexes json.RawMessage) (*multiProxySetting, bool) {
 	current := auth.ParseMultiProxyConfig(row.GetCredential(auth.MultiProxyCredentialKey))
 	if setting == nil {
 		setting = &multiProxySetting{config: current}
@@ -138,10 +147,23 @@ func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multi
 	cfg := &setting.config
 	ids := make(map[int64]bool, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
-		ids[p.ProxyID] = true
+		ids[p.RouteID()] = true
 	}
 	var draining []int64
-	if len(raw) == 0 {
+	if len(indexes) > 0 {
+		var positions []*int
+		if json.Unmarshal(indexes, &positions) != nil || positions == nil {
+			writeError(c, http.StatusBadRequest, "draining_indexes 必须是出口下标数组")
+			return nil, false
+		}
+		for _, i := range positions {
+			if i == nil || *i < 0 || *i >= len(cfg.Proxies) {
+				writeError(c, http.StatusBadRequest, "排空出口下标无效")
+				return nil, false
+			}
+			draining = append(draining, cfg.Proxies[*i].RouteID())
+		}
+	} else if len(raw) == 0 {
 		for _, id := range current.DrainingIDs {
 			if ids[id] {
 				draining = append(draining, id)
@@ -152,7 +174,7 @@ func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multi
 		return nil, false
 	}
 	for _, id := range draining {
-		if !cfg.Enabled || !ids[id] {
+		if !cfg.Enabled || !ids[id] || (len(raw) > 0 && id <= 0) {
 			writeError(c, http.StatusBadRequest, "draining_ids 只能包含已配置的代理 ID，不能重复")
 			return nil, false
 		}
