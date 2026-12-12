@@ -446,6 +446,39 @@ func (h *Handler) inspectImagePromptFilter(c *gin.Context, text string, model st
 		return false
 	}
 	cfg := h.store.GetPromptFilterConfig()
+	var digests []string
+	if cfg.Enabled && cfg.Advanced.TemplateBlockEnabled {
+		digests = promptfilter.TemplateTextDigests(text)
+	}
+	if len(digests) > 0 {
+		sc := cfg.Advanced.Sidecar
+		blocked, err := proxy.CheckPromptTemplates(c.Request.Context(), sc, digests)
+		if err != nil && sc.FailClosed {
+			c.Header("Retry-After", "1")
+			writeError(c, http.StatusServiceUnavailable, "Prompt 检查暂时不可用，请稍后重试")
+			return true
+		}
+		if err == nil && blocked {
+			// local_filter 拦截会计入风险画像。模板仅拒绝本次请求，审计不保留提示词。
+			if cfg.LogMatches {
+				h.recordPromptFilterLog(c, &database.PromptFilterLogInput{
+					Source:          "template_block",
+					ReasonCode:      "prompt_policy_template_block",
+					Endpoint:        endpoint,
+					Model:           model,
+					Action:          promptfilter.ActionBlock,
+					Mode:            promptfilter.ModeBlock,
+					MatchedPatterns: "[]",
+					APIKeyID:        keyID,
+					APIKeyName:      keyName,
+					APIKeyMasked:    keyMasked,
+					ClientIP:        c.ClientIP(),
+				})
+			}
+			writeImagePromptBlock(c, writeBlock, strings.TrimSpace(cfg.Advanced.Enforcement.LocalBlockMessage))
+			return true
+		}
+	}
 	verdict := promptfilter.InspectText(text, cfg)
 	if shouldReviewPromptFilterVerdict(verdict, cfg) {
 		verdict = reviewPromptFilterVerdict(c.Request.Context(), text, verdict, cfg)
@@ -481,12 +514,19 @@ func (h *Handler) inspectImagePromptFilter(c *gin.Context, text string, model st
 		ReviewFlagged:   verdict.ReviewFlagged,
 		ReviewError:     verdict.ReviewError,
 	})
+	writeImagePromptBlock(c, writeBlock, "")
+	return true
+}
+
+func writeImagePromptBlock(c *gin.Context, writeBlock func(*gin.Context), message string) {
 	if writeBlock != nil {
 		writeBlock(c)
-	} else {
-		writeError(c, http.StatusBadRequest, "Prompt 被检查规则拦截")
+		return
 	}
-	return true
+	if message == "" {
+		message = "Prompt 被检查规则拦截"
+	}
+	writeError(c, http.StatusBadRequest, message)
 }
 
 func (h *Handler) recordPromptFilterLog(c *gin.Context, input *database.PromptFilterLogInput) {

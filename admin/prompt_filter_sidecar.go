@@ -57,6 +57,20 @@ func (h *Handler) GetPromptFilterSidecarStatus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2500*time.Millisecond)
 	defer cancel()
 
+	fetchMetrics := func() {
+		metrics, status, err := fetchSidecarJSON(ctx, http.MethodGet, baseURL+"/metrics")
+		if err != nil {
+			resp.Error = err.Error()
+		} else if status >= 200 && status < 300 {
+			resp.Sidecar = metrics
+		}
+	}
+	// 仅启用模板时，模型健康探测失败或超时也应能读取模板指标。
+	templateOnly := cfg.Enabled && cfg.Advanced.TemplateBlockEnabled && !sc.Enabled
+	if templateOnly {
+		fetchMetrics()
+	}
+
 	start := time.Now()
 	healthObj, healthStatus, healthErr := fetchSidecarJSON(ctx, http.MethodGet, baseURL+"/health")
 	resp.ProbeLatencyMS = time.Since(start).Milliseconds()
@@ -71,15 +85,14 @@ func (h *Handler) GetPromptFilterSidecarStatus(c *gin.Context) {
 	if ver, ok := healthObj["version"].(string); ok {
 		resp.Version = ver
 	}
-	resp.Healthy = healthStatus >= 200 && healthStatus < 300 && resp.ModelsLoaded
+	ready := resp.ModelsLoaded
+	if templatesReady, ok := healthObj["templates_ready"].(bool); templateOnly && ok {
+		ready = templatesReady
+	}
+	resp.Healthy = healthStatus >= 200 && healthStatus < 300 && ready
 
-	metricsObj, metricsStatus, metricsErr := fetchSidecarJSON(ctx, http.MethodGet, baseURL+"/metrics")
-	if metricsErr != nil {
-		if resp.Error == "" {
-			resp.Error = metricsErr.Error()
-		}
-	} else if metricsStatus >= 200 && metricsStatus < 300 {
-		resp.Sidecar = metricsObj
+	if !templateOnly {
+		fetchMetrics()
 	}
 
 	c.JSON(http.StatusOK, resp)

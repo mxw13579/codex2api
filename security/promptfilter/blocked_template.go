@@ -1,0 +1,84 @@
+package promptfilter
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+)
+
+// The template service compares full SHA-256 digests. Length bounds describe
+// the normalized wire candidates and keep short turns and huge inputs local.
+const (
+	minTemplateBytes = 3348
+	maxTemplateBytes = 45743
+)
+
+func TemplateTextDigests(text string) []string {
+	return appendTemplateDigest(nil, text)
+}
+
+func appendTemplateDigest(out []string, text string) []string {
+	if len(text) < minTemplateBytes {
+		return out
+	}
+	compact := make([]byte, 0, min(len(text), maxTemplateBytes))
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if len(compact) >= maxTemplateBytes {
+			return out
+		}
+		compact = utf8.AppendRune(compact, r)
+	}
+	if len(compact) < minTemplateBytes || len(compact) > maxTemplateBytes {
+		return out
+	}
+	sum := sha256.Sum256(compact)
+	return append(out, hex.EncodeToString(sum[:]))
+}
+
+// TemplateDigests considers active instructions and the current user turn.
+// Never include image data, old user turns or tool outputs in the digest.
+func TemplateDigests(root gjson.Result) []string {
+	if len(root.Raw) < minTemplateBytes {
+		return nil
+	}
+	var instructions, current, digests []string
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "instructions", "system":
+			instructions = append(instructions, extractPlainTextFromResult(value, 0))
+		case "prompt", "style":
+			digests = appendTemplateDigest(digests, extractPlainTextFromResult(value, 0))
+		case "input", "messages":
+			items := value.Array()
+			selected := selectCurrentInputItems(items)
+			for i, item := range items {
+				switch inputItemRole(item) {
+				case "system", "developer":
+					content := firstExistingResult(item, "content", "text")
+					instructions = append(instructions, extractPlainTextFromResult(content, 0))
+				default:
+					if selected[i] {
+						current = append(current, extractPlainTextFromResult(item, 0))
+					}
+				}
+			}
+		}
+		return true
+	})
+	for _, parts := range [][]string{instructions, current} {
+		for _, text := range parts {
+			digests = appendTemplateDigest(digests, text)
+		}
+		if len(parts) > 1 {
+			digests = appendTemplateDigest(digests, strings.Join(parts, ""))
+		}
+	}
+	return digests
+}

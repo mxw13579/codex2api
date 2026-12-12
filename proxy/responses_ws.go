@@ -419,13 +419,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			auditEndpoint = configured
 		}
 	}
-	if blocked, delegated := h.inspectPromptFilterOpenAIForWebSocket(c, conn, rawBody, auditEndpoint, model, policyEventID); blocked {
-		markPromptRequestAction(c, "block")
-		// A verified NewAPI connection owns warning/ban state. Keep the upstream
-		// WebSocket alive after returning the signed decision so NewAPI can show
-		// the first warning and accept another frame; it closes both peers only
-		// when its own configured punishment threshold is reached.
-		if delegated {
+	if handled, keepOpen := h.inspectPromptFilterOpenAIForWebSocket(c, conn, rawBody, auditEndpoint, model, policyEventID); handled {
+		// Template refusals and review outages apply only to this frame.
+		// Verified NewAPI peers also manage their own connection lifetime.
+		if keepOpen {
 			return nil
 		}
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, "prompt blocked", nil)
@@ -2017,7 +2014,7 @@ func normalizeResponsesWebSocketClientPayload(raw []byte) ([]byte, string, *api.
 	return normalized, model, nil
 }
 
-func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *websocket.Conn, rawBody []byte, endpoint string, model string, policyEventID string) (blocked bool, delegatedToNewAPI bool) {
+func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *websocket.Conn, rawBody []byte, endpoint string, model string, policyEventID string) (handled bool, keepOpen bool) {
 	if h == nil || h.store == nil {
 		return false, false
 	}
@@ -2033,35 +2030,44 @@ func (h *Handler) inspectPromptFilterOpenAIForWebSocket(c *gin.Context, conn *we
 		return false, false
 	}
 	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, nil, endpoint, model, promptfilter.TransportWebSocket)
+	if evaluation.Decision.ReasonCode == promptTemplateUnavailableReasonCode {
+		markPromptRequestAction(c, "error")
+		_ = writeResponsesWSErrorForContext(c, conn, promptTemplateUnavailableError())
+		return true, true
+	}
 	verdict := evaluation.Verdict
 	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
-	// The connection's gin context outlives frames; checking after this frame's
-	// evaluation compares this frame's captured evidence, never the previous one.
-	if item, cooled := h.activePromptFingerprintCooldown(c, cfg, nil, endpoint, model); cooled {
-		return h.writePromptCyberRestrictionWebSocket(c, conn, cfg, item, rawBody, endpoint, model, policyEventID)
+	templateBlocked := evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode
+	if templateBlocked {
+		// Match HTTP's empty signed evidence and request-only rejection.
+		rawBody = nil
+	} else {
+		// The connection's gin context outlives frames; checking after this frame's
+		// evaluation compares this frame's captured evidence, never the previous one.
+		if item, cooled := h.activePromptFingerprintCooldown(c, cfg, nil, endpoint, model); cooled {
+			return h.writePromptCyberRestrictionWebSocket(c, conn, cfg, item, rawBody, endpoint, model, policyEventID)
+		}
+		if verdict.Action != promptfilter.ActionBlock {
+			return false, false
+		}
+		h.lockPromptConversationOnLocalBlock(c, cfg, nil, endpoint, model, evaluation.Decision, verdict)
 	}
-	if verdict.Action != promptfilter.ActionBlock {
-		return false, false
-	}
-	// 与 HTTP 入口一致:本地 block 立即锁定会话,使后续绕过本地正则的等价变形
-	// 也无法通过这条 WS 会话到达上游。这条 WS 路径持有独立的 block 逻辑,漏掉
-	// 这一步会让整个前置扼杀在 Codex 的 WebSocket 通道上失效。
-	h.lockPromptConversationOnLocalBlock(c, cfg, nil, endpoint, model, evaluation.Decision, verdict)
 	errorCode := promptLocalBlockErrorCode(evaluation.Decision)
 	errorMessage := localPromptBlockMessage(cfg)
 	if policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, nil); verified {
 		metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, evaluation.Decision, verdict, cfg, rawBody, endpoint, model, policyEventID, policyContext.VerificationSecret)
 		writeNewAPIPolicyDecisionHeaders(c, metadata)
-		_ = writeResponsesWSErrorForContext(c, conn, newAPILocalPromptPolicyDecisionAPIError(metadata, cfg))
-		return true, true
+		err := writeResponsesWSErrorForContext(c, conn, newAPILocalPromptPolicyDecisionAPIError(metadata, cfg))
+		return true, !templateBlocked || err == nil
 	}
-	_ = writeResponsesWSErrorForContext(c, conn, api.NewAPIError(errorCode, errorMessage, api.ErrorTypeInvalidRequest))
-	return true, false
+	err := writeResponsesWSErrorForContext(c, conn, api.NewAPIError(errorCode, errorMessage, api.ErrorTypeInvalidRequest))
+	return true, templateBlocked && err == nil
 }
 
 // writePromptCyberRestrictionWebSocket answers a conversation lock, user
 // cooldown or fingerprint cooldown on a WebSocket frame.
 func (h *Handler) writePromptCyberRestrictionWebSocket(c *gin.Context, conn *websocket.Conn, cfg promptfilter.Config, item *database.PromptConversationLock, rawBody []byte, endpoint, model, policyEventID string) (bool, bool) {
+	markPromptRequestAction(c, "block")
 	restriction := promptCyberRestrictionDecision(item, cfg)
 	profile := strings.ToLower(strings.TrimSpace(cfg.Advanced.Guard.DefaultProfile))
 	switch profile {

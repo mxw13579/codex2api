@@ -59,13 +59,18 @@ func (h *Handler) InspectPromptFilterOpenAIWithBlockMessage(c *gin.Context, rawB
 }
 
 func (h *Handler) inspectPromptFilterOpenAIWithBlockWriter(c *gin.Context, rawBody []byte, endpoint string, model string, writeBlock func(*gin.Context, string)) bool {
-	if c != nil && c.GetBool("prompt_intelligence_internal") {
-		return false
-	}
 	if h == nil || h.store == nil {
 		return false
 	}
 	cfg := h.promptFilterConfigForRequest(c)
+	if c != nil && c.GetBool("prompt_intelligence_internal") {
+		// Internal analysis skips recursive review, but still obeys the template switch.
+		evaluation := evaluateLivePromptTemplate(c, &cfg, rawBody, "")
+		if evaluation == nil {
+			return false
+		}
+		return h.finishPromptFilterHTTP(c, evaluation, nil, nil, endpoint, model, writeBlock)
+	}
 	signedBody := ingressRequestBody(c, rawBody)
 	if h.rejectRequiredNewAPIIdentity(c, cfg.Advanced.NewAPI, signedBody) {
 		return true
@@ -84,23 +89,41 @@ func (h *Handler) inspectPromptFilterOpenAIWithBlockWriter(c *gin.Context, rawBo
 		return false
 	}
 	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, promptfilter.TransportHTTP)
-	verdict := evaluation.Verdict
-	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
-	// The first-hit fingerprint cooldown compares the fingerprint of the
-	// evidence just captured from this evaluation, before forwarding.
-	if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
-		markPromptRequestAction(c, "block")
+	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, writeBlock)
+}
+
+func (h *Handler) finishPromptFilterHTTP(c *gin.Context, evaluation *promptGuardEvaluation, signedBody, rawBody []byte, endpoint, model string, writeBlock func(*gin.Context, string)) bool {
+	if evaluation.Decision.ReasonCode == promptTemplateUnavailableReasonCode {
+		markPromptRequestAction(c, "error")
+		c.Header("Retry-After", "1")
+		if promptfilter.ProtocolForEndpoint(endpoint) == promptfilter.ProtocolMessages {
+			sendAnthropicError(c, http.StatusServiceUnavailable, "api_error", promptTemplateUnavailableMessage)
+		} else {
+			api.SendErrorWithStatus(c, promptTemplateUnavailableError(), http.StatusServiceUnavailable)
+		}
 		return true
 	}
-	if verdict.Action == promptfilter.ActionWarn {
-		c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(evaluation))
+	cfg := evaluation.Config
+	verdict := evaluation.Verdict
+	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", *evaluation)
+	if evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode {
+		// Sign the same empty evidence as the audit record. Identity verification
+		// still uses the original signed body.
+		rawBody = nil
+	} else {
+		// The cooldown compares the fingerprint captured by this evaluation.
+		if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
+			markPromptRequestAction(c, "block")
+			return true
+		}
+		if verdict.Action == promptfilter.ActionWarn {
+			c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(*evaluation))
+		}
+		if verdict.Action != promptfilter.ActionBlock {
+			return false
+		}
+		h.lockPromptConversationOnLocalBlock(c, cfg, signedBody, endpoint, model, evaluation.Decision, verdict)
 	}
-	if verdict.Action != promptfilter.ActionBlock {
-		return false
-	}
-	// 在发往上游供应商之前锁定会话:本次已被拦下,后续绕过本地规则的等价变形
-	// 也不再有机会打到上游。
-	h.lockPromptConversationOnLocalBlock(c, cfg, signedBody, endpoint, model, evaluation.Decision, verdict)
 	if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, verdict, rawBody, endpoint, model, signedBody) {
 		return true
 	}
@@ -121,37 +144,19 @@ func (h *Handler) inspectPromptFilterTextOpenAI(c *gin.Context, text string, end
 		return false
 	}
 	cfg := h.promptFilterConfigForRequest(c)
-	if h.rejectRequiredNewAPIIdentity(c, cfg.Advanced.NewAPI, ingressRequestBody(c, nil)) {
+	signedBody := ingressRequestBody(c, nil)
+	if h.rejectRequiredNewAPIIdentity(c, cfg.Advanced.NewAPI, signedBody) {
 		return true
 	}
-	if h.rejectLockedPromptConversation(c, cfg, ingressRequestBody(c, nil), []byte(text), endpoint, model) {
+	rawBody := []byte(text)
+	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
 		return true
 	}
 	if !promptfilter.RequiresRequestText(cfg) {
-		return h.rejectPromptFingerprintCooldown(c, cfg, ingressRequestBody(c, nil), []byte(text), endpoint, model)
+		return h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model)
 	}
 	evaluation := h.evaluatePromptGuardTextWithConfig(c, cfg, text, endpoint, model)
-	verdict := evaluation.Verdict
-	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
-	if h.rejectPromptFingerprintCooldown(c, cfg, ingressRequestBody(c, nil), []byte(text), endpoint, model) {
-		return true
-	}
-	if verdict.Action == promptfilter.ActionWarn {
-		c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(evaluation))
-	}
-	if verdict.Action != promptfilter.ActionBlock {
-		return false
-	}
-	h.lockPromptConversationOnLocalBlock(c, cfg, ingressRequestBody(c, nil), endpoint, model, evaluation.Decision, verdict)
-	if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, verdict, []byte(text), endpoint, model, ingressRequestBody(c, nil)) {
-		return true
-	}
-	api.SendErrorWithStatus(c, api.NewAPIError(
-		api.ErrorCode("prompt_blocked"),
-		localPromptBlockMessage(cfg),
-		api.ErrorTypeInvalidRequest,
-	), http.StatusBadRequest)
-	return true
+	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, nil)
 }
 
 func (h *Handler) inspectPromptFilterAnthropic(c *gin.Context, rawBody []byte, endpoint string, model string) bool {
@@ -176,24 +181,13 @@ func (h *Handler) inspectPromptFilterAnthropic(c *gin.Context, rawBody []byte, e
 		return false
 	}
 	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, promptfilter.TransportHTTP)
-	verdict := evaluation.Verdict
-	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", evaluation)
-	if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
-		markPromptRequestAction(c, "block")
-		return true
-	}
-	if verdict.Action == promptfilter.ActionWarn {
-		c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(evaluation))
-	}
-	if verdict.Action == promptfilter.ActionBlock {
-		h.lockPromptConversationOnLocalBlock(c, cfg, signedBody, endpoint, model, evaluation.Decision, verdict)
-		if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, verdict, rawBody, endpoint, model, signedBody) {
-			return true
-		}
+	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, func(c *gin.Context, _ string) {
 		sendAnthropicError(c, http.StatusBadRequest, "invalid_request_error", localPromptBlockMessage(cfg))
-		return true
-	}
-	return false
+	})
+}
+
+func promptTemplateUnavailableError() *api.APIError {
+	return api.NewAPIError(api.ErrCodeServiceUnavailable, promptTemplateUnavailableMessage, api.ErrorTypeServer)
 }
 
 func promptFilterWarningMessage(evaluation promptGuardEvaluation) string {
@@ -274,6 +268,10 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	if verdict.Action == promptfilter.ActionBlock && decision != nil && auditContext.NewAPIPolicyStatus == "verified" {
 		if cached, exists := c.Get(newAPIPolicyMetaContextKey); exists {
 			if policyContext, ok := cached.(verifiedNewAPIPolicyContext); ok {
+				eventID := ""
+				if decision.ReasonCode == promptTemplateBlockReasonCode {
+					eventID = promptGuardPolicyEventID(c)
+				}
 				metadata := buildNewAPIPolicyDecisionMetadataWithSecret(
 					policyContext.Identity,
 					*decision,
@@ -282,7 +280,7 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 					[]byte(verdict.FullText),
 					endpoint,
 					model,
-					"",
+					eventID,
 					policyContext.VerificationSecret,
 				)
 				auditContext.NewAPIPolicyStatus = "signed_response"
@@ -487,6 +485,11 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 		input.ReasonCode = decision.ReasonCode
 		input.PrimaryOrigin = string(decision.PrimaryOrigin)
 		input.StrikeEligible = decision.StrikeEligible
+		if decision.ReasonCode == promptTemplateBlockReasonCode {
+			// Even a zero-score local_filter block creates a risk event. Keep
+			// the audit row under a separate source after the LogMatches gate.
+			input.Source = "template_block"
+		}
 	}
 	// The adapter-unclassified audit otherwise carries no evidence. Surface the
 	// unrecognized typed-payload names (schema-only, no user content) so operators

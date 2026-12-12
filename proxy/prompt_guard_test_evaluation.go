@@ -30,7 +30,6 @@ type PromptGuardTestEvaluation struct {
 // the returned action reflects the final live decision as closely as possible;
 // those external detector calls may consume their configured service quota.
 func (h *Handler) EvaluatePromptGuardTextForTest(c *gin.Context, cfg promptfilter.Config, text string, endpoint string, model string) PromptGuardTestEvaluation {
-	cfg.Enabled = true
 	cfg.LogMatches = false
 	cfg.Advanced.Session.Enabled = false
 	cfg.Advanced.Risk.Enabled = false
@@ -50,6 +49,18 @@ func (h *Handler) EvaluatePromptGuardTextForTest(c *gin.Context, cfg promptfilte
 	if model == "" {
 		model = "gpt-5.5"
 	}
+	if evaluation := evaluatePromptTemplate(c, &cfg, nil, text); evaluation != nil {
+		return PromptGuardTestEvaluation{
+			Verdict:  evaluation.Verdict,
+			Decision: evaluation.Decision,
+			Protocol: promptfilter.ProtocolForEndpoint(endpoint),
+			Provider: promptfilter.ResolveModelFamily(model, model),
+			Endpoint: endpoint,
+			Model:    model,
+		}
+	}
+	// Only ordinary rule simulation forces the filter on.
+	cfg.Enabled = true
 	envelope := promptfilter.BuildTextEnvelopeWithModelsAndConfig(
 		text,
 		endpoint,

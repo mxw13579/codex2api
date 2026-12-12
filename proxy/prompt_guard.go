@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
@@ -197,6 +198,74 @@ func recordPromptGuardCheck(envelopeElapsed time.Duration, evaluation promptGuar
 	promptfilter.RecordGuardCheck(envelopeElapsed+evaluation.localGuardElapsed, evaluation.Decision.Action == promptfilter.ActionBlock)
 }
 
+const (
+	promptTemplateBlockReasonCode       = "prompt_policy_template_block"
+	promptTemplateUnavailableReasonCode = "prompt_template_review_unavailable"
+	promptTemplateUnavailableMessage    = "Prompt review temporarily unavailable. Please retry later."
+)
+
+// A nil result continues the ordinary guard pipeline. Only candidate digests
+// leave the gateway, independently of the semantic sidecar's enable switch.
+func evaluatePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byte, text string) *promptGuardEvaluation {
+	if !cfg.Enabled || !cfg.Advanced.TemplateBlockEnabled {
+		return nil
+	}
+	startedAt := time.Now()
+	var digests []string
+	if body != nil {
+		digests = promptfilter.TemplateDigests(jsonbody.View(body))
+	} else {
+		digests = promptfilter.TemplateTextDigests(text)
+	}
+	if len(digests) == 0 {
+		return nil
+	}
+	digestElapsed := time.Since(startedAt)
+	sc := cfg.Advanced.Sidecar
+	blocked, err := CheckPromptTemplates(promptGuardRequestContext(c), sc, digests)
+	if err != nil {
+		if !sc.FailClosed {
+			return nil
+		}
+		// Keep transport errors and service response data out of all results.
+		return &promptGuardEvaluation{
+			Config: *cfg,
+			Decision: promptfilter.Decision{
+				Enabled:    true,
+				ReasonCode: promptTemplateUnavailableReasonCode,
+				Errors:     []string{promptTemplateUnavailableMessage},
+			},
+			Verdict: promptfilter.Verdict{Enabled: true, ReviewError: promptTemplateUnavailableMessage},
+		}
+	}
+	if !blocked {
+		return nil
+	}
+	// Only the current request is rejected. Retain no evidence for logging or learning.
+	decision := promptfilter.Decision{
+		Enabled:     true,
+		Mode:        promptfilter.GuardModeEnforce,
+		Profile:     promptfilter.BuiltinGuardProfile(cfg.Advanced.Guard.DefaultProfile).Name,
+		Action:      promptfilter.ActionBlock,
+		WouldAction: promptfilter.ActionBlock,
+		ReasonCode:  promptTemplateBlockReasonCode,
+	}
+	return &promptGuardEvaluation{
+		Config:            *cfg,
+		Decision:          decision,
+		Verdict:           decision.LegacyVerdict(),
+		localGuardElapsed: digestElapsed,
+	}
+}
+
+func evaluateLivePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byte, text string) *promptGuardEvaluation {
+	evaluation := evaluatePromptTemplate(c, cfg, body, text)
+	if evaluation != nil && evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode {
+		recordPromptGuardCheck(0, *evaluation)
+	}
+	return evaluation
+}
+
 func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
 	cfg := h.promptFilterConfigForRequest(c)
 	return h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, transport)
@@ -204,6 +273,9 @@ func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody
 
 func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter.Config, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
 	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
+	if evaluation := evaluateLivePromptTemplate(c, &cfg, rawBody, ""); evaluation != nil {
+		return *evaluation
+	}
 	envelopeStartedAt := time.Now()
 	notePromptRequestEnvelopeBuild(c)
 	envelope := promptfilter.BuildEnvelopeWithGuardContext(
@@ -253,6 +325,9 @@ func (h *Handler) evaluatePromptGuardText(c *gin.Context, text string, endpoint 
 func (h *Handler) evaluatePromptGuardTextWithConfig(c *gin.Context, cfg promptfilter.Config, text string, endpoint string, model string) promptGuardEvaluation {
 	signedBody := ingressRequestBody(c, nil)
 	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
+	if evaluation := evaluateLivePromptTemplate(c, &cfg, nil, text); evaluation != nil {
+		return *evaluation
+	}
 	envelopeStartedAt := time.Now()
 	envelope := promptfilter.BuildTextEnvelopeWithModelsAndConfig(
 		text,
