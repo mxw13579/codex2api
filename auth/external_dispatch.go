@@ -68,6 +68,9 @@ func (s *Store) AcquirePinnedAccount(id int64, apiKeyID int64, filter AccountFil
 }
 
 func pinnedAccountFlagFailure(acc *Account) PinnedAccountFailure {
+	if acc.egressSwitching.Load() {
+		return PinnedAccountEgressUnavailable
+	}
 	if atomic.LoadInt32(&acc.DispatchPaused) != 0 {
 		return PinnedAccountDisabled
 	}

@@ -1,6 +1,9 @@
 package wsrelay
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
 
 const closeAccountRetired = "account_retired"
 
@@ -39,6 +42,21 @@ func (m *Manager) retireAccountConnections(accountID int64, removed ...string) {
 	for _, wc := range connections {
 		m.releaseRetiredConnection(wc)
 	}
+}
+
+// AccountEgressBindings reports live response continuations, including
+// borrowed routes with no durable session affinity on this proxy.
+func (m *Manager) AccountEgressBindings(accountID int64) []string {
+	m.respConnMu.Lock()
+	defer m.respConnMu.Unlock()
+	now := time.Now()
+	var urls []string
+	for _, b := range m.respConnBindings {
+		if b.accountID == accountID && b.expiresAt.After(now) && m.responseConnBindingLiveLocked(b.conn) && !b.conn.IsExpired() && !b.conn.IsOverAge() {
+			urls = append(urls, b.conn.dialProxyURL)
+		}
+	}
+	return urls
 }
 
 func (wc *WsConnection) retired() bool {

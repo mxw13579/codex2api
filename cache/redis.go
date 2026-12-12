@@ -33,6 +33,7 @@ type RedisOptions struct {
 // redisTokenCache Redis Token 缓存（参考 sub2api OpenAITokenCache 接口）
 type redisTokenCache struct {
 	client *redis.Client
+	egress redisEgressSnapshot
 }
 
 var _ RuntimeOwnerStore = (*redisTokenCache)(nil)

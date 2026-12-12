@@ -19,6 +19,9 @@ func TestMultiProxyRetireWebsocketRoute(t *testing.T) {
 	healthy.dialProxyURL = "http://healthy.invalid"
 	m.adoptConnectionCapacity(healthy)
 	bindDownstream(m, "keep-response", healthy, make(chan struct{}))
+	if urls := m.AccountEgressBindings(id); len(urls) != 1 || urls[0] != healthy.dialProxyURL {
+		t.Fatal("drain check missed a live response binding")
+	}
 	removed := drainTestConn(t, m, id, "removed")
 	removed.dialProxyURL = "http://removed.invalid"
 	m.adoptConnectionCapacity(removed)

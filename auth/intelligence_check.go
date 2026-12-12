@@ -138,7 +138,7 @@ func (s *Store) TryAcquireIntelligenceCheck(a *Account) bool {
 		}
 		if a.OccupiedRequests.CompareAndSwap(occupied, occupied+1) {
 			a.ActiveRequests.Add(1)
-			if atomic.LoadInt32(&a.Disabled) != 0 {
+			if a.egressSwitching.Load() || atomic.LoadInt32(&a.Disabled) != 0 {
 				releaseOccupiedAccountSlot(a)
 				return false
 			}

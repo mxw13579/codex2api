@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -7911,9 +7912,17 @@ func (db *DB) UpdateAccountSchedulerConfig(ctx context.Context, id int64, scoreB
 	return tx.Commit()
 }
 
+var ErrEgressConflict = errors.New("账号出口配置或运行状态已变化")
+
+// EgressRevision covers only settings a guarded scheduler update can replace.
+func (a *AccountRow) EgressRevision() string {
+	data, _ := json.Marshal([]any{a.ID, strings.TrimSpace(a.ProxyURL), a.BaseConcurrencyOverride, a.GetCredential("multi_proxy")})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 // UpdateAccountSchedulerMetadata applies scheduler overrides and UI metadata in
 // one transaction. Runtime store updates should happen only after this returns.
-func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scoreBiasOverride OptionalNullInt64, baseConcurrencyOverride OptionalNullInt64, skipWarmTier OptionalBool, allowedAPIKeyIDs OptionalInt64Slice, tags OptionalStringSlice, groupIDs OptionalInt64Slice, proxyURL OptionalString, credentialUpdates map[string]interface{}) error {
+func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scoreBiasOverride OptionalNullInt64, baseConcurrencyOverride OptionalNullInt64, skipWarmTier OptionalBool, allowedAPIKeyIDs OptionalInt64Slice, tags OptionalStringSlice, groupIDs OptionalInt64Slice, proxyURL OptionalString, credentialUpdates map[string]interface{}, expectedRevision ...string) error {
 	return db.withSQLiteWriteLock(ctx, func() error {
 		tx, err := db.conn.BeginTx(ctx, nil)
 		if err != nil {
@@ -7927,18 +7936,22 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 			}
 		}
 
-		query := `SELECT credentials FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+		query := `SELECT credentials, COALESCE(proxy_url, ''), base_concurrency_override FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 		if db.isSQLite() {
-			query = `SELECT credentials FROM accounts WHERE id = ? AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+			query = strings.Replace(query, "$1", "?", 1)
 		} else {
 			query += ` FOR UPDATE`
 		}
 		var currentRaw interface{}
-		if err := tx.QueryRowContext(ctx, query, id).Scan(&currentRaw); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return sql.ErrNoRows
-			}
+		row := AccountRow{ID: id}
+		if err := tx.QueryRowContext(ctx, query, id).Scan(&currentRaw, &row.ProxyURL, &row.BaseConcurrencyOverride); err != nil {
 			return err
+		}
+		if len(credentialUpdates) > 0 || allowedAPIKeyIDs.Set || len(expectedRevision) > 0 {
+			row.Credentials = decodeCredentials(currentRaw)
+		}
+		if len(expectedRevision) > 0 && expectedRevision[0] != row.EgressRevision() {
+			return ErrEgressConflict
 		}
 
 		sets := make([]string, 0, 6)
@@ -7978,7 +7991,7 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 			credentialUpdates["allowed_api_key_ids"] = normalizePositiveInt64Slice(allowedAPIKeyIDs.Values)
 		}
 		if len(credentialUpdates) > 0 {
-			current := decodeCredentials(currentRaw)
+			current := row.Credentials
 			merged := mergeCredentialMaps(cloneCredentialUpdates(current), credentialUpdates)
 			identityChanged := grokIdentityCredentialChanged(current, merged) || codexIdentityCredentialChanged(current, merged)
 			credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))

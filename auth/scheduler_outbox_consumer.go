@@ -369,6 +369,8 @@ func (s *Store) reloadDispatchAccountsByIDs(ctx context.Context, accountIDs []in
 		return nil
 	}
 
+	s.egressConfigMu.RLock()
+	defer s.egressConfigMu.RUnlock()
 	var pauseErr error
 	ctx, pauseErr = s.withIntelligencePauses(ctx)
 	if pauseErr != nil {
@@ -498,8 +500,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.PlanType = src.PlanType
 	dst.AntigravityPlanKey = src.AntigravityPlanKey
 	proxyChanged := dst.setProxyURLLocked(src.ProxyURL)
-	modeChanged := dst.MultiProxyEnabled() != src.MultiProxyEnabled()
-	_, removed := s.setMultiProxyLocked(dst, src.multiProxyConfigLocked())
+	_, removed, retireAll := s.setMultiProxyLocked(dst, src.multiProxyConfigLocked())
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
 	dst.BaseURL = src.BaseURL
@@ -622,7 +623,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 		paused = 1
 	}
 	dispatchChanged := atomic.SwapInt32(&dst.DispatchPaused, paused) != paused
-	if proxyChanged || modeChanged || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
+	if proxyChanged || retireAll || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
 		s.retireAccountConnections(dst.DBID)
 	} else if len(removed) > 0 {
 		s.retireAccountConnections(dst.DBID, removed...)
