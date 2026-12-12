@@ -159,15 +159,28 @@ func (h *Handler) compactOverflowResponsesBody(ctx context.Context, codexBody []
 	return h.compactOverflowResponsesBodyWithAttribution(ctx, codexBody, nil)
 }
 
+// The summary acquires its own slots after the parent has released both.
+// Keep the route private to the in-process call, out of headers and logs.
+type overflowProxyKey struct{}
+
+type overflowProxyRoute struct {
+	accountID int64
+	url       string
+}
+
 // compactOverflowResponsesBodyForRequest preserves the authenticated parent
 // identity for the model-generated summary while leaving the generic helper
 // anonymous for administrative callers and focused unit tests.
-func (h *Handler) compactOverflowResponsesBodyForRequest(c *gin.Context, codexBody []byte) ([]byte, bool) {
+func (h *Handler) compactOverflowResponsesBodyForRequest(c *gin.Context, codexBody []byte, route overflowProxyRoute) ([]byte, bool) {
 	if c == nil || c.Request == nil {
 		return h.compactOverflowResponsesBody(context.Background(), codexBody)
 	}
 	attribution := internalResponseAttributionFromRequest(c, internalReasonOverflowCompact)
-	return h.compactOverflowResponsesBodyWithAttribution(c.Request.Context(), codexBody, attribution)
+	ctx := c.Request.Context()
+	if route.accountID != 0 {
+		ctx = context.WithValue(ctx, overflowProxyKey{}, route)
+	}
+	return h.compactOverflowResponsesBodyWithAttribution(ctx, codexBody, attribution)
 }
 
 func (h *Handler) compactOverflowResponsesBodyWithAttribution(ctx context.Context, codexBody []byte, attribution *internalResponseAttribution) ([]byte, bool) {

@@ -168,6 +168,7 @@ type safePreflightState struct {
 	digest                                                     [sha256.Size]byte
 	rootCAs                                                    *x509.CertPool
 	accountID                                                  int64
+	multiProxyURL                                              string
 	dispatchPolicy                                             auth.DispatchPolicy
 	sessionID                                                  string
 	admit                                                      func(*auth.Account, string, string) bool
@@ -274,6 +275,14 @@ func (s *safePreflightState) pinnedAccount() int64 {
 		return s.accountID
 	}
 	return 0
+}
+func (s *safePreflightState) pinnedProxy(ctx context.Context, account *auth.Account) string {
+	if !usesMultiProxy(ctx, account) {
+		return account.GetProxyURL()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.multiProxyURL
 }
 func (s *safePreflightState) wasSent() bool {
 	s.mu.Lock()
@@ -546,6 +555,10 @@ func (s *safePreflightState) guard(req *http.Request, body []byte, model string,
 	s.digest, s.accountID, s.staged = digest, account.ID(), true
 	if consume {
 		s.sent = true
+		s.multiProxyURL = ""
+		if lease, _ := req.Context().Value(multiProxyLeaseContextKey{}).(*auth.MultiProxyLease); lease != nil {
+			s.multiProxyURL = lease.URL
+		}
 		s.rootCAs = nil
 		if rootPool != nil {
 			s.rootCAs = rootPool.Clone()

@@ -317,6 +317,23 @@ func stopContinuousRetryTimer(timer *time.Timer) {
 	}
 }
 
+// Take the reference before starting the worker. Cancellation can return the
+// handler's lease while the worker is still reading or closing a late response.
+func startContinuousRetryWorker(ctx context.Context, work func()) {
+	var release func()
+	if lease, _ := ctx.Value(multiProxyLeaseContextKey{}).(*auth.MultiProxyLease); lease != nil {
+		release = lease.Hold()
+	}
+	if release == nil {
+		go work()
+		return
+	}
+	go func() {
+		defer release()
+		work()
+	}()
+}
+
 type continuousRetryHTTPResult struct {
 	response *http.Response
 	err      error
@@ -336,7 +353,7 @@ func executeHTTPWithContinuousRetryKeepalive(ctx context.Context, execute func()
 
 	result := make(chan continuousRetryHTTPResult)
 	abandoned := make(chan struct{})
-	go func() {
+	startContinuousRetryWorker(ctx, func() {
 		response, err := execute()
 		select {
 		case result <- continuousRetryHTTPResult{response: response, err: err}:
@@ -345,7 +362,7 @@ func executeHTTPWithContinuousRetryKeepalive(ctx context.Context, execute func()
 				_ = response.Body.Close()
 			}
 		}
-	}()
+	})
 	defer close(abandoned)
 
 	for {
@@ -438,10 +455,10 @@ func readAllWithContinuousRetryKeepalive(ctx context.Context, reader io.Reader) 
 		return io.ReadAll(reader)
 	}
 	result := make(chan continuousRetryReadResult, 1)
-	go func() {
+	startContinuousRetryWorker(ctx, func() {
 		data, err := io.ReadAll(reader)
 		result <- continuousRetryReadResult{data: data, err: err}
-	}()
+	})
 	for {
 		delay := continuousRetryKeepaliveDelay(keepalive)
 		if delay <= 0 {
@@ -486,7 +503,7 @@ func readStreamWithContinuousRetryKeepalive[T any](ctx context.Context, read fun
 	items := make(chan continuousRetryStreamItem[T])
 	done := make(chan error, 1)
 	stop := make(chan struct{})
-	go func() {
+	startContinuousRetryWorker(ctx, func() {
 		done <- read(func(value T) bool {
 			ack := make(chan bool, 1)
 			select {
@@ -505,7 +522,7 @@ func readStreamWithContinuousRetryKeepalive[T any](ctx context.Context, read fun
 				return false
 			}
 		})
-	}()
+	})
 	defer close(stop)
 
 	for {

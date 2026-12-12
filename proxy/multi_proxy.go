@@ -1,0 +1,159 @@
+package proxy
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/codex2api/auth"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+)
+
+// The handler owns the attempt. Workers only receive the current lease, never
+// the mutable holder that the next iteration will reuse.
+type multiProxyAttempt struct {
+	lease       *auth.MultiProxyLease
+	lastProxyID int64 // survives release during backoff and WS → HTTP fallback
+	sticky      *stickyProxyRetry
+}
+
+type stickyProxyRetry struct {
+	accountID int64
+	url       string
+	guard     auth.SessionAffinityGuard
+}
+
+func (p *multiProxyAttempt) rememberStickyRetry(accountID int64, url string, guard auth.SessionAffinityGuard) {
+	if p.lastProxyID != 0 {
+		p.sticky = &stickyProxyRetry{accountID: accountID, url: url, guard: guard}
+	}
+}
+
+type multiProxyRoute struct {
+	key, preferred string
+	guard          *auth.SessionAffinityGuard
+	pinned         bool // exact URL retained by an earlier attempt
+	continuation   bool
+	codexBody      []byte
+	apiKey         string
+}
+
+func usesMultiProxy(ctx context.Context, account *auth.Account) bool {
+	if !account.MultiProxyEnabled() {
+		return false
+	}
+	_, bound := AccountBoundEgress(ctx)
+	return !bound
+}
+
+// Preferred-account selection has no session proxy. GetProxyURL is only the
+// maintenance route on a multi-proxy account.
+func (h *Handler) preferredAccountProxy(ctx context.Context, account *auth.Account, key string) string {
+	if usesMultiProxy(ctx, account) {
+		return h.store.SessionProxyForAccount(key, account.ID())
+	}
+	return account.GetProxyURL()
+}
+
+func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Account, route multiProxyRoute) (string, bool) {
+	ctx := c.Request.Context()
+	// Sticky transport retries still run account selection. Only the next
+	// selection can reuse the borrowed route and its affinity guard.
+	sticky := p.sticky
+	p.sticky = nil
+	if sticky != nil && sticky.accountID == account.ID() {
+		route.preferred = sticky.url
+		route.pinned = true
+		if route.guard != nil && sticky.guard.PreservesExisting() {
+			*route.guard = sticky.guard
+		}
+	}
+	if !route.pinned {
+		p.lastProxyID = 0
+	}
+	if !usesMultiProxy(ctx, account) {
+		if p.lastProxyID != 0 {
+			return "", false
+		}
+		return h.resolveProxyForAttempt(account, route.preferred), true
+	}
+	boundURL := route.preferred
+	if !route.pinned && len(route.codexBody) > 0 {
+		id := strings.TrimSpace(gjson.GetBytes(route.codexBody, "previous_response_id").String())
+		route.continuation = route.continuation || id != ""
+		if id != "" && WebsocketContinuationProxy != nil {
+			if original := WebsocketContinuationProxy(id, account.ID(), route.apiKey); original != "" {
+				route.preferred = original
+			}
+		}
+	}
+	if route.key == "" {
+		route.guard = nil
+	}
+	strict := route.preferred != "" && (route.pinned || route.continuation)
+	wait := max(affinityOverflowWaitForRequest(c), 250*time.Millisecond)
+	if strict {
+		wait = max(wait, 2*time.Second)
+	}
+	p.lease = account.AcquireMultiProxy(ctx, route.key, route.preferred, wait, strict, route.guard)
+	if p.lease == nil || ctx.Err() != nil || (p.lastProxyID != 0 && p.lease.ProxyID != p.lastProxyID) {
+		p.release()
+		return "", false
+	}
+	p.lastProxyID = p.lease.ProxyID
+	// A response created on a borrowed connection must continue there without
+	// moving the durable binding away from its original proxy.
+	if route.guard != nil && route.continuation && boundURL != "" && boundURL != p.lease.URL {
+		*route.guard = account.PreserveSessionAffinity()
+	}
+	return p.lease.URL, true
+}
+
+func (p *multiProxyAttempt) release() {
+	if p.lease != nil {
+		p.lease.Release()
+		p.lease = nil
+	}
+}
+
+type multiProxyLeaseContextKey struct{}
+
+func (p *multiProxyAttempt) withLease(ctx context.Context) context.Context {
+	if p.lease == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, multiProxyLeaseContextKey{}, p.lease)
+}
+
+func writeMultiProxyUnavailable(c *gin.Context, protocol continuousRetryHTTPProtocol, preflight *safePreflightState) {
+	if !claimContinuousRetryTerminal(c, protocol) || c.Request.Context().Err() != nil {
+		return
+	}
+	setConcurrencySaturatedRetryAfter(c)
+	if preflight != nil {
+		writer := preflight.captureFinalFailure(c)
+		defer func() {
+			outcome := writer.finish(streamOutcome{logStatusCode: http.StatusServiceUnavailable})
+			c.Set(AccessLogStatusContextKey, outcome.logStatusCode)
+		}()
+		preflight.prepareFailure(c, http.StatusServiceUnavailable)
+	}
+	switch protocol {
+	case continuousRetryProtocolAnthropic:
+		if !writeCommittedAnthropicRetryError(c, "overloaded_error", concurrencySaturatedMessageEN) {
+			sendAnthropicError(c, http.StatusServiceUnavailable, "overloaded_error", concurrencySaturatedMessageEN)
+		}
+		return
+	case continuousRetryProtocolChat:
+		if writeCommittedChatRetryError(c, concurrencySaturatedMessageZH) {
+			return
+		}
+	default:
+		if writeCommittedResponsesRetryError(c, concurrencySaturatedMessageZH) {
+			return
+		}
+	}
+	c.JSON(http.StatusServiceUnavailable, concurrencySaturatedError())
+}

@@ -2718,7 +2718,7 @@ func (h *Handler) unbindOrRetainAffinityForCapacityShedWithGuard(exclusions *ret
 		retries[id]++
 		return
 	}
-	h.store.UnbindSessionAffinity(affinityKey, id)
+	h.store.UnbindSessionAffinityWithGuard(affinityKey, id, guard)
 	if outcome.capacityShed {
 		exclusions.MarkSoft(id)
 	}
@@ -4031,9 +4031,12 @@ func (h *Handler) shouldStickyTransportRetry(err error, kind string, timedOut, s
 // sticky transport retry because buffering defers normal binding until commit.
 // bindBufferedStickyRetryAffinity 在真实 sticky 传输重试前恢复待定亲和；缓冲模式
 // 会把常规绑定延后到提交，否则下一次 attempt 会意外换号。
-func (h *Handler) bindBufferedStickyRetryAffinity(ctx context.Context, affinityKey string, account *auth.Account, proxyURL string, stickyRetry bool, policy database.ContinuousRetryPolicy) bool {
+func (h *Handler) bindBufferedStickyRetryAffinity(ctx context.Context, affinityKey string, account *auth.Account, proxyURL string, guard auth.SessionAffinityGuard, stickyRetry bool, policy database.ContinuousRetryPolicy) bool {
 	if h == nil || h.store == nil || account == nil || !stickyRetry || !continuousRetryBuffersAttempts(policy) {
 		return true
+	}
+	if usesMultiProxy(ctx, account) {
+		return bindContinuousRetrySessionAffinityWithGuard(ctx, h.store, affinityKey, account, proxyURL, guard)
 	}
 	return bindContinuousRetrySessionAffinity(ctx, h.store, affinityKey, account, proxyURL)
 }
@@ -4521,6 +4524,18 @@ func (h *Handler) Responses(c *gin.Context) {
 	relayContinuationAttempted := false
 	overflowCompactRetried := false
 	overflowCompactEnabled := autoCompactOverflowEnabled(c)
+	overflowRoute, _ := c.Request.Context().Value(overflowProxyKey{}).(overflowProxyRoute)
+	compactOnRoute := func(account *auth.Account, proxyURL string) ([]byte, bool) {
+		var route overflowProxyRoute
+		if usesMultiProxy(c.Request.Context(), account) {
+			route = overflowProxyRoute{accountID: account.ID(), url: proxyURL}
+		}
+		compacted, ok := h.compactOverflowResponsesBodyForRequest(c, codexBody, route)
+		if ok {
+			overflowRoute = route
+		}
+		return compacted, ok
+	}
 
 	// 上游 ctx 生命周期：每次 attempt 开始前用新的 drainable ctx 替换，
 	// defer 兜底确保函数退出时上游被释放。
@@ -4570,7 +4585,10 @@ func (h *Handler) Responses(c *gin.Context) {
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	var proxyAttempt multiProxyAttempt
+	defer proxyAttempt.release()
 	for attempt := 0; ; attempt++ {
+		proxyAttempt.release()
 		if safePreflight != nil {
 			// Release this request's scope BEFORE selection, including limit=1.
 			h.ReleaseAPIKeyScopeConcurrency(c)
@@ -4611,8 +4629,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			// Keep the original affinity guard; acquire a new ordinary lease.
 			account = h.store.TakePreferredAccountWithDispatch(safePreflight.pinnedAccount(), apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			if account != nil {
-				stickyProxyURL = account.GetProxyURL()
+				stickyProxyURL = safePreflight.pinnedProxy(c.Request.Context(), account)
 			}
+		} else if !sameBadRequestAccount && !retainedHTTPFallback && overflowRoute.accountID != 0 {
+			account = h.store.TakePreferredAccountWithDispatch(overflowRoute.accountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
+			stickyProxyURL = overflowRoute.url
 		} else if !sameBadRequestAccount && !retainedHTTPFallback && retryingBadRequest {
 			account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 		} else if !sameBadRequestAccount && !retainedHTTPFallback {
@@ -4644,7 +4665,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			}
 			if account != nil {
-				stickyProxyURL = account.GetProxyURL()
+				stickyProxyURL = h.preferredAccountProxy(c.Request.Context(), account, affinityKey)
 			} else if continuationUnavailable && !relayContinuationAttempted {
 				account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 			} else if turnContinuationPinned {
@@ -4814,8 +4835,23 @@ func (h *Handler) Responses(c *gin.Context) {
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		attemptMaxRateLimitRetries := pin.retryLimit(h.effectiveMaxRateLimitRetries(account, maxRateLimitRetries))
 		start := time.Now()
-		proxyURL := h.resolveProxyForAttempt(account, stickyProxyURL)
-		// Pinned requests never read session affinity, so they do not write it.
+		apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
+		proxyURL, available := proxyAttempt.acquire(h, c, account, multiProxyRoute{
+			key: affinityKey, preferred: stickyProxyURL, guard: &affinityGuard,
+			pinned:       sameBadRequestAccount || retainedHTTPFallback || safePreflight.pinnedAccount() != 0 || overflowRoute.accountID != 0,
+			continuation: turnContinuationPinned, codexBody: codexBody, apiKey: apiKey,
+		})
+		if !available {
+			h.store.Release(account)
+			writeMultiProxyUnavailable(c, continuousRetryProtocolResponses, safePreflight)
+			return
+		}
+		if overflowCompactRetried {
+			overflowRoute = overflowProxyRoute{}
+		}
+		if proxyAttempt.lease != nil && (pin != nil || c.GetString(contextInternalReason) == internalReasonOverflowCompact) {
+			affinityGuard = account.PreserveSessionAffinity()
+		}
 		if pin == nil && !retainedHTTPFallback && !continuousRetryBuffersAttempts(continuousRetryPolicy) {
 			if !bindContinuousRetrySessionAffinityWithGuard(c.Request.Context(), h.store, affinityKey, account, proxyURL, affinityGuard) {
 				h.store.Release(account)
@@ -4852,10 +4888,6 @@ func (h *Handler) Responses(c *gin.Context) {
 			useWebsocket = true
 		}
 
-		// 提取 API Key 用于设备指纹稳定化
-		apiKey := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-		apiKey = strings.TrimSpace(apiKey)
-
 		// 使用注入的设备指纹配置
 		deviceCfg := h.deviceCfg
 		if deviceCfg == nil {
@@ -4885,8 +4917,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			if lastUpstreamCancel != nil {
 				lastUpstreamCancel()
 			}
-			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
-			readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
+			attemptCtx := proxyAttempt.withLease(c.Request.Context())
+			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
+			readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 			lastUpstreamCancel = upstreamCancel
 			ttftGuard := (*firstTokenTimeoutGuard)(nil)
 			if isStream {
@@ -4947,6 +4980,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			durationMs := int(time.Since(start).Milliseconds())
 
 			if reqErr != nil {
+				proxyAttempt.release()
 				if tierErr := serviceTierError(reqErr); tierErr != nil {
 					stopTTFTGuard()
 					h.store.Release(account)
@@ -4982,7 +5016,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				h.store.Release(account)
 				if retryable && !stickyRetry {
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				}
 				if timedOut && shouldRetry {
 					rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
@@ -5012,10 +5046,11 @@ func (h *Handler) Responses(c *gin.Context) {
 					if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
 						return
 					}
-					if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
+					if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, affinityGuard, stickyRetry, continuousRetryPolicy) {
 						return
 					}
 					if stickyRetry {
+						proxyAttempt.rememberStickyRetry(account.ID(), proxyURL, affinityGuard)
 						log.Printf("传输错误粘滞重试：保留账号 %d 与会话亲和 (attempt %s)", account.ID(), retryAttemptProgress(attempt, maxRetries))
 					}
 					continue
@@ -5040,6 +5075,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL, useWebsocket)
 				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 				resp.Body.Close()
+				proxyAttempt.release()
 				markPinnedUpstreamResponse(c, resp)
 				if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 					h.store.Release(account)
@@ -5048,14 +5084,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				antigravityRefreshFailed := false
 				if h.kiroRefreshAfterUnauthorized(c.Request.Context(), account, resp.StatusCode, antigravityRefreshRetried) {
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					continue
 				}
 				if resp.StatusCode == http.StatusUnauthorized && account.IsAntigravityAPI() && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth && !antigravityRefreshRetried[account.ID()] {
 					antigravityRefreshRetried[account.ID()] = true
 					if refreshErr := h.store.RefreshAntigravityAccount(c.Request.Context(), account); refreshErr == nil {
 						h.store.Release(account)
-						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 						log.Printf("Antigravity OAuth token refreshed after upstream 401 (account=%d)", account.ID())
 						continue
 					} else {
@@ -5079,7 +5115,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						}
 						log.Printf("OpenAI Responses 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
 						h.store.Release(account)
-						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 						continue
 					}
 				}
@@ -5089,7 +5125,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				h.store.Release(account)
 				if badRequestDecision.unbind() {
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				}
 				badRequestDecision.markExclusions(retryExclusions, account.ID(), resp.StatusCode, errBody, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 
@@ -5155,7 +5191,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// Grok 降智检测:拿到 200 后先扣流判定,缺思考即丢弃响应换号(issue #587)。
 			// 默认关闭;放行时 resp.Body 已替换为无损前缀回放,后续转发字节级不变。
 			switch h.applyGrokQualityGuard(c, grokQualityGuardArgs{
-				Ctx: c.Request.Context(), Account: account, Resp: resp,
+				Ctx: attemptCtx, Account: account, Resp: resp,
 				Inbound: GrokProtocolResponses, IsStream: isStream,
 				Endpoint: "/v1/responses", UpstreamPath: upstreamEndpoint,
 				LogModel: logModel, EffectiveModel: attemptLogEffectiveModel,
@@ -5166,7 +5202,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			case grokQualityGuardRetry:
 				stopTTFTGuard()
 				h.store.Release(account)
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				retryExclusions.MarkHard(account.ID())
 				continue
 			case grokQualityGuardFailClosed:
@@ -5190,13 +5226,14 @@ func (h *Handler) Responses(c *gin.Context) {
 				totalDuration := int(time.Since(start).Milliseconds())
 				stopTTFTGuard()
 				resp.Body.Close()
+				proxyAttempt.release()
 				downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 				if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
 					rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
 					_ = streamAttempt.Close()
 					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					retryExclusions.MarkStreamFailure(account.ID(), outcome, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 					retryOrdinal, retryLimit := retryStateForStreamOutcome(outcome, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 					if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
@@ -5255,7 +5292,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.logUsageForRequest(c, logInput)
 				if outcome.penalize {
 					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				} else if outcome.logStatusCode == http.StatusOK {
 					h.store.ClearModelCooldown(account, attemptEffectiveModel)
 					h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
@@ -5567,6 +5604,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 				}
 				resp.Body.Close()
+				proxyAttempt.release()
 				h.store.Release(account)
 				h.unbindOrRetainAffinityForCapacityShedWithGuard(retryExclusions, affinityKey, account, proxyURL, affinityGuard, outcome, capacityShedRetries, continuousRetryPolicy)
 				if !isFirstTokenTimeoutOutcome(outcome) && !outcome.capacityShed &&
@@ -5723,7 +5761,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if outcome.penalize {
 				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			} else if outcome.logStatusCode == http.StatusOK {
 				h.store.ClearModelCooldown(account, attemptEffectiveModel)
 				h.store.ConfirmResponsesAvailableSince(account, start)
@@ -5745,8 +5783,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		if lastUpstreamCancel != nil {
 			lastUpstreamCancel()
 		}
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
-		readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
+		attemptCtx := proxyAttempt.withLease(c.Request.Context())
+		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
+		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
@@ -5778,6 +5817,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		})
 		durationMs := int(time.Since(start).Milliseconds())
 
+		if reqErr != nil {
+			proxyAttempt.release()
+		}
 		logSafeRequestFailure := func(status int, retry bool) {
 			if safePreflight == nil || !safePreflight.wasSent() {
 				return
@@ -5888,7 +5930,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					h.store.Release(account)
 					if retryable && !stickyRetry {
-						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					}
 					return
 				}
@@ -5901,7 +5943,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			h.store.Release(account)
 			if retryable && !stickyRetry {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			if timedOut && shouldRetry {
 				rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
@@ -5932,10 +5974,11 @@ func (h *Handler) Responses(c *gin.Context) {
 				if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
 					return
 				}
-				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
+				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, affinityGuard, stickyRetry, continuousRetryPolicy) {
 					return
 				}
 				if stickyRetry {
+					proxyAttempt.rememberStickyRetry(account.ID(), proxyURL, affinityGuard)
 					log.Printf("传输错误粘滞重试：保留账号 %d 与会话亲和 (attempt %s, /v1/responses)", account.ID(), retryAttemptProgress(attempt, maxRetries))
 				}
 				continue
@@ -5957,6 +6000,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL, useWebsocket)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
+			proxyAttempt.release()
 			markPinnedUpstreamResponse(c, resp)
 			if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 				h.store.Release(account)
@@ -5979,7 +6023,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					log.Printf("上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					continue
 				}
 			}
@@ -5992,7 +6036,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.ReleaseAPIKeyScopeConcurrency(c)
 				h.store.Release(account)
 				accountReleasedForOverflow = true
-				if compacted, ok := h.compactOverflowResponsesBodyForRequest(c, codexBody); ok {
+				if compacted, ok := compactOnRoute(account, proxyURL); ok {
 					overflowCompactRetried = true
 					codexBody = compacted
 					expandedInputRaw = responsesInputRaw(codexBody)
@@ -6015,7 +6059,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.store.Release(account)
 			}
 			if badRequestDecision.unbind() {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			badRequestDecision.markExclusions(retryExclusions, account.ID(), resp.StatusCode, errBody, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 
@@ -6589,7 +6633,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						if lastUpstreamCancel != nil {
 							lastUpstreamCancel()
 						}
-						rctx, rcancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
+						rctx, rcancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 						// A hidden round gets exactly one request on this account. Failures
 						// stay inside the fold and become a synthetic response.incomplete;
 						// encrypted reasoning must never participate in account rotation.
@@ -6825,6 +6869,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
 			resp.Body.Close()
+			proxyAttempt.release()
 			globalWSSizeRouter.RecordMessageTooBig(len(codexBody))
 			wsHTTPFallback.Retain(account, proxyURL, wsElapsed, websocketMessageTooBigSource(outcome.failureMessage))
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
@@ -6860,6 +6905,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			}
 			resp.Body.Close()
+			proxyAttempt.release()
 			h.store.Release(account)
 			h.unbindOrRetainAffinityForCapacityShedWithGuard(retryExclusions, affinityKey, account, proxyURL, affinityGuard, outcome, capacityShedRetries, continuousRetryPolicy)
 			if !isFirstTokenTimeoutOutcome(outcome) && !outcome.capacityShed &&
@@ -6935,10 +6981,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			(!isStream || abortedForHTTPError) &&
 			isContextLengthExceededFailedPayload(terminalFailurePayload) {
 			resp.Body.Close()
+			proxyAttempt.release()
 			h.ReleaseAPIKeyScopeConcurrency(c)
 			h.store.Release(account)
 			accountReleasedForOverflow = true
-			if compacted, ok := h.compactOverflowResponsesBodyForRequest(c, codexBody); ok {
+			if compacted, ok := compactOnRoute(account, proxyURL); ok {
 				overflowCompactRetried = true
 				codexBody = compacted
 				expandedInputRaw = responsesInputRaw(codexBody)
@@ -7038,7 +7085,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			} // safe attempts close only their own sender, including final failure
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
-			h.store.UnbindSessionAffinity(affinityKey, account.ID())
+			h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 		} else if outcome.logStatusCode == http.StatusOK {
 			h.store.ClearModelCooldown(account, effectiveModel)
 			h.store.ConfirmResponsesAvailableSince(account, start)
@@ -7276,7 +7323,10 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	selectionOpts := selectionOptionsForCandidatePool(c, effectiveModel, dispatchPolicy, true)
 	// Same-account retries must retain the original capacity-overflow guard.
 	var affinityGuard auth.SessionAffinityGuard
+	var proxyAttempt multiProxyAttempt
+	defer proxyAttempt.release()
 	for attempt := 0; ; attempt++ {
+		proxyAttempt.release()
 		if badRequestRetry.ForceHTTP() && c.Request.Context().Err() != nil {
 			return
 		}
@@ -7290,7 +7340,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		if !sameBadRequestAccount && attempt == 0 && compactionAffinity.Known {
 			account = h.store.TakePreferredAccountWithDispatch(compactionAffinity.PreferredAccountID, apiKeyID, retryExclusions.ForSelection(), accountFilter, dispatchPolicy)
 			if account != nil {
-				stickyProxyURL = account.GetProxyURL()
+				stickyProxyURL = h.preferredAccountProxy(c.Request.Context(), account, affinityKey)
 			}
 		}
 		if !sameBadRequestAccount && account == nil {
@@ -7372,7 +7422,17 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		}
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		start := time.Now()
-		proxyURL := h.resolveProxyForAttempt(account, stickyProxyURL)
+		apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
+		proxyURL, available := proxyAttempt.acquire(h, c, account, multiProxyRoute{
+			key: affinityKey, preferred: stickyProxyURL, guard: &affinityGuard,
+			pinned: sameBadRequestAccount, continuation: turnContinuationPinned,
+			codexBody: codexBody, apiKey: apiKey,
+		})
+		if !available {
+			h.store.Release(account)
+			writeMultiProxyUnavailable(c, continuousRetryProtocolResponses, nil)
+			return
+		}
 		if !bindContinuousRetrySessionAffinityWithGuard(c.Request.Context(), h.store, affinityKey, account, proxyURL, affinityGuard) {
 			h.store.Release(account)
 			return
@@ -7380,8 +7440,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		attemptEffectiveModel := effectiveModel
 		attemptLogEffectiveModel := logEffectiveModel
 
-		apiKey := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-		apiKey = strings.TrimSpace(apiKey)
+		upstreamCtx := proxyAttempt.withLease(c.Request.Context())
 		deviceCfg := h.deviceCfg
 		if deviceCfg == nil {
 			deviceCfg = &DeviceProfileConfig{StabilizeDeviceProfile: false}
@@ -7398,12 +7457,13 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				attemptEffectiveModel = mappedModel
 				attemptLogEffectiveModel = usageEffectiveModelForMapping(logModel, attemptEffectiveModel, true)
 			}
-			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
-				return ExecuteOpenAIResponsesCompactRequest(c.Request.Context(), account, upstreamBody, proxyURL, downstreamHeaders)
+			resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return ExecuteOpenAIResponsesCompactRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
 			})
 			durationMs := int(time.Since(start).Milliseconds())
 
 			if reqErr != nil {
+				proxyAttempt.release()
 				if tierErr := serviceTierError(reqErr); tierErr != nil {
 					h.store.Release(account)
 					sendServiceTierError(c, tierErr)
@@ -7420,7 +7480,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				}
 				h.store.Release(account)
 				if retryable {
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries)
 				}
 
@@ -7442,10 +7502,11 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			}
 
 			if resp.StatusCode != http.StatusOK {
-				errBody, readErr := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+				errBody, readErr := readUpstreamErrorBody(upstreamCtx, resp.Body)
 				badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL)
 				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 				resp.Body.Close()
+				proxyAttempt.release()
 				if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 					h.store.Release(account)
 					return
@@ -7465,7 +7526,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 						}
 						log.Printf("OpenAI Responses compact 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
 						h.store.Release(account)
-						h.store.UnbindSessionAffinity(affinityKey, account.ID())
+						h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 						continue
 					}
 				}
@@ -7475,7 +7536,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				}
 				h.store.Release(account)
 				if badRequestDecision.unbind() {
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				}
 				effectiveRateLimitRetries := h.effectiveMaxRateLimitRetries(account, maxRateLimitRetries)
 				badRequestDecision.markExclusions(retryExclusions, account.ID(), resp.StatusCode, errBody, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
@@ -7529,8 +7590,9 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				return
 			}
 
-			respBody, readErr := readAllLimitedWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, maxUpstreamResponseBodyBytes)
+			respBody, readErr := readAllLimitedWithContinuousRetryKeepalive(upstreamCtx, resp.Body, maxUpstreamResponseBodyBytes)
 			resp.Body.Close()
+			proxyAttempt.release()
 			if readErr != nil {
 				totalDuration := int(time.Since(start).Milliseconds())
 				retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
@@ -7543,7 +7605,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				}
 				h.store.Release(account)
 				if retryable {
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					retryExclusions.MarkRequestFailure(account.ID(), readErr, maxRetries)
 				}
 				if !retryable && c.Request.Context().Err() != nil {
@@ -7658,17 +7720,18 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		guardCodexTurnStateEcho(affinityKey, account, downstreamHeaders)
 		if compactViaResponses {
 			upstreamEndpointLabel = "/v1/responses"
-			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
-				return executeCodexResponsesRequest(c.Request.Context(), account, appendCompactionTriggerToResponsesBody(codexBody), upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, false)
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return executeCodexResponsesRequest(upstreamCtx, account, appendCompactionTriggerToResponsesBody(codexBody), upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, false)
 			})
 		} else {
-			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
-				return ExecuteCompactRequest(c.Request.Context(), account, codexBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders)
+			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
+				return ExecuteCompactRequest(upstreamCtx, account, codexBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders)
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			proxyAttempt.release()
 			if tierErr := serviceTierError(reqErr); tierErr != nil {
 				h.store.Release(account)
 				sendServiceTierError(c, tierErr)
@@ -7685,7 +7748,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			}
 			h.store.Release(account)
 			if retryable {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries)
 			}
 
@@ -7707,10 +7770,11 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			errBody, readErr := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+			errBody, readErr := readUpstreamErrorBody(upstreamCtx, resp.Body)
 			badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
+			proxyAttempt.release()
 			if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 				h.store.Release(account)
 				return
@@ -7730,7 +7794,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 					}
 					log.Printf("compact 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					continue
 				}
 			}
@@ -7743,7 +7807,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			}
 			h.store.Release(account)
 			if badRequestDecision.unbind() {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			effectiveRateLimitRetries := h.effectiveMaxRateLimitRetries(account, maxRateLimitRetries)
 			badRequestDecision.markExclusions(retryExclusions, account.ID(), resp.StatusCode, errBody, maxRetries, effectiveRateLimitRetries, continuousRetryPolicy)
@@ -7802,12 +7866,13 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		var readErr error
 		var compactFailedPayload []byte
 		if compactViaResponses {
-			respBody, compactFailedPayload, readErr = collectCompactResponsesSSEWithContinuousRetryKeepalive(c.Request.Context(), resp.Body)
+			respBody, compactFailedPayload, readErr = collectCompactResponsesSSEWithContinuousRetryKeepalive(upstreamCtx, resp.Body)
 		} else {
-			respBody, readErr = readAllLimitedWithContinuousRetryKeepalive(c.Request.Context(), resp.Body, maxUpstreamResponseBodyBytes)
+			respBody, readErr = readAllLimitedWithContinuousRetryKeepalive(upstreamCtx, resp.Body, maxUpstreamResponseBodyBytes)
 		}
 		resp.Body.Close()
 		if readErr != nil {
+			proxyAttempt.release()
 			totalDuration := int(time.Since(start).Milliseconds())
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
 			kind := classifyTransportFailure(readErr)
@@ -7820,7 +7885,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			SyncCodexUsageState(h.store, account, resp)
 			h.store.Release(account)
 			if retryable {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				retryExclusions.MarkRequestFailure(account.ID(), readErr, maxRetries)
 			}
 			if !retryable && c.Request.Context().Err() != nil {
@@ -7866,6 +7931,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		// body-signal 兼容模式：SSE 内的 response.failed 终态按上游错误处理，
 		// 语义对齐传统 compact 链路的 HTTP 非 200 分支（含 encrypted_content 剥离重试）。
 		if compactViaResponses && len(compactFailedPayload) > 0 {
+			proxyAttempt.release()
 			const eventType = "response.failed"
 			failureOutcome := classifyResponseFailedOutcome(compactFailedPayload)
 			failStatus := failureOutcome.logStatusCode
@@ -7885,7 +7951,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 					}
 					log.Printf("compact(body-signal) 上游拒绝 encrypted_content，已移除加密 reasoning 上下文并重试一次 (attempt %d)", attempt+1)
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					continue
 				}
 			}
@@ -7933,7 +7999,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				}
 			}
 			h.store.Release(account)
-			h.store.UnbindSessionAffinity(affinityKey, account.ID())
+			h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			if selectedContinuousFailure {
 				retryExclusions.MarkStreamFailureForEvent(account.ID(), failureOutcome, eventType, maxRetries, effectiveRateLimitRetries, continuousPolicy)
 			} else {
@@ -8239,7 +8305,10 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var affinityGuard auth.SessionAffinityGuard
 	var selectionErr error
 	grokQualityAttempts := 0
+	var proxyAttempt multiProxyAttempt
+	defer proxyAttempt.release()
 	for attempt := 0; ; attempt++ {
+		proxyAttempt.release()
 		if (wsHTTPFallback.ForceHTTP() || badRequestRetry.ForceHTTP()) && c.Request.Context().Err() != nil {
 			return
 		}
@@ -8343,8 +8412,20 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		attemptMaxRateLimitRetries := pin.retryLimit(h.effectiveMaxRateLimitRetries(account, maxRateLimitRetries))
 		start := time.Now()
-		proxyURL := h.resolveProxyForAttempt(account, stickyProxyURL)
-		// Pinned requests never read session affinity, so they do not write it.
+		apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
+		proxyURL, available := proxyAttempt.acquire(h, c, account, multiProxyRoute{
+			key: affinityKey, preferred: stickyProxyURL, guard: &affinityGuard,
+			pinned: sameBadRequestAccount || retainedHTTPFallback, continuation: turnContinuationPinned,
+			codexBody: codexBody, apiKey: apiKey,
+		})
+		if !available {
+			h.store.Release(account)
+			writeMultiProxyUnavailable(c, continuousRetryProtocolChat, nil)
+			return
+		}
+		if proxyAttempt.lease != nil && pin != nil {
+			affinityGuard = account.PreserveSessionAffinity()
+		}
 		if pin == nil && !retainedHTTPFallback && !continuousRetryBuffersAttempts(continuousRetryPolicy) {
 			if !bindContinuousRetrySessionAffinityWithGuard(c.Request.Context(), h.store, affinityKey, account, proxyURL, affinityGuard) {
 				h.store.Release(account)
@@ -8385,10 +8466,6 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			upstreamEndpoint = antigravityUpstreamEndpoint(true)
 		}
 
-		// 提取 API Key 用于设备指纹稳定化
-		apiKey := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
-		apiKey = strings.TrimSpace(apiKey)
-
 		// 使用注入的设备指纹配置
 		deviceCfg := h.deviceCfg
 		if deviceCfg == nil {
@@ -8417,8 +8494,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if lastUpstreamCancel != nil {
 			lastUpstreamCancel()
 		}
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
-		readCtx := upstreamResponseReadContext(c.Request.Context(), upstreamCtx, continuousRetryPolicy)
+		attemptCtx := proxyAttempt.withLease(c.Request.Context())
+		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
+		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
 		lastUpstreamCancel = upstreamCancel
@@ -8469,6 +8547,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
+			proxyAttempt.release()
 			if tierErr := serviceTierError(reqErr); tierErr != nil {
 				ttftGuard.Stop()
 				h.store.Release(account)
@@ -8517,7 +8596,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			h.store.Release(account)
 			if retryable && !stickyRetry {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			if timedOut && shouldRetry {
 				rememberContinuousRetryRequestFailure(c.Request.Context(), reqErr)
@@ -8548,10 +8627,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				if !h.waitBeforeRetryWithBudget(c.Request.Context(), generalRetries, continuousRetryLimitForRequestError(reqErr, maxRetries, continuousRetryPolicy)) {
 					return
 				}
-				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, stickyRetry, continuousRetryPolicy) {
+				if !h.bindBufferedStickyRetryAffinity(c.Request.Context(), affinityKey, account, proxyURL, affinityGuard, stickyRetry, continuousRetryPolicy) {
 					return
 				}
 				if stickyRetry {
+					proxyAttempt.rememberStickyRetry(account.ID(), proxyURL, affinityGuard)
 					log.Printf("传输错误粘滞重试：保留账号 %d 与会话亲和 (attempt %s, /v1/chat/completions)", account.ID(), retryAttemptProgress(attempt, maxRetries))
 				}
 				continue
@@ -8576,6 +8656,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
+			proxyAttempt.release()
 			markPinnedUpstreamResponse(c, resp)
 			if continuousRetryCommitExpired(c, continuousRetryProtocolChat) {
 				h.store.Release(account)
@@ -8585,14 +8666,14 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// 不刷新会把可用账号当成鉴权失败换掉（与 /v1/responses 一致）。
 			if h.kiroRefreshAfterUnauthorized(c.Request.Context(), account, resp.StatusCode, antigravityRefreshRetried) {
 				h.store.Release(account)
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				continue
 			}
 			if resp.StatusCode == http.StatusUnauthorized && account.IsAntigravityAPI() && account.AntigravityAuthKind() == auth.AntigravityAuthKindOAuth && !antigravityRefreshRetried[account.ID()] {
 				antigravityRefreshRetried[account.ID()] = true
 				if refreshErr := h.store.RefreshAntigravityAccount(c.Request.Context(), account); refreshErr == nil {
 					h.store.Release(account)
-					h.store.UnbindSessionAffinity(affinityKey, account.ID())
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 					log.Printf("Antigravity OAuth token refreshed after upstream 401 (account=%d, endpoint=/v1/chat/completions)", account.ID())
 					continue
 				} else {
@@ -8607,7 +8688,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 			h.store.Release(account)
 			if badRequestDecision.unbind() {
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			badRequestDecision.markExclusions(retryExclusions, account.ID(), resp.StatusCode, errBody, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 
@@ -8670,7 +8751,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		SyncCodexUsageState(h.store, account, resp)
 		// Grok 降智检测:拿到 200 后先扣流判定,缺思考即丢弃响应换号(issue #587)。
 		switch h.applyGrokQualityGuard(c, grokQualityGuardArgs{
-			Ctx: c.Request.Context(), Account: account, Resp: resp,
+			Ctx: attemptCtx, Account: account, Resp: resp,
 			Inbound: GrokProtocolChatCompletions, IsStream: isStream,
 			Endpoint: "/v1/chat/completions", UpstreamPath: upstreamEndpoint,
 			LogModel: logModel, EffectiveModel: attemptLogEffectiveModel,
@@ -8681,7 +8762,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		case grokQualityGuardRetry:
 			ttftGuard.Stop()
 			h.store.Release(account)
-			h.store.UnbindSessionAffinity(affinityKey, account.ID())
+			h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			retryExclusions.MarkHard(account.ID())
 			continue
 		case grokQualityGuardFailClosed:
@@ -8697,13 +8778,14 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			totalDuration := int(time.Since(start).Milliseconds())
 			ttftGuard.Stop()
 			resp.Body.Close()
+			proxyAttempt.release()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), outcome, outcome.failurePayload)
 				_ = streamAttempt.Close()
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 				h.store.Release(account)
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 				retryExclusions.MarkStreamFailure(account.ID(), outcome, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				retryOrdinal, retryLimit := retryStateForStreamOutcome(outcome, generalRetries, rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				if !h.waitBeforeRetryWithBudget(c.Request.Context(), retryOrdinal, retryLimit, resp) {
@@ -8759,7 +8841,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			h.logUsageForRequest(c, logInput)
 			if outcome.penalize {
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
-				h.store.UnbindSessionAffinity(affinityKey, account.ID())
+				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			} else if outcome.logStatusCode == http.StatusOK {
 				h.store.ClearModelCooldown(account, attemptEffectiveModel)
 				h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
@@ -9138,6 +9220,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			_ = streamAttempt.Close()
 			wsElapsed := time.Since(start)
 			resp.Body.Close()
+			proxyAttempt.release()
 			globalWSSizeRouter.RecordMessageTooBig(len(codexBody))
 			wsHTTPFallback.Retain(account, proxyURL, wsElapsed, websocketMessageTooBigSource(outcome.failureMessage))
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/chat/completions, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
@@ -9163,6 +9246,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 			}
 			resp.Body.Close()
+			proxyAttempt.release()
 			h.store.Release(account)
 			h.unbindOrRetainAffinityForCapacityShedWithGuard(retryExclusions, affinityKey, account, proxyURL, affinityGuard, outcome, capacityShedRetries, continuousRetryPolicy)
 			if !isFirstTokenTimeoutOutcome(outcome) && !outcome.capacityShed &&
@@ -9315,7 +9399,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		if outcome.penalize {
 			recycleStreamClientOnFailure(account, proxyURL, useWebsocket, outcome, readErr)
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
-			h.store.UnbindSessionAffinity(affinityKey, account.ID())
+			h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 		} else if outcome.logStatusCode == http.StatusOK {
 			h.store.ClearModelCooldown(account, attemptEffectiveModel)
 			h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)

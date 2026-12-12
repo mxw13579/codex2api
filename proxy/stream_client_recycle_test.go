@@ -96,7 +96,7 @@ func TestStreamClientRecycleResponsesWSUpstream(t *testing.T) {
 				Header:     make(http.Header),
 				Body:       io.NopCloser(iotest.ErrReader(errors.New("read tcp: connection reset by peer"))),
 			}
-			err := h.streamResponsesWSUpstream(c, nil, resp, account, streamRecycleProxy, "", auth.SessionAffinityGuard{},
+			err := h.streamResponsesWSUpstream(c.Request.Context(), c, nil, resp, account, streamRecycleProxy, "", auth.SessionAffinityGuard{},
 				false, false, "test", "test", "test", "", "", "", "", nil, time.Now(), nil,
 				false, false, tc.viaWebsocket, nil, 1, nil, database.ContinuousRetryPolicy{}, nil, nil)
 			var closeErr *responsesWSCloseError
