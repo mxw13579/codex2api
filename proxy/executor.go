@@ -1024,6 +1024,10 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 				if errors.Is(err, errSafePreflightLocal) {
 					return nil, errSafePreflightLocal
 				}
+				// Classify the dial before safe preflight discards the underlying error.
+				if ctx.Err() == nil && (state.downstream == nil || state.downstream.Err() == nil) {
+					recordMultiProxyDispatch(ctx, nil, err, nil)
+				}
 				// net/url errors can contain the proxy URL; keep local diagnostics fixed.
 				return nil, ErrUpstream(0, "Upstream request failed", errSafePreflightSSERead)
 			}

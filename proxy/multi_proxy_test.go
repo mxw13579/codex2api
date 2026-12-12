@@ -205,6 +205,43 @@ func TestMultiProxyStickyTransportRetry(t *testing.T) {
 	})
 }
 
+func TestMultiProxyMonitorNativeWS(t *testing.T) {
+	withResin(t, nil)
+	original := WebsocketExecuteFunc
+	t.Cleanup(func() { WebsocketExecuteFunc = original })
+	const route = "socks5h://manual.invalid:1080"
+	WebsocketExecuteFunc = func(_ context.Context, _ *auth.Account, _ []byte, _, proxyURL, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
+		if proxyURL != route {
+			t.Error("unexpected egress")
+		}
+		return nativeWSResponse("resp_monitor_success"), nil
+	}
+	store := auth.NewStore(nil, nil, nil)
+	t.Cleanup(store.Stop)
+	account := &auth.Account{DBID: 940003, AccessToken: "synthetic", PlanType: "plus"}
+	account.SetMultiProxyConfig(auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{{ProxyURL: route, Concurrency: 2}}})
+	store.AddAccount(account)
+	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+	router := gin.New()
+	handler.RegisterRoutes(router)
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	fixture := nativeWSFixture{url: "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"}
+	conn := fixture.connect(t)
+	assertNativeWSSuccess(t, nativeWSTurn(t, conn, `{"input":[{"role":"user","content":"fixture"}]}`))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		exit := store.MultiProxySnapshots([]int64{account.DBID}, time.Now())[account.DBID].Exits[0]
+		if exit.TotalDispatches == 1 && exit.TotalSuccess == 1 && exit.Errors60s == 0 && exit.Occupied == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("WS result: dispatched=%d success=%d errors=%d occupied=%d", exit.TotalDispatches, exit.TotalSuccess, exit.Errors60s, exit.Occupied)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestMultiProxyResponses(t *testing.T) {
 	withResin(t, nil)
 	// Each route has its own loopback CONNECT proxy and verified TLS upstream.
@@ -281,9 +318,22 @@ func TestMultiProxyResponses(t *testing.T) {
 			t.Fatal("proxy slot released before stream completion")
 		}
 		unavailable("saturated")
+		before := store.MultiProxySnapshots([]int64{account.ID()}, time.Now())[account.ID()].Exits
+		for i, exit := range before {
+			if exit.Occupied != int64(i+1) || exit.TotalSuccess != int64(round*(i+1)) {
+				t.Fatalf("exit %d: pending streams counted as complete or not occupied", i)
+			}
+		}
 		gate.open()
 		for _, reader := range readers {
 			spAcceptanceTerminal(t, spAcceptanceReadRest(t, reader), "response.completed", "")
+		}
+		after := store.MultiProxySnapshots([]int64{account.ID()}, time.Now())[account.ID()].Exits
+		for i, exit := range after {
+			want := int64((round + 1) * (i + 1))
+			if exit.TotalDispatches != want || exit.Success60s != want || exit.Errors60s != 0 || exit.Occupied != 0 {
+				t.Fatalf("exit %d: incorrect dispatch, success or release count", i)
+			}
 		}
 		if account.GetOccupiedRequests() != 0 || account.GetActiveRequests() != 0 {
 			t.Fatal("account still occupied after stream completion")

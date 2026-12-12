@@ -213,12 +213,22 @@ func forwardCodexAlphaSearch(ctx context.Context, source string, account *auth.A
 	resp, err := executeHTTPWithContinuousRetryKeepalive(reqCtx, func() (*http.Response, error) {
 		return client.Do(req)
 	})
+	if source == codexSearchSourceDirect {
+		recordMultiProxyDispatch(ctx, resp, err, nil)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("codex search request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := readAllLimitedWithContinuousRetryKeepalive(reqCtx, resp.Body, codexAlphaSearchBodyLimit)
+	if source == codexSearchSourceDirect && resp.StatusCode == http.StatusOK {
+		if err != nil {
+			recordMultiProxyDispatch(ctx, nil, err, nil)
+		} else {
+			recordMultiProxyStatus(ctx, resp.StatusCode)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read codex search response: %w", err)
 	}

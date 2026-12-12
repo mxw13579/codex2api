@@ -83,6 +83,9 @@ func (s *liveCreateState) run() {
 		result := s.handler.createUpstreamLiveCall(ctx, liveCreateInput{
 			Account: account, ProxyURL: proxyURL, Request: s.request, Downstream: s.client.Request.Header, APIKey: s.apiKey,
 		})
+		if lease != nil {
+			recordMultiProxyLiveCreate(ctx, lease, result)
+		}
 		if result.created != nil {
 			s.save(account, result.created, lease)
 			return

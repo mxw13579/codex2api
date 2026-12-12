@@ -1977,6 +1977,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			return ExecuteRequest(upstreamCtx, account, responsesBody, "", proxyURL, apiKey, deviceCfg, downstreamHeaders, false)
 		})
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(upstreamCtx, resp, reqErr, nil)
 		if reqErr != nil {
 			proxyAttempt.release()
 			if apiKeyModelRequestError(reqErr) != nil {
@@ -2191,6 +2192,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 				if promptPolicyIncidentID != "" {
 					failedLog.UpstreamErrorKind = "cyber_policy"
 				}
+				recordMultiProxyImageFailure(upstreamCtx, failedLog.StatusCode, readErr)
 				h.logUsageForRequest(c, failedLog)
 				if willRetry {
 					rememberContinuousRetryStreamFailure(c.Request.Context(), streamOutcome{
@@ -2262,6 +2264,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			if promptPolicyIncidentID != "" {
 				failedLog.UpstreamErrorKind = "cyber_policy"
 			}
+			recordMultiProxyImageFailure(upstreamCtx, failedLog.StatusCode, readErr)
 			h.logUsageForRequest(c, failedLog)
 			if willRetry {
 				rememberContinuousRetryStreamFailure(c.Request.Context(), streamOutcome{
@@ -2370,6 +2373,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		}
 		applyImageUsageLogInfo(logInput, imageLogInfo)
 		applyImageUpstreamModelObservation(logInput, imageLogInfo, requestModel, logModel)
+		recordMultiProxyStatus(upstreamCtx, logInput.StatusCode)
 		h.logUsageForRequest(c, logInput)
 
 		resp.Body.Close()
@@ -2866,6 +2870,23 @@ func imageNoOutputDetails(err error) *imageNoOutputError {
 		return outcome
 	}
 	return nil
+}
+
+func recordMultiProxyImageFailure(ctx context.Context, status int, err error) {
+	lease := multiProxyLease(ctx)
+	if lease == nil || isContinuousRetryLocalFailure(err) || isPipelineOutputError(err) || isImageStreamTerminalLocalError(err) {
+		return
+	}
+	if payload := imageResponseFailedPayload(err); len(payload) != 0 {
+		// The image endpoint maps upstream rate limits to a generic 502 for clients.
+		recordMultiProxyStream(ctx, classifyResponseFailedOutcome(payload))
+		return
+	}
+	if imageNoOutputDetails(err) == nil && status == http.StatusBadGateway {
+		recordMultiProxyResult(ctx, lease, 0, "transport")
+		return
+	}
+	recordMultiProxyResult(ctx, lease, status, "")
 }
 
 func imageErrorStatusCode(err error) int {

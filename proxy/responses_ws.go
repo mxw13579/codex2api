@@ -950,6 +950,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			return executeCodexResponsesRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 		})
 		durationMs := int(time.Since(start).Milliseconds())
+		readCtx := proxyAttempt.withLease(c.Request.Context())
+		recordMultiProxyDispatch(readCtx, resp, reqErr, ttftGuard)
 		if reqErr != nil || c.Request.Context().Err() != nil {
 			ttftGuard.Stop()
 			upstreamCancel()
@@ -1071,7 +1073,6 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			return newResponsesWSCloseError(websocket.CloseTryAgainLater, clientErr.Message, reqErr)
 		}
 
-		readCtx := proxyAttempt.withLease(c.Request.Context())
 		if resp.StatusCode != http.StatusOK {
 			ttftGuard.Stop()
 			if wsHTTPFallback.ForceHTTP() && !useWebsocket {
@@ -1666,6 +1667,7 @@ func (h *Handler) streamResponsesWSUpstream(
 
 	// 续链 id 失效且首包前拦下：账号无过错，不记失败也不解绑，交回外层降级重试。
 	if continuationNotFound && !contentTokenSeen && writeErr == nil && c.Request.Context().Err() == nil {
+		recordMultiProxyStatus(readCtx, http.StatusBadRequest)
 		_ = wsReplay.Close()
 		ttftGuard.Stop()
 		resp.Body.Close()
@@ -1720,6 +1722,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	}
 	outcome = OverlayGuardOutcome(outcome, reqGuard)
 	outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+	recordMultiProxyStream(readCtx, outcome)
 	if fallbackLog != nil {
 		fallbackLog.LogHTTPAttemptCompletion("/v1/responses", account.ID(), fallbackAttempt, totalDuration, firstTokenMs, outcome.logStatusCode)
 	}

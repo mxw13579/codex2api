@@ -1142,6 +1142,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 
 		if reqErr != nil {
 			proxyAttempt.release()
@@ -1531,6 +1532,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			totalDuration := int(time.Since(start).Milliseconds())
 			ttftGuard.Stop()
 			resp.Body.Close()
+			recordMultiProxyStream(attemptCtx, outcome)
 			proxyAttempt.release()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
@@ -1966,6 +1968,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+		recordMultiProxyStream(attemptCtx, outcome)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/messages", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}

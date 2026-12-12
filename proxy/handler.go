@@ -4978,6 +4978,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, inboundBody, upstreamBody, proxyURL, downstreamHeaders)
 			})
 			durationMs := int(time.Since(start).Milliseconds())
+			recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 
 			if reqErr != nil {
 				proxyAttempt.release()
@@ -5226,6 +5227,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				totalDuration := int(time.Since(start).Milliseconds())
 				stopTTFTGuard()
 				resp.Body.Close()
+				recordMultiProxyStream(attemptCtx, outcome)
 				proxyAttempt.release()
 				downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 				if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
@@ -5580,6 +5582,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			}
 			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+			recordMultiProxyStream(attemptCtx, outcome)
 			if wsHTTPFallback.ForceHTTP() {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 			}
@@ -5817,6 +5820,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		})
 		durationMs := int(time.Since(start).Milliseconds())
 
+		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 		if reqErr != nil {
 			proxyAttempt.release()
 		}
@@ -6861,6 +6865,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		if safePreflight == nil {
 			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
 		} // Safe mode already arbitrated local semantics; never overwrite its write-error 499.
+		recordMultiProxyStream(attemptCtx, outcome)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
@@ -7461,6 +7466,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				return ExecuteOpenAIResponsesCompactRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
 			})
 			durationMs := int(time.Since(start).Milliseconds())
+			recordMultiProxyDispatch(upstreamCtx, resp, reqErr, nil)
 
 			if reqErr != nil {
 				proxyAttempt.release()
@@ -7594,6 +7600,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			resp.Body.Close()
 			proxyAttempt.release()
 			if readErr != nil {
+				recordMultiProxyDispatch(upstreamCtx, nil, readErr, nil)
 				totalDuration := int(time.Since(start).Milliseconds())
 				retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
 				kind := classifyTransportFailure(readErr)
@@ -7695,6 +7702,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				BillingServiceTier:   usageTiers.BillingServiceTier,
 			}
 			applyUpstreamResponseModelObservation(compactRelayLogInput, compactRelayObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+			recordMultiProxyStatus(upstreamCtx, compactRelayLogInput.StatusCode)
 			h.logUsageForRequest(c, compactRelayLogInput)
 
 			h.store.ReleaseForSessionWithGuard(account, affinityKey, affinityGuard)
@@ -7729,6 +7737,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(upstreamCtx, resp, reqErr, nil)
 
 		if reqErr != nil {
 			proxyAttempt.release()
@@ -7872,6 +7881,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		}
 		resp.Body.Close()
 		if readErr != nil {
+			recordMultiProxyDispatch(upstreamCtx, nil, readErr, nil)
 			proxyAttempt.release()
 			totalDuration := int(time.Since(start).Milliseconds())
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
@@ -7934,6 +7944,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			proxyAttempt.release()
 			const eventType = "response.failed"
 			failureOutcome := classifyResponseFailedOutcome(compactFailedPayload)
+			recordMultiProxyStream(upstreamCtx, failureOutcome)
 			failStatus := failureOutcome.logStatusCode
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
@@ -8095,6 +8106,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			BillingServiceTier:   usageTiers.BillingServiceTier,
 		}
 		applyUpstreamResponseModelObservation(compactLogInput, compactObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+		recordMultiProxyStatus(upstreamCtx, compactLogInput.StatusCode)
 		h.logUsageForRequest(c, compactLogInput)
 
 		h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
@@ -8545,6 +8557,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 
 		if reqErr != nil {
 			proxyAttempt.release()
@@ -8778,6 +8791,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			totalDuration := int(time.Since(start).Milliseconds())
 			ttftGuard.Stop()
 			resp.Body.Close()
+			recordMultiProxyStream(attemptCtx, outcome)
 			proxyAttempt.release()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
@@ -9212,6 +9226,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+		recordMultiProxyStream(attemptCtx, outcome)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
