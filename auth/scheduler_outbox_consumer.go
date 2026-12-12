@@ -507,8 +507,9 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 
 	dst.mu.Lock()
 	identityChanged := dst.CredentialGeneration != src.CredentialGeneration
-	// Routing sub-pools only need invalidation when membership-relevant fields
-	// move; status/cooldown/usage churn stays live through the shared Account
+	// Routing sub-pools cache both membership and new-request capacity.
+	previousCapacity := dst.newRequestCapacityLocked()
+	// Health, cooldown and usage churn stays live through the shared Account
 	// pointers (retainUnavailable). Without this gate, every 429-driven
 	// cooldown event would wipe the whole per-key cache each poll tick.
 	routingChanged := dst.PlanType != src.PlanType ||
@@ -636,6 +637,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.recomputeEffectiveGroupBaseConcurrency(s)
 	dst.recomputeEffectiveAutoPause(s)
 	dst.recomputeSchedulerLocked(s.maxConcurrency.Load())
+	routingChanged = routingChanged || previousCapacity != dst.newRequestCapacityLocked()
 	dst.mu.Unlock()
 
 	if src.Locked != 0 {
@@ -746,15 +748,21 @@ func (s *Store) reloadAccountGroupRoutingByID(ctx context.Context, groupID int64
 	if err != nil {
 		return err
 	}
+	capacityChanged := false
 	for _, accountID := range accountIDs {
 		if acc := s.FindByID(accountID); acc != nil {
 			acc.mu.Lock()
+			previousCapacity := acc.newRequestCapacityLocked()
 			acc.recomputeEffectiveGroupBaseConcurrency(s)
 			acc.recomputeEffectiveAutoPause(s)
 			acc.recomputeSchedulerLocked(s.maxConcurrency.Load())
+			capacityChanged = capacityChanged || previousCapacity != acc.newRequestCapacityLocked()
 			acc.mu.Unlock()
 			s.fastSchedulerUpdate(acc)
 		}
+	}
+	if capacityChanged {
+		s.invalidateRoutingSchedulers()
 	}
 	s.notifySchedulerAvailability()
 	return nil

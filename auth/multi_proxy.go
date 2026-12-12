@@ -242,6 +242,7 @@ func (s *Store) updateMultiProxy(a *Account, cfg *MultiProxyConfig) bool {
 		s.retireAccountConnections(a.DBID, removed...)
 	}
 	if changed {
+		s.invalidateRoutingSchedulers()
 		s.fastSchedulerUpdate(a)
 	}
 	return changed

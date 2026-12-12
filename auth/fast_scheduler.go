@@ -21,6 +21,9 @@ type fastSchedulerEntry struct {
 	proven        bool
 	priority      int64     // 账号调度优先级（issue #358）：全局降序选择，同优先级内再按健康桶调度
 	reset5hAt     time.Time // immutable sort key until Update or a reset boundary
+	weight        float64   // 新流量可用容量，随配置更新
+	weightEnd     float64   // 同优先级段内的累计容量
+	uniform       bool      // 到当前条目为止，段内是否等权
 }
 
 type fastSchedulerPosition struct {
@@ -318,6 +321,7 @@ func (s *FastScheduler) Rebuild(accounts []*Account) {
 			proven:        proven,
 			priority:      acc.schedulerPriority(),
 			reset5hAt:     acc.reset5hSchedulingDeadline(now),
+			weight:        acc.dispatchWeight(s.baseLimit),
 		})
 	}
 
@@ -387,19 +391,21 @@ func (s *FastScheduler) updateLocked(acc *Account, now time.Time) {
 		return
 	}
 
-	previousPriority := entries[pos.index].priority
-	previousReset5h := entries[pos.index].reset5hAt
-	entries[pos.index] = fastSchedulerEntry{
-		acc:           acc,
-		dbID:          acc.DBID,
-		dispatchScore: dispatchScore,
-		proven:        proven,
-		priority:      acc.schedulerPriority(),
-		reset5hAt:     acc.reset5hSchedulingDeadline(now),
+	entry := &entries[pos.index]
+	previousPriority, previousReset5h := entry.priority, entry.reset5hAt
+	entry.acc = acc
+	entry.dispatchScore = dispatchScore
+	entry.proven = proven
+	entry.priority = acc.schedulerPriority()
+	entry.reset5hAt = acc.reset5hSchedulingDeadline(now)
+	weight := acc.dispatchWeight(s.baseLimit)
+	if weight != entry.weight || previousPriority != entry.priority {
+		entry.weight = weight
+		s.unsorted[tier] = true
+		s.generation++
 	}
-	s.trackReset5hDeadlineLocked(tier, entries[pos.index].reset5hAt)
-	if previousPriority != entries[pos.index].priority ||
-		(s.schedulerMode == SchedulerModeReset5hFirst && !previousReset5h.Equal(entries[pos.index].reset5hAt)) {
+	s.trackReset5hDeadlineLocked(tier, entry.reset5hAt)
+	if s.schedulerMode == SchedulerModeReset5hFirst && !previousReset5h.Equal(entry.reset5hAt) {
 		s.generation++
 	}
 	if s.entryOutOfOrderLocked(tier, entries, pos.index) {
@@ -430,7 +436,9 @@ func (s *FastScheduler) appendLocked(acc *Account, tier AccountHealthTier, dispa
 		proven:        proven,
 		priority:      acc.schedulerPriority(),
 		reset5hAt:     acc.reset5hSchedulingDeadline(time.Now()),
+		weight:        acc.dispatchWeight(s.baseLimit),
 	})
+	updateWeightPrefix(entries, len(entries)-1)
 	s.trackReset5hDeadlineLocked(tier, entries[len(entries)-1].reset5hAt)
 	s.buckets[tier] = entries
 	s.positions[acc.DBID] = fastSchedulerPosition{tier: tier, index: len(entries) - 1}
@@ -458,6 +466,12 @@ func (s *FastScheduler) SetBaseLimit(baseLimit int64) {
 	}
 	s.mu.Lock()
 	s.baseLimit = baseLimit
+	for _, entries := range s.buckets {
+		for i := range entries {
+			entries[i].weight = entries[i].acc.dispatchWeight(baseLimit)
+			updateWeightPrefix(entries, i)
+		}
+	}
 	s.generation++
 	s.mu.Unlock()
 }
@@ -483,8 +497,8 @@ func (s *FastScheduler) AcquireExcludingWithDispatch(apiKeyID int64, exclude map
 
 // AcquireForAffinityWithDispatch chooses a deterministic start offset inside
 // the highest-priority healthy segment. Unlike the legacy HRW path it does not
-// allocate and sort an O(N) candidate slice for every new session; normally it
-// inspects one entry and remains O(1) with respect to account-pool size.
+// allocate and sort an O(N) candidate slice for every new session. Equal
+// weights use the original offset, mixed capacities use one binary search.
 func (s *FastScheduler) AcquireForAffinityWithDispatch(affinityHash uint64, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) *Account {
 	return s.acquireExcludingWithDispatch(apiKeyID, exclude, filter, policy, &affinityHash, false)
 }
@@ -602,7 +616,8 @@ func (s *FastScheduler) acquireExcludingWithDispatch(apiKeyID int64, exclude map
 
 type fastSchedulerCandidate struct {
 	acc       *Account
-	occupied  int64
+	load      float64
+	rank      float64
 	usage     float64
 	reset5hAt time.Time
 }
@@ -616,7 +631,8 @@ func (s *FastScheduler) scanRangeLocked(expectedTier AccountHealthTier, rangeSta
 	if rangeLen <= 0 {
 		return nil, false
 	}
-	start := int(cursor.Add(1)-1) % rangeLen
+	turn := cursor.Add(1) - 1
+	start := int(turn % uint64(rangeLen))
 	windowSize := fastSchedulerCandidateWindow
 	resetFirst := s.schedulerMode == SchedulerModeReset5hFirst && policy != DispatchPolicySpark &&
 		!bucket[rangeStart].reset5hAt.IsZero()
@@ -624,12 +640,26 @@ func (s *FastScheduler) scanRangeLocked(expectedTier AccountHealthTier, rangeSta
 		start = int(*affinityHash % uint64(rangeLen))
 		windowSize = 1 // retain deterministic affinity order
 	}
+	weighted := s.schedulerMode == schedulerModeRoundRobin && !bucket[rangeEnd-1].uniform
+	var point uint64
+	if weighted {
+		// 用黄金比例步长打散相邻轮次，避免一个大账号连续取走上百次请求。
+		point = turn * 0x9e3779b97f4a7c15
+		if affinityHash != nil {
+			point = fmix64(*affinityHash)
+		}
+		target := float64(point>>11) / (1 << 53) * bucket[rangeEnd-1].weightEnd
+		start = sort.Search(rangeLen, func(i int) bool { return bucket[rangeStart+i].weightEnd > target })
+	}
 	quotaMode := s.schedulerMode == "remaining_quota" || s.schedulerMode == "fill_first"
 	for offset := 0; offset < rangeLen; {
 		var candidates [fastSchedulerCandidateWindow]fastSchedulerCandidate
 		count := 0
 		now := time.Now()
 		for offset < rangeLen && count < windowSize {
+			if weighted && affinityHash != nil && offset > 0 {
+				windowSize = fastSchedulerCandidateWindow
+			}
 			idx := rangeStart + (start+offset)%rangeLen
 			offset++
 			stats.scanned++
@@ -657,7 +687,22 @@ func (s *FastScheduler) scanRangeLocked(expectedTier AccountHealthTier, rangeSta
 			if !available || limit <= 0 || occupied >= limit {
 				continue
 			}
-			candidate := fastSchedulerCandidate{acc: entry.acc, occupied: occupied}
+			if s.schedulerMode == schedulerModeRoundRobin && entry.weight == 0 {
+				continue
+			}
+			candidate := fastSchedulerCandidate{acc: entry.acc, load: float64(occupied)}
+			if weighted {
+				if affinityHash == nil {
+					candidate.load /= entry.weight
+				} else {
+					candidate.load = 0 // 首绑散列只看稳定权重，满载在前面过滤。
+				}
+				// 首选保留最高排名 0。其余候选按容量排序，避免首选被
+				// 排除、占满或被过滤时，把它的全部份额交给紧邻的账号。
+				if offset > 1 {
+					candidate.rank = affinityRank(fmix64(point^uint64(entry.dbID)), entry.weight)
+				}
+			}
 			if resetFirst {
 				candidate.reset5hAt = entry.reset5hAt
 			}
@@ -674,7 +719,7 @@ func (s *FastScheduler) scanRangeLocked(expectedTier AccountHealthTier, rangeSta
 		for i := 1; i < count; i++ {
 			for j := i; j > 0; j-- {
 				a, b := candidates[j], candidates[j-1]
-				less := a.occupied < b.occupied
+				less := a.load < b.load || (a.load == b.load && a.rank > b.rank)
 				if resetFirst && !a.reset5hAt.Equal(b.reset5hAt) {
 					less = compareReset5hDeadlines(a.reset5hAt, b.reset5hAt) < 0
 				}
@@ -780,6 +825,7 @@ func (s *FastScheduler) refreshEntryLocked(tier AccountHealthTier, idx int, disp
 	entries[idx].proven = proven
 	entries[idx].priority = entries[idx].acc.schedulerPriority()
 	if previousPriority != entries[idx].priority {
+		s.unsorted[tier] = true
 		s.generation++
 	}
 	if s.entryOutOfOrderLocked(tier, entries, idx) {
@@ -860,8 +906,21 @@ func (s *FastScheduler) removeLocked(dbID int64) {
 	delete(s.positions, dbID)
 }
 
+// 仅在建索引、排序和追加时维护前缀。每次选号只读取当前优先级段。
+func updateWeightPrefix(entries []fastSchedulerEntry, idx int) {
+	entry := &entries[idx]
+	entry.weightEnd = entry.weight
+	entry.uniform = true
+	if idx > 0 && entries[idx-1].priority == entry.priority {
+		prev := &entries[idx-1]
+		entry.weightEnd += prev.weightEnd
+		entry.uniform = prev.uniform && prev.weight == entry.weight
+	}
+}
+
 func (s *FastScheduler) rebuildPositionsLocked(tier AccountHealthTier) {
 	for idx, entry := range s.buckets[tier] {
+		updateWeightPrefix(s.buckets[tier], idx)
 		s.positions[entry.dbID] = fastSchedulerPosition{
 			tier:  tier,
 			index: idx,

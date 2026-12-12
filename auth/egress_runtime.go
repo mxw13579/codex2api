@@ -247,6 +247,7 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 		s.retireAccountConnections(row.ID, removed...)
 	}
 	if changed {
+		s.invalidateRoutingSchedulers()
 		s.fastSchedulerUpdate(a)
 	}
 	return nil

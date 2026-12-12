@@ -11,7 +11,6 @@ import (
 	"hash/fnv"
 	"log"
 	"math"
-	"math/rand"
 	"net/url"
 	"os"
 	"reflect"
@@ -1043,14 +1042,6 @@ func reflectOptionalInt64Field(src any, fieldName string) *int64 {
 	}
 
 	return nil
-}
-
-// fastRandN 轻量级随机数（用于调度公平性，无需加密安全）
-func fastRandN(n int) int {
-	if n <= 0 {
-		return 0
-	}
-	return rand.Intn(n)
 }
 
 func concurrencyLimitForTier(baseLimit int64, tier AccountHealthTier) int64 {
@@ -7530,13 +7521,8 @@ func (s *Store) NextExcludingWithDispatch(apiKeyID int64, exclude map[int64]bool
 
 	scanned := 0
 	for attempts := 0; attempts < 16; attempts++ {
-		var best *Account
-		bestSchedulerPriority := minSchedulerPriority - 1
-		bestPriority := -1
-		bestDispatchScore := -math.MaxFloat64
-		var bestReset5h time.Time
-		var bestLoad int64 = math.MaxInt64
-		var bestLimit int64
+		var choice dispatchChoice
+		mode := s.GetSchedulerMode()
 		maxConcurrency := s.maxConcurrency.Load()
 
 		accounts := s.accountSnapshotAccounts()
@@ -7555,35 +7541,9 @@ func (s *Store) NextExcludingWithDispatch(apiKeyID int64, exclude map[int64]bool
 				continue
 			}
 
-			load := accountOccupiedRequests(acc)
-			tier, _, dispatchScore, limit := acc.schedulerSnapshotForPolicy(maxConcurrency, policy)
-			if limit <= 0 || load >= limit {
-				continue
-			}
-
-			// 账号调度优先级严格先于健康档位与调度分（issue #358）
-			schedulerPriority := acc.schedulerPriority()
-			priority := tierPriority(tier)
-			var reset5h time.Time
-			resetOrder := 0
-			if s.GetSchedulerMode() == SchedulerModeReset5hFirst && policy != DispatchPolicySpark {
-				reset5h = acc.reset5hSchedulingDeadline(time.Now())
-				resetOrder = compareReset5hDeadlines(reset5h, bestReset5h)
-			}
-			if schedulerPriority > bestSchedulerPriority ||
-				(schedulerPriority == bestSchedulerPriority && (priority > bestPriority ||
-					(priority == bestPriority && (resetOrder < 0 || resetOrder == 0 && (dispatchScore > bestDispatchScore ||
-						(dispatchScore == bestDispatchScore && load < bestLoad) ||
-						(dispatchScore == bestDispatchScore && load == bestLoad && fastRandN(2) == 0)))))) {
-				bestSchedulerPriority = schedulerPriority
-				bestPriority = priority
-				bestDispatchScore = dispatchScore
-				bestReset5h = reset5h
-				bestLoad = load
-				bestLimit = limit
-				best = acc
-			}
+			choice.consider(acc, maxConcurrency, policy, mode)
 		}
+		best := choice.account
 		if best == nil {
 			s.recordSchedulerSelection(started, false, true, false, scanned)
 			if shadowChecked {
@@ -7594,7 +7554,7 @@ func (s *Store) NextExcludingWithDispatch(apiKeyID int64, exclude map[int64]bool
 		if s.accountHasBlockingCachedCooldown(best, policy) {
 			continue
 		}
-		if s.tryAcquireAccount(best, bestLimit, true) {
+		if s.tryAcquireAccount(best, choice.limit, true) {
 			s.recordSchedulerSelection(started, false, true, true, scanned)
 			if shadowChecked {
 				s.recordSchedulerShadow(shadowIndexedHit, true)
@@ -7738,13 +7698,9 @@ func (s *Store) acquireLazyCandidate(acc *Account, maxConcurrency int64) bool {
 
 func (s *Store) nextExcludingWithFilterLazy(apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) *Account {
 	for attempts := 0; attempts < 16; attempts++ {
-		var best *Account
+		var choice dispatchChoice
 		var metadataRefreshCandidate *Account
-		bestSchedulerPriority := minSchedulerPriority - 1
-		bestPriority := -1
-		bestDispatchScore := -math.MaxFloat64
-		var bestReset5h time.Time
-		var bestLoad int64 = math.MaxInt64
+		mode := s.GetSchedulerMode()
 		maxConcurrency := s.maxConcurrency.Load()
 
 		for _, acc := range s.accountSnapshotAccounts() {
@@ -7771,34 +7727,9 @@ func (s *Store) nextExcludingWithFilterLazy(apiKeyID int64, exclude map[int64]bo
 				continue
 			}
 
-			load := accountOccupiedRequests(acc)
-			tier, _, dispatchScore, limit := acc.schedulerSnapshotForPolicy(maxConcurrency, policy)
-			if limit <= 0 || load >= limit {
-				continue
-			}
-
-			// 账号调度优先级严格先于健康档位与调度分（issue #358）
-			schedulerPriority := acc.schedulerPriority()
-			priority := tierPriority(tier)
-			var reset5h time.Time
-			resetOrder := 0
-			if s.GetSchedulerMode() == SchedulerModeReset5hFirst && policy != DispatchPolicySpark {
-				reset5h = acc.reset5hSchedulingDeadline(time.Now())
-				resetOrder = compareReset5hDeadlines(reset5h, bestReset5h)
-			}
-			if schedulerPriority > bestSchedulerPriority ||
-				(schedulerPriority == bestSchedulerPriority && (priority > bestPriority ||
-					(priority == bestPriority && (resetOrder < 0 || resetOrder == 0 && (dispatchScore > bestDispatchScore ||
-						(dispatchScore == bestDispatchScore && load < bestLoad) ||
-						(dispatchScore == bestDispatchScore && load == bestLoad && fastRandN(2) == 0)))))) {
-				bestSchedulerPriority = schedulerPriority
-				bestPriority = priority
-				bestDispatchScore = dispatchScore
-				bestReset5h = reset5h
-				bestLoad = load
-				best = acc
-			}
+			choice.consider(acc, maxConcurrency, policy, mode)
 		}
+		best := choice.account
 		if best == nil {
 			if metadataRefreshCandidate != nil && s.ensureLazyDispatchReady(metadataRefreshCandidate) {
 				continue
@@ -8127,12 +8058,12 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 // 关闭散列开关时沿用调度器"最高分优先"语义——但那正是聚集根因:新键到来时
 // 号池大多空闲,dispatchScore 的细微差异让每个新键都独立选中同一个第一名。
 // 开启后改为 rendezvous(HRW)哈希:在最高调度优先级+健康档位的候选层内,对
-// 每个账号计算 hash(亲和键, 账号ID) 取最大——同一亲和键在号池不变时恒命中
-// 同一账号(幂等一一绑定),不同键均匀摊开,首选不可用时确定性顺延到哈希序
+// 每个账号计算加权散列排名。轮询时按可用基础容量分摊首绑，等容量时沿用原顺序。
+// 同一亲和键在号池不变时恒命中同一账号，首选不可用时确定性顺延到哈希序
 // 下一名,账号增删只迁移受影响的键。层间仍严格尊重运营者设置的调度优先级
 // 与健康档位,层内才忽略分数差异。
 //
-// 权重是 fmix64(FNV-1a(亲和键 + ":" + 十进制账号ID))。FNV-1a 没有末端混淆,
+// 原始散列是 fmix64(FNV-1a(亲和键 + ":" + 十进制账号ID))。FNV-1a 没有末端混淆,
 // 编号相近的账号权重高位几乎相同、大小关系对所有键都一样,不混淆时同层份额
 // 由编号决定(如 2087–2091 实测 25%/25%/0%/50%/0%),终值混淆后才与编号无关。
 func (s *Store) nextAccountForFreshAffinity(key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter) *Account {
@@ -8186,9 +8117,10 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 		schedulerPriority int64
 		tierPriority      int
 		limit             int64
-		weight            uint64
+		rank              float64
 	}
 	maxConcurrency := s.maxConcurrency.Load()
+	weighted := s.GetSchedulerMode() == schedulerModeRoundRobin
 
 	accounts := s.accountSnapshotAccounts()
 	candidates := make([]affinityCandidate, 0, len(accounts))
@@ -8210,6 +8142,13 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 		if limit <= 0 || load >= limit {
 			continue
 		}
+		weight := 1.0
+		if weighted {
+			weight = acc.dispatchWeight(maxConcurrency)
+			if weight == 0 {
+				continue
+			}
+		}
 		hasher := fnv.New64a()
 		_, _ = hasher.Write([]byte(key))
 		_, _ = hasher.Write([]byte{':'})
@@ -8220,7 +8159,7 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 			tierPriority:      tierPriority(tier),
 			limit:             limit,
 			// FNV-1a 没有末端混淆,必须再过 fmix64,原因见 nextAccountForFreshAffinity 说明。
-			weight: fmix64(hasher.Sum64()),
+			rank: affinityRank(fmix64(hasher.Sum64()), weight),
 		})
 	}
 	if len(candidates) == 0 {
@@ -8241,7 +8180,7 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 			layer = append(layer, c)
 		}
 	}
-	sort.Slice(layer, func(i, j int) bool { return layer[i].weight > layer[j].weight })
+	sort.Slice(layer, func(i, j int) bool { return layer[i].rank > layer[j].rank })
 
 	for _, c := range layer {
 		if s.accountHasBlockingCachedCooldown(c.acc, policy) {
@@ -10067,6 +10006,7 @@ func (s *Store) SetGroupBaseConcurrencyOverride(groupID int64, value *int64) {
 		s.groupBaseConcurrencyOverrides.Store(groupID, *value)
 	}
 	s.recomputeAllGroupBaseConcurrency()
+	s.invalidateRoutingSchedulers()
 }
 
 func (s *Store) DeleteGroupBaseConcurrencyOverride(groupID int64) {
