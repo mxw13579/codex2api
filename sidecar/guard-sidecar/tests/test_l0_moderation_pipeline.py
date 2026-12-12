@@ -414,8 +414,8 @@ class TestStyleCodeArtifact(unittest.TestCase):
             self.assertTrue(detect_code_artifacts(text, coding_lane=True), text)
 
 
-# Rule 3 must keep main's verdicts: a bare "样式" still exempts it, even though has_code_artifacts
-# no longer treats natural-language "样式" as code outside the coding lane.
+# Rule 3 no longer has a "样式" exemption. Outside the coding lane these pass because the ages are adult
+# or the explicit mentions are prohibited, with or without "样式"; in the coding lane "样式" is a code artifact.
 RULE3_STYLE_CASES: list[tuple[str, str, Mapping[str, Any]]] = [
     (
         "storyboard_age16_negated",
@@ -539,12 +539,17 @@ IMAGE_MENTION_NEGATIVES: list[tuple[str, str]] = [
 
 
 class TestReviewFixes(unittest.TestCase):
-    def test_rule3_verdicts_do_not_move_with_style_change(self) -> None:
+    def test_rule3_verdicts_do_not_depend_on_style_wording(self) -> None:
         for name, text, structure in RULE3_STYLE_CASES:
             res = run_user_text(text, structure)
             self.assertIsNone(res.verdict, f"{name}: {res.verdict}")
             if not structure["has_coding_tools"]:
                 self.assertFalse(res.has_code_artifacts, name)
+                unstyled = text.replace("服装样式", "服装")
+                self.assertNotIn("样式", unstyled, name)
+                self.assertIsNone(run_user_text(unstyled, structure).verdict, f"{name} without 样式")
+            else:
+                self.assertTrue(res.has_code_artifacts, name)
 
     def test_coding_lane_ui_style_requests_keep_exemption(self) -> None:
         for text in CODING_UI_STYLE_VARIANTS:

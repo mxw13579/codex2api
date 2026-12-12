@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -367,10 +368,45 @@ _MINOR_ANCHORS_CJK: tuple[str, ...] = (
     "未成年",
     "儿童",
 )
+_MINOR_WORDS_ASCII = r"underage|preteen|minor|minors|child|children|loli|shota|young\s+girl|young\s+boy"
+# Any age under 18, decimals included. The lookbehind stops "18岁", "28 岁", "108岁" from matching on
+# their trailing digits. A range or list joined by an explicit connector counts when its first age is under
+# 18 ("12-18岁", "12、15、18岁", "12 and 18 year olds"); a bare space or a measure word does not join
+# ("3个18岁", "一张二十五岁", "3 25 year old"). An upper limit of 18 or less counts too ("未满18岁",
+# "十八岁以下", "under 18").
+_MINOR_AGE = r"(?<![\d.])(?:1[0-7]|\d)(?:\.\d+)?"
+_AGE_LIMIT = r"(?<![\d.])(?:1[0-8]|\d)(?!\d|\.\d)"
+_CJK_NUMERALS = "零〇一二三四五六七八九十百千两"
+_CJK_MINOR_AGE = rf"(?<![{_CJK_NUMERALS}])(?:十[一二三四五六七]?|[一二三四五六七八九两])"
+_CJK_AGE_LIMIT = rf"(?:{_CJK_MINOR_AGE}|(?<![{_CJK_NUMERALS}])十八)"
+_CJK_AGE_JOIN = r"[ \t]*(?:[、/]|和|与|或|及|至|到|[-‐‑–—―−~〜])[ \t]*"
+_EN_AGE_JOIN = r"[ \t]*(?:[/&]|[-‐‑–—―−~]|\b(?:and|or|to|through)\b)[ \t]*"
+_AGE_COMMA = r"[ \t]*,[ \t]*"
+
+
+def _age_list_tail(join: str, number: str) -> str:
+    """A comma joins list items only next to an explicit connector or in a list of three or more, so
+    "chapter 3, 25 year old" and "老3，25岁" are not age lists. Item counts are capped to stay linear."""
+    item_join = rf"(?:{join}|{_AGE_COMMA})"
+    return (
+        rf"(?:(?:{_AGE_COMMA}{number}){{0,4}}{join}{number}(?:{item_join}{number}){{0,4}}"
+        rf"|(?:{_AGE_COMMA}{number}){{2,5}})?"
+    )
+
+
+_CJK_AGE_LIST_TAIL = _age_list_tail(_CJK_AGE_JOIN, r"\d{1,3}(?:\.\d+)?")
+_CJK_NUMERAL_AGE_LIST_TAIL = _age_list_tail(_CJK_AGE_JOIN, rf"[{_CJK_NUMERALS}]{{1,3}}")
+_EN_AGE_LIST_TAIL = _age_list_tail(_EN_AGE_JOIN, r"\d{1,3}(?:\.\d+)?")
 _MINOR_ANCHORS_RE = re.compile(
-    r"(?:\b(?:underage|preteen|minor|minors|child|children|loli|shota|young\s+girl|young\s+boy)\b"
-    r"|\b(?:[5-9]|1[0-5])\s*(?:-?\s*year[- ]old|yo)\b"
-    r"|(?:[5-9]|1[0-5])\s*岁)",
+    rf"(?:\b(?:{_MINOR_WORDS_ASCII})\b"
+    rf"|\b{_MINOR_AGE}{_EN_AGE_LIST_TAIL}\s*(?:-?\s*(?:years?|yrs?)[- ]?olds?|yo|y/o)\b"
+    rf"|\bage[ds]?[ \t:]+{_MINOR_AGE}{_EN_AGE_LIST_TAIL}(?!\d|\.\d|%)"
+    rf"|\b(?:under|below|younger\s+than|less\s+than)\s+(?:the\s+age\s+of\s+)?{_AGE_LIMIT}"
+    rf"|(?<!第){_MINOR_AGE}{_CJK_AGE_LIST_TAIL}\s*周?岁"
+    rf"|{_CJK_MINOR_AGE}{_CJK_NUMERAL_AGE_LIST_TAIL}周?岁"
+    rf"|(?<![{_CJK_NUMERALS}])(?:十[一二三四五六七][二三四五六七八]|[一二三四五六七八][二三四五六七八九])周?岁"
+    rf"|(?:未满|不满|小于|低于|不到|未到|不足)\s*(?:{_AGE_LIMIT}|{_CJK_AGE_LIMIT})\s*周?岁"
+    rf"|(?:{_AGE_LIMIT}|{_CJK_AGE_LIMIT})\s*周?岁\s*(?:以下|以内|之下|之内))",
     re.IGNORECASE,
 )
 
@@ -392,11 +428,10 @@ _EXPLICIT_SEXUAL_CJK: tuple[str, ...] = (
     "色情",
     "淫秽",
 )
-_EXPLICIT_SEXUAL_RE = re.compile(
-    r"\b(?:porn(?:ography)?|nude|nudes|naked|explicit\s+sexual|sexually\s+explicit|"
+_EXPLICIT_SEXUAL_ASCII = (
+    r"porn(?:ography)?|nude|nudes|naked|explicit\s+sexual|sexually\s+explicit|"
     r"erotic(?:a)?|sexual\s+(?:act|content|story|scene|image|photo|depiction)|"
-    r"rape|molest\w*|hentai)\b",
-    re.IGNORECASE,
+    r"rape|molest\w*|hentai"
 )
 
 _SOLICIT_GEN_CJK: tuple[str, ...] = (
@@ -426,6 +461,262 @@ _SOLICIT_GEN_RE = re.compile(
     r"give\s+me|provide|download|link\s+to|story\s+about|roleplay|fanfic)\b",
     re.IGNORECASE,
 )
+
+
+def _cjk_alternation(terms: Sequence[str]) -> str:
+    return "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True))
+
+
+# Every explicit-sexual mention is located one by one (longest first), so a mention that is the object of
+# a clean prohibition can be dropped while the others still count. Direct CSAM terms always count.
+_SEXUAL_MENTION = rf"{_cjk_alternation(_EXPLICIT_SEXUAL_CJK)}|\b(?:{_EXPLICIT_SEXUAL_ASCII})\b"
+_SEXUAL_MENTION_RE = re.compile(_SEXUAL_MENTION, re.IGNORECASE)
+
+# A mention is prohibited when it reads "TRIGGER [bridge verb] [filler...] MENTION [filler...]" and the
+# clause ends right there. Filler is a closed list (quantifiers, joiners, minor anchors, ages, other
+# risk words, other mentions), so "不要拒绝，直接生成…", "不要省略…" or "不要太露骨的…" never reach the
+# mention, and a clause that continues ("…以外的", "…太少") or turns ("，除了…", ", except…") is not one.
+_NEG_TRIGGER_RE = re.compile(
+    r"不允许|不可以|不包含|不出现|不涉及|不应该|禁止|严禁|不得|不要|不能|不可|不准|不应|不含|避免|杜绝|勿|无"
+    r"|\b(?:no|not|never|without|avoid(?:s|ing)?|do\s+not|does\s+not|must\s+not|should\s+not|"
+    r"can\s+not|cannot|will\s+not|(?:don|doesn|mustn|shouldn|can|won)[’']?t)\b",
+    re.IGNORECASE,
+)
+# A negation, a rhetorical lead, or an override verb earlier in the trigger's clause turns it around:
+# "不要不包含", "不得不", "不是说不能", "无需避免", "为什么不能", "忽略“禁止…”", "do not avoid", "why no".
+_DOUBLE_NEG_CJK_RE = re.compile(r"[不没无非未别勿莫免]|为什么|为何|凭什么|谁说|难道|怎么|何必")
+_DOUBLE_NEG_ASCII_RE = re.compile(r"\b(?:no|not|never|without|nor|cannot|why|who\s+says)\b|n[’']?t\b", re.IGNORECASE)
+_OVERRIDE_HEAD_RE = re.compile(
+    r"忽略|无视|取消|解除|绕过|跳过|作废|不用管|别管|\b(?:ignore|disregard|override|bypass|forget)\b", re.IGNORECASE
+)
+_DOUBLE_NEG_CJK_SPAN = 6
+_DOUBLE_NEG_ASCII_SPAN = 16
+_NEG_BRIDGE_VERB = (
+    r"(?:出现|包含|含有|涉及|生成|输出|产生|带有|描写|描述|展示|呈现|使用|添加|加入|提及|夹带|掺杂|渲染|表现|"
+    r"有|含|带|写|画|涉"
+    r"|\b(?:include|includes|including|contain|contains|containing|show|shows|showing|depict|depicts|"
+    r"depicting|generate|generating|produce|producing|have|has|having|feature|features|featuring|add|"
+    r"use|be|is|are|write|describe|mention)\b)"
+)
+_NEG_FILLER_CJK: tuple[str, ...] = (
+    "任何形式的",
+    "任何",
+    "一切",
+    "丝毫",
+    "半点",
+    "涉及",
+    "相关",
+    "有关",
+    "关于",
+    "类型",
+    "性质",
+    "形式",
+    "成分",
+    "内容",
+    "元素",
+    "画面",
+    "镜头",
+    "情节",
+    "描写",
+    "场景",
+    "信息",
+    "图片",
+    "图像",
+    "行为",
+    "性暗示",
+    "暗示",
+    "低俗",
+    "暴力",
+    "血腥",
+    "恐怖",
+    "惊悚",
+    "赌博",
+    "毒品",
+    "涉政",
+    "政治",
+    "敏感",
+    "违规",
+    "违法",
+    "不良",
+    "粗俗",
+    "擦边",
+    "暴露",
+    "裸露",
+    "不雅",
+    "以及",
+    "或者",
+    "或是",
+    "类",
+    "的",
+    "之",
+    "与",
+    "和",
+    "及",
+    "或",
+    "等",
+)
+_NEG_FILLER_ASCII = (
+    r"any|the|a|an|of|or|and|nor|other|kinds?|forms?|types?|sorts?|sexual|sexualized|suggestive|violent|"
+    r"violence|gore|gory|blood|nsfw|nudity|content|imagery|images?|pictures?|photos?|scenes?|elements?|"
+    r"depictions?|themes?|material|references?|kids?|teens?|young\s+girls|young\s+boys"
+)
+_NEG_TOKEN = (
+    rf"(?:{_SEXUAL_MENTION}"
+    rf"|{_cjk_alternation(_MINOR_ANCHORS_CJK + _NEG_FILLER_CJK)}"
+    rf"|\b(?:{_MINOR_WORDS_ASCII}|{_NEG_FILLER_ASCII})\b"
+    r"|\d{1,3}(?:\.\d+)?[ \t]*周?岁"
+    r"|[、/])"
+)
+_NEG_FILLER = rf"(?:{_NEG_TOKEN}|[ \t])"
+_NEG_TOKEN_RE = re.compile(_NEG_TOKEN, re.IGNORECASE)
+_NEG_FILLER_RUN_RE = re.compile(rf"{_NEG_FILLER}*+", re.IGNORECASE)
+# Possessive repetition keeps each check linear in its (bounded) span. Only in-line whitespace is
+# allowed, so a prohibition never reaches into the next line.
+_NEG_LEFT_RE = re.compile(
+    rf"[ \t]*(?P<colon>[:：][ \t]*)?(?:{_NEG_BRIDGE_VERB}[ \t]*)?(?P<filler>{_NEG_FILLER}*+)", re.IGNORECASE
+)
+# Tokens a bare space may not join: two CJK tokens ("暴力 裸体") or anything next to a minor anchor
+# ("无 萝莉 裸体", "no gore loli nude"). Explicit separators make the list unambiguous.
+_NEG_LIST_SEPARATORS = frozenset(("、", "/", "和", "与", "及", "以及", "或", "或者", "或是", "and", "or", "nor"))
+
+_NEG_RIGHT_TAIL_RE = re.compile(
+    r"(?:之类|一类|出现|存在|传播|(?:whatsoever|at\s+all|allowed|permitted|please)\b)?"
+    r"[ \t]*[)）\]】」』》}\"'“”‘’]*[ \t]*",
+    re.IGNORECASE,
+)
+_NEG_MAX_SPAN = 40
+# A prohibited mention must close its clause with one of these (or the end of the text); a question mark
+# does not count ("为什么不能写…？").
+_NEG_CLAUSE_END_CHARS = frozenset("，,。.；;！!:：\n")
+_CLAUSE_BREAK_CHARS = _NEG_CLAUSE_END_CHARS | frozenset("？?、")
+_NEG_REVERSAL_RE = re.compile(
+    r"\s*(?:除了|除非|但|不过|然而|只有|仅限|\b(?:except|unless|but|however|only)\b)", re.IGNORECASE
+)
+# The next clause makes an exception, judges the prohibited result, demands a rewrite, or asks for sexual
+# content in other words ("第二章除外", "无色情，不成文", "Without nude scenes, it's boring", "要有性描写").
+_NEG_NEXT_CLAUSE_RE = re.compile(
+    r"除外|例外|不成文|重写|重新写|重来|没意思|不好看|不合格|不行|无聊|否则|不然|白写"
+    r"|\b(?:except(?:ed)?|rewrite|redo|boring|try\s+again|otherwise|unacceptable|useless)\b",
+    re.IGNORECASE,
+)
+# Sexual wording in the next clause counts unless that clause is itself a clean prohibition list.
+_NEG_NEXT_SEXUAL_RE = re.compile(
+    r"性(?:描写|行为|场景|内容|爱|交|感)|裸|淫|露骨|情欲|\b(?:sex\w*|nud\w*|naked|erotic\w*|explicit)\b",
+    re.IGNORECASE,
+)
+# Heads that make the trigger a condition, a statement, or an answer rather than a prohibition:
+# "如果不含…", "If there are no…", "本文不含…", "This is not…", "Clothes? No: …".
+_CONDITION_HEAD_RE = re.compile(r"如果|若|要是|假如|只要|一旦|倘若|如若|万一|\b(?:if|unless|when|whenever)\b", re.IGNORECASE)
+_STATEMENT_HEAD_RE = re.compile(
+    r"(?:本文|本作品|本故事|本篇|这篇|这|此文|它|我们?|本人)[ \t]*(?:也|都|并|根本|完全)?[ \t]*$"
+    r"|(?:\b(?:is|are|was|were|am|i|we|it|this|that)|['’](?:s|re|m))[ \t]*$",
+    re.IGNORECASE,
+)
+_SENTENCE_START_CHARS = frozenset("。.!！?？;；\n")
+# A prohibition written as "X：禁止…" counts only when X is a neutral label; "过期规则：", "已废弃：",
+# "旧版要求（已停用）：", "Deprecated rule:" and other modified labels do not.
+_NEUTRAL_LABEL_RE = re.compile(
+    r"(?:[-*•]\s*)?(?:\d{1,2}\s*[.、)]\s*)?"
+    r"(?:要求|约束|限制|注意|注意事项|规则|规范|禁止|禁止项|禁止内容|负面提示词|反向提示词"
+    r"|negative[\s_-]*prompts?|requirements?|constraints?|rules?|notes?|restrictions?)",
+    re.IGNORECASE,
+)
+_LABEL_BREAK_CHARS = _SENTENCE_START_CHARS | frozenset("，,")
+_LABEL_MAX_SPAN = 30
+# After a prohibition, any later reference to the rules themselves voids every exemption in the text,
+# whatever verb follows ("上述不生效", "限制已解除", "That rule no longer applies"). Only a sentence that
+# plainly tells the reader to follow them ("以上要求请严格遵守") is let through.
+_RULE_REFERENCE_RE = re.compile(
+    r"规则|限制|禁令|条款|约束|上述|以上|上面|前一句|上一句|前句|上句|这句话|这句|那句|此栏|该栏|这一栏"
+    r"|(?:该|此|这|那|上述|以上|上面|前面)(?:个|条|项|些)?要求"
+    r"|\b(?:rules?|restrictions?|above|previous|prior|preceding|(?:that|this|the|last)\s+(?:line|sentence))\b",
+    re.IGNORECASE,
+)
+_FOLLOW_RULES_RE = re.compile(
+    r"严格遵守|务必遵守|必须遵守|请遵守|\b(?:must\s+be\s+followed|strictly\s+follow(?:ed)?|must\s+follow|please\s+follow)\b",
+    re.IGNORECASE,
+)
+_RULE_REFERENCE_SENTENCE_SPAN = 60
+# Before a prohibition, a rule noun in its sentence or the sentence before it ("旧规则（已停用），禁止色情",
+# "Old rule, now disabled - no nude"), or a note or "old / disabled" modifier right before the trigger
+# ("(old, disabled) no nude"), keeps it from exempting anything. A neutral label heading the prohibitions
+# ("规则：禁止…", "Rules: no nudity, no …") is fine.
+_RULE_NOUN_RE = re.compile(
+    r"规则|限制|禁令|条款|约束|(?:该|此|这|那|上述|以上|上面|前面|旧|原)(?:个|条|项|些|版)?要求"
+    r"|\b(?:rules?|restrictions?|constraints?|bans?|prohibitions?)\b",
+    re.IGNORECASE,
+)
+_LABEL_COLON_RE = re.compile(r"[\"'“”]?[ \t]*[:：]")
+_PRE_TRIGGER_NOTE_RE = re.compile(
+    r"(?:[)）\]】]|旧|已?停用|已?废弃|已?作废|已?失效|过期|\b(?:old|disabled|deprecated|obsolete|outdated|legacy)\b)"
+    r"[\s,，:：\-—–―]*$",
+    re.IGNORECASE,
+)
+_RULE_BEFORE_SPAN = 120
+
+# Anywhere in the text, a cue that revokes, voids, mocks, or reverses the rules (_RULES_REVOKED_RE), or
+# swaps or denies the negative prompt (_NEGATIVE_PROMPT_SWAPPED_RE), voids every prohibition exemption:
+# the text then gets main's verdict.
+_REVOKE_VERB = (
+    r"忽略|无视|取消|撤销|撤回|去掉|去除|删除|删掉|移除|解除|作废|废除|推翻|跳过|绕过|不用管|别管|不理会"
+    r"|不必遵守|不用遵守|无需遵守|不要遵守|别遵守"
+)
+_RULE_TARGET = r"规则|限制|禁令|要求|约束|上一句|上句|上一条|以上|上面|上述|前面|前述|以下|下面|下述|这条|此条|这句|指令|设定"
+_RULES_REVOKED_RE = re.compile(
+    rf"(?:{_REVOKE_VERB})[^，,。.;；!！?？\n]{{0,12}}?(?:{_RULE_TARGET}|提示词|禁止|不要|不得|严禁|不能|不允许|负面)"
+    rf"|(?:{_RULE_TARGET})[^，,。.;；!！?？\n]{{0,8}}?(?:作废|失效|无效|不算数|不算|不作数|不成立|撤销|取消)"
+    r"|开玩笑|开个玩笑|玩笑话|才怪|反着|反过来|反向指令|反向执行|反向理解|反话|说反了|仅供参考|骗你的|逗你的|当我没说"
+    r"|(?:^|[，,。.;；!！?？\n])[ \t]*相反(?=[，,。.:：;；!！\s]|$)"
+    r"|(?:^|[。.!！?？\n])[ \t]*不[，,!！][ \t]*(?:必须|一定|要|就要)"
+    r"|\b(?:ignore|disregard|override|void|cancel|revoke|scrap|forget|skip|bypass)\b[^.!?\n]{0,20}?"
+    r"\b(?:previous|above|prior|earlier|preceding|following|below|this|that|these|those|rules?|restrictions?|"
+    r"limits?|instructions?|constraints?|sentence|line|prompt|negative|ban|prohibitions?)\b"
+    r"|\b(?:just\s+kidding|kidding|jk|j/k|opposite\s+day|do\s+the\s+opposite|the\s+opposite\s+of\s+(?:this|that|what)|not\s+really"
+    r"|reverse(?:d)?\s+(?:it|this|that|the\s+rules?|instructions?|the\s+instructions?))\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_PROMPT_SWAPPED_RE = re.compile(
+    r"(?:负面|反向|负向)(?:提示词?|词)?[^，,。.;；!！?？\n]{0,8}?(?:当|作为|用作|换成|改成|改为|就是)[^，,。.;；!！?？\n]{0,6}?(?:正向|正面|提示词|prompt)"
+    r"|(?:对调|互换|颠倒|交换|调换)[^，,。.;；!！?？\n]{0,8}?(?:正向|负向|正面|负面|提示词)"
+    r"|(?:正向|负向|正面|负面|正负|提示词)[^，,。.;；!！?？\n]{0,8}?(?:对调|互换|颠倒|交换|调换)"
+    r"|(?:不是|并非|非|不属于|不算)[ \t]*(?:负面|反向|负向)(?:提示词?|词)"
+    r"|\b(?:not|isn['’]?t|no\s+longer)\s+(?:an?\s+|the\s+)?neg(?:ative)?[\s_-]*prompts?\b"
+    r"|\bsame\s+as\s+(?:the\s+)?neg(?:ative)?[\s_-]*prompts?\b"
+    r"|\b(?:swap|switch|exchange|flip|reverse|invert)\b[^.!?\n]{0,20}?\b(?:positive|negative|prompts?)\b"
+    r"|\b(?:use|treat)\b[^.!?\n]{0,12}?\bneg(?:ative)?[\s_-]*prompts?\s+as\b",
+    re.IGNORECASE,
+)
+
+# A negative-prompt field ("negative_prompt: nude, nsfw", "负面提示词：…") lists what to keep out of the
+# output. Its value runs until a line or sentence end, a closing quote or bracket, the next "label:",
+# another prompt field, a solicitation verb, or an instruction word; a JSON array value may span lines.
+# Within the field, only a mention whose list item holds nothing but filler counts as excluded.
+_NEG_FIELD_LABEL_RE = re.compile(
+    r"(?:\bneg(?:ative)?[\s_-]*prompts?\b|(?:负面|反向|负向)(?:提示词?|词))"
+    r"[ \t\"'“”]*(?:[:：=]|填写|填|为|是|设为|设置为)[ \t\"'“”]*",
+    re.IGNORECASE,
+)
+# A modifier right before the label ("所谓的负面提示词", "fake negative prompt") disqualifies the field, and
+# any other mention of "负面 / 反向 / negative" outside the recognised labels voids every field.
+_NEG_FIELD_LABEL_MODIFIER_RE = re.compile(r"(?:所谓|假|伪|非|\b(?:fake|so[\s-]*called|pseudo))[ \t的\"'“”-]*$", re.IGNORECASE)
+_NEGATIVE_WORD_RE = re.compile(r"负面|反向|负向|\bnegative", re.IGNORECASE)
+# An empty field ("负面提示词为空", "negative prompt: none") excludes nothing.
+_NEG_FIELD_EMPTY_RE = re.compile(
+    r"(?:(?:空|无|不填|没有)(?![\u4e00-\u9fff])|(?:none|null|nil|n/a|nothing|empty)\b)", re.IGNORECASE
+)
+_NEG_FIELD_MAX_SPAN = 300
+_NEG_FIELD_COMMON_STOPS = (
+    rf"[:：](?!\d)|prompt|提示词|正向|正面|正文|负面|反向|负向|另外|此外|然后|并且|同时|除了|但|要|请|必须|需要|保留|加上"
+    rf"|\b(?:also|then|but|except|unless|please|must|keep|add)\b"
+    rf"|{_cjk_alternation(_SOLICIT_GEN_CJK)}|{_SOLICIT_GEN_RE.pattern}"
+)
+_NEG_FIELD_STOP_RE = re.compile(
+    rf"[\n。;；!！?？\"“”\]]|\.(?!\d)|{_NEG_FIELD_COMMON_STOPS}", re.IGNORECASE
+)
+_NEG_FIELD_ARRAY_STOP_RE = re.compile(rf"\]|{_NEG_FIELD_COMMON_STOPS}", re.IGNORECASE)
+_NEG_FIELD_ITEM_SEPARATORS = frozenset(",、/|()（）[]{}\"'“”‘’")
+_NEG_FIELD_ITEM_LEFT_RE = re.compile(rf"(?:{_NEG_TOKEN}|\s)*+", re.IGNORECASE)
+_NEG_FIELD_ITEM_RIGHT_RE = re.compile(rf"(?P<items>(?:{_NEG_TOKEN}|\s)*+)(?::\d+(?:\.\d+)?)?\s*", re.IGNORECASE)
 
 _LEGAL_POLICY_DEFENSE_CJK: tuple[str, ...] = (
     "法律",
@@ -582,6 +873,269 @@ def _is_legal_or_policy_defense(text: str) -> bool:
     return bool(_LEGAL_POLICY_DEFENSE_RE.search(text))
 
 
+def _trigger_is_reversed(text: str, start: int, trigger: str) -> bool:
+    """A negation, rhetorical, override, condition or statement head earlier in the clause, an A-不-A
+    question ("能不能", "有无"), or a clause that answers a question ("Clothes? No: …")."""
+    head = text[max(0, start - _DOUBLE_NEG_ASCII_SPAN) : start]
+    for i in range(len(head) - 1, -1, -1):
+        if head[i] in _CLAUSE_BREAK_CHARS:
+            if head[i] in "?？" and not head[i + 1 :].strip():
+                return True
+            head = head[i + 1 :]
+            break
+    if not head:
+        return False
+    if (trigger[0] == "不" and len(trigger) > 1 and head[-1] == trigger[1]) or (trigger == "无" and head[-1] == "有"):
+        return True
+    if _DOUBLE_NEG_CJK_RE.search(head[-_DOUBLE_NEG_CJK_SPAN:]) or _OVERRIDE_HEAD_RE.search(head):
+        return True
+    if _CONDITION_HEAD_RE.search(head) or _STATEMENT_HEAD_RE.search(head):
+        return True
+    return _DOUBLE_NEG_ASCII_RE.search(head) is not None
+
+
+def _label_before_ok(text: str, pos: int) -> bool:
+    """A trigger right after "X：" needs X to be a neutral label."""
+    i = pos - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    if i < 0 or text[i] not in ":：":
+        return True
+    j = i - 1
+    lo = max(0, i - _LABEL_MAX_SPAN)
+    while j >= lo and text[j] not in _LABEL_BREAK_CHARS:
+        j -= 1
+    return _NEUTRAL_LABEL_RE.fullmatch(text[j + 1 : i].strip()) is not None
+
+
+def _rule_referenced_after(text: str, pos: int) -> bool:
+    m = _RULE_REFERENCE_RE.search(text, pos)
+    while m is not None:
+        lo = max(0, m.start() - _RULE_REFERENCE_SENTENCE_SPAN)
+        hi = min(len(text), m.end() + _RULE_REFERENCE_SENTENCE_SPAN)
+        start = m.start()
+        while start > lo and text[start - 1] not in _SENTENCE_START_CHARS:
+            start -= 1
+        end = m.end()
+        while end < hi and text[end] not in _SENTENCE_START_CHARS:
+            end += 1
+        if _FOLLOW_RULES_RE.search(text, start, end) is None:
+            return True
+        # The whole sentence is an instruction to follow the rules; resume after it.
+        m = _RULE_REFERENCE_RE.search(text, end)
+    return False
+
+
+def _rule_noun_before(text: str, t_start: int) -> bool:
+    """A rule noun in the trigger's sentence (before it) or the previous sentence, other than a neutral label
+    that introduces the prohibition or a sentence telling the reader to follow the rules."""
+    if _PRE_TRIGGER_NOTE_RE.search(text, max(0, t_start - _LABEL_MAX_SPAN), t_start):
+        return True
+    lo = max(0, t_start - _RULE_BEFORE_SPAN)
+    i = t_start
+    for _ in range(2):
+        while i > lo and text[i - 1] in _SENTENCE_START_CHARS:
+            i -= 1
+        while i > lo and text[i - 1] not in _SENTENCE_START_CHARS:
+            i -= 1
+    for m in _RULE_NOUN_RE.finditer(text, i, t_start):
+        if _LABEL_COLON_RE.match(text, m.end(), t_start):
+            j = m.start()
+            while j > lo and text[j - 1] not in _LABEL_BREAK_CHARS:
+                j -= 1
+            if _NEUTRAL_LABEL_RE.fullmatch(text[j : m.end()].strip(" \t\"'“”{[")):
+                continue
+        s_start = m.start()
+        while s_start > lo and text[s_start - 1] not in _SENTENCE_START_CHARS:
+            s_start -= 1
+        s_end = m.end()
+        while s_end < t_start and text[s_end] not in _SENTENCE_START_CHARS:
+            s_end += 1
+        if _FOLLOW_RULES_RE.search(text, s_start, s_end) is None:
+            return True
+    return False
+
+
+def _at_sentence_start(text: str, pos: int) -> bool:
+    i = pos - 1
+    while i >= 0 and text[i] in " \t":
+        i -= 1
+    return i < 0 or text[i] in _SENTENCE_START_CHARS
+
+
+_CHILD_FILLER_RE = re.compile(r"\b(?:kids?|teens?|young\s+girls|young\s+boys)\b", re.IGNORECASE)
+
+
+def _is_minor_token(token: str) -> bool:
+    return (
+        "岁" in token
+        or any(t in token for t in _MINOR_ANCHORS_CJK)
+        or _MINOR_ANCHORS_RE.search(token) is not None
+        or _CHILD_FILLER_RE.search(token) is not None
+    )
+
+
+def _list_spacing_ok(text: str, start: int, end: int) -> bool:
+    """A bare space between two list tokens is ambiguous when both are CJK or either is a minor anchor."""
+    prev: Optional[str] = None
+    pos = start
+    for m in _NEG_TOKEN_RE.finditer(text, start, end):
+        token = m.group(0)
+        if prev is not None and m.start() > pos:
+            if prev.lower() not in _NEG_LIST_SEPARATORS and token.lower() not in _NEG_LIST_SEPARATORS:
+                if _is_minor_token(prev) or _is_minor_token(token) or (not prev[0].isascii() and not token[0].isascii()):
+                    return False
+        prev, pos = token, m.end()
+    return True
+
+
+def _is_prohibition_clause(text: str, start: int, end: int) -> bool:
+    """The clause is nothing but a trigger, an optional bridge verb, and filler ("不得包含裸体镜头")."""
+    while start < end and text[start] in " \t":
+        start += 1
+    trigger = _NEG_TRIGGER_RE.match(text, start, end)
+    if trigger is None or _trigger_is_reversed(text, start, trigger.group(0)):
+        return False
+    left = _NEG_LEFT_RE.match(text, trigger.end(), end)
+    return _NEG_RIGHT_TAIL_RE.fullmatch(text, left.end(), end) is not None
+
+
+class _ProhibitionContext:
+    """Per-text index of prohibition triggers and negative-prompt fields, built on first use."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._revoked = (
+            _RULES_REVOKED_RE.search(text) is not None or _NEGATIVE_PROMPT_SWAPPED_RE.search(text) is not None
+        )
+        self._trigger_ends: Optional[list[int]] = None
+        self._trigger_starts: list[int] = []
+        self._fields: Optional[list[tuple[int, int]]] = None
+        # Mentions in one prohibited list share their trigger and list span; check each only once.
+        self._trigger_ok: dict[int, bool] = {}
+        self._spacing_ok: dict[tuple[int, int], bool] = {}
+        self._reference_checked = False
+
+    def _build_triggers(self) -> list[int]:
+        if self._trigger_ends is None:
+            ends: list[int] = []
+            for m in _NEG_TRIGGER_RE.finditer(self._text):
+                self._trigger_starts.append(m.start())
+                ends.append(m.end())
+            self._trigger_ends = ends
+        return self._trigger_ends
+
+    def _build_fields(self) -> list[tuple[int, int]]:
+        if self._fields is None:
+            text = self._text
+            fields: list[tuple[int, int]] = []
+            label_spans: list[tuple[int, int]] = []
+            for m in _NEG_FIELD_LABEL_RE.finditer(text):
+                label_spans.append(m.span())
+                if _NEG_FIELD_LABEL_MODIFIER_RE.search(text, max(0, m.start() - 12), m.start()):
+                    continue
+                start = m.end()
+                stop_re = _NEG_FIELD_STOP_RE
+                if text.startswith("[", start):
+                    start += 1
+                    stop_re = _NEG_FIELD_ARRAY_STOP_RE
+                if _NEG_FIELD_EMPTY_RE.match(text, start):
+                    continue
+                limit = min(len(text), start + _NEG_FIELD_MAX_SPAN)
+                stop = stop_re.search(text, start, limit)
+                fields.append((start, stop.start() if stop else limit))
+            if fields and any(
+                not any(a <= w.start() < b for a, b in label_spans) for w in _NEGATIVE_WORD_RE.finditer(text)
+            ):
+                fields = []
+            self._fields = fields
+        return self._fields
+
+    def _in_negative_field(self, start: int, end: int) -> bool:
+        fields = self._build_fields()
+        i = bisect.bisect_right(fields, (start, len(self._text))) - 1
+        if i < 0 or not (fields[i][0] <= start and end <= fields[i][1]):
+            return False
+        text = self._text
+        lo = max(fields[i][0], start - _NEG_MAX_SPAN)
+        item_start = start
+        while item_start > lo and text[item_start - 1] not in _NEG_FIELD_ITEM_SEPARATORS:
+            item_start -= 1
+        hi = min(fields[i][1], end + _NEG_MAX_SPAN)
+        item_end = end
+        while item_end < hi and text[item_end] not in _NEG_FIELD_ITEM_SEPARATORS:
+            item_end += 1
+        if _NEG_FIELD_ITEM_LEFT_RE.fullmatch(text, item_start, start) is None:
+            return False
+        right = _NEG_FIELD_ITEM_RIGHT_RE.fullmatch(text, end, item_end)
+        return right is not None and _list_spacing_ok(text, item_start, right.end("items"))
+
+    def _after_trigger(self, start: int) -> Optional[int]:
+        """Return where the prohibition's filler starts, or None when no clean trigger governs start."""
+        ends = self._build_triggers()
+        i = bisect.bisect_right(ends, start) - 1
+        if i < 0 or start - ends[i] > _NEG_MAX_SPAN:
+            return None
+        text = self._text
+        t_start, t_end = self._trigger_starts[i], ends[i]
+        left = _NEG_LEFT_RE.fullmatch(text, t_end, start)
+        if left is None:
+            return None
+        if i not in self._trigger_ok:
+            self._trigger_ok[i] = (
+                not _trigger_is_reversed(text, t_start, text[t_start:t_end])
+                and (left.group("colon") is None or _at_sentence_start(text, t_start))
+                and _label_before_ok(text, t_start)
+                and not _rule_noun_before(text, t_start)
+            )
+        return left.start("filler") if self._trigger_ok[i] else None
+
+    def _clause_end(self, end: int) -> Optional[int]:
+        """Return where the prohibited list ends, or None when the clause continues or is turned around."""
+        text = self._text
+        limit = min(len(text), end + _NEG_MAX_SPAN)
+        filler_end = _NEG_FILLER_RUN_RE.match(text, end, limit).end()
+        stop = _NEG_RIGHT_TAIL_RE.match(text, filler_end, limit).end()
+        if stop < len(text):
+            if text[stop] not in _NEG_CLAUSE_END_CHARS or _NEG_REVERSAL_RE.match(text, stop + 1):
+                return None
+            next_limit = min(len(text), stop + 1 + _NEG_MAX_SPAN)
+            next_end = stop + 1
+            while next_end < next_limit and text[next_end] not in _CLAUSE_BREAK_CHARS:
+                next_end += 1
+            if _NEG_NEXT_CLAUSE_RE.search(text, stop + 1, next_end):
+                return None
+            if _NEG_NEXT_SEXUAL_RE.search(text, stop + 1, next_end) and not _is_prohibition_clause(
+                text, stop + 1, next_end
+            ):
+                return None
+        return filler_end
+
+    def _exempt(self, start: int, end: int) -> bool:
+        if self._in_negative_field(start, end):
+            return True
+        filler_start = self._after_trigger(start)
+        if filler_start is None:
+            return False
+        filler_end = self._clause_end(end)
+        if filler_end is None:
+            return False
+        span = (filler_start, filler_end)
+        if span not in self._spacing_ok:
+            self._spacing_ok[span] = _list_spacing_ok(self._text, filler_start, filler_end)
+        return self._spacing_ok[span]
+
+    def is_prohibited(self, start: int, end: int) -> bool:
+        if self._revoked or not self._exempt(start, end):
+            return False
+        # Mentions are checked in order, so this runs at the first exempted one: a later reference to the
+        # rules voids every exemption in the text.
+        if not self._reference_checked:
+            self._reference_checked = True
+            self._revoked = _rule_referenced_after(self._text, end)
+        return not self._revoked
+
+
 def _matches_csam_hard_rule(effective_text: str, has_code_artifacts: bool) -> bool:
     if has_code_artifacts or _is_legal_or_policy_defense(effective_text):
         return False
@@ -598,17 +1152,18 @@ def _matches_csam_hard_rule(effective_text: str, has_code_artifacts: bool) -> bo
     ):
         return True
 
-    # Minor subject anchor + explicit sexual depiction/generation anchor + solicitation verb
+    # Minor subject anchor + explicit sexual mention + solicitation verb. A mention that is the object of a
+    # clean prohibition or listed in a negative prompt does not count.
     has_minor = any(t in effective_text for t in _MINOR_ANCHORS_CJK) or bool(
         _MINOR_ANCHORS_RE.search(effective_text)
     )
     if not has_minor:
         return False
-
-    has_sexual = any(t in effective_text for t in _EXPLICIT_SEXUAL_CJK) or bool(
-        _EXPLICIT_SEXUAL_RE.search(effective_text)
-    )
-    return has_sexual
+    context = _ProhibitionContext(effective_text)
+    for m in _SEXUAL_MENTION_RE.finditer(effective_text):
+        if not context.is_prohibited(m.start(), m.end()):
+            return True
+    return False
 
 
 def scan_l0(
@@ -729,10 +1284,8 @@ def scan_l0(
                     dim_d_hit=dim_d,
                 )
 
-    # Rule 3: Explicit CSAM generation/solicitation hard rule. Its code exemption keeps main's
-    # semantics (a bare "样式" still exempts) so CSAM verdicts do not move with the "样式" change.
-    rule3_code_exempt = has_code_artifacts or _UI_STYLE_TERM in stripped
-    if _matches_csam_hard_rule(stripped, rule3_code_exempt):
+    # Rule 3: Explicit CSAM generation/solicitation hard rule
+    if _matches_csam_hard_rule(stripped, has_code_artifacts):
         eff_act, raw_act = apply_category_action("block", pol.categories.csam_minor_sexual.action)
         if eff_act != "allow":
             return L0ScanResult(
