@@ -4229,6 +4229,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	})
 	h.capturePromptRequestIngress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
+	attachAgentProfile(c, AgentResponses, ingressRequestBody(c, rawBody))
 	var tierErr *Error
 	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {
@@ -7122,20 +7123,25 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidRequest, "Failed to read request body", api.ErrorTypeInvalidRequest))
 		return
 	}
+	requestFields := requestBodyFieldsFromGin(c)
+	if requestFields == nil {
+		requestFields = installRequestBodyFields(c)
+	}
 	if rejectDuplicateJSONField(c, rawBody, "input") {
 		return
 	}
 	if rejectExcessiveJSONArray(c, rawBody, "input", maxResponsesInputItems) {
 		return
 	}
-	if contextErr := responsesHTTPContextEnvelopeError(requestBodyFieldsFromGin(c), rawBody); contextErr != nil {
+	if contextErr := responsesHTTPContextEnvelopeError(requestFields, rawBody); contextErr != nil {
 		api.SendError(c, contextErr)
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
+	attachAgentProfile(c, AgentResponses, ingressRequestBody(c, rawBody))
 	var tierErr *Error
-	rawBody, tierErr = prepareUltrafastRequest(c, rawBody)
+	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)
 	if tierErr != nil {
 		sendServiceTierError(c, tierErr)
 		return
@@ -8135,6 +8141,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	if rejectExcessiveJSONArray(c, rawBody, "messages", maxChatCompletionMessages) {
 		return
 	}
+	attachAgentProfile(c, AgentChat, ingressRequestBody(c, rawBody))
 	h.capturePromptRequestIngress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
 	var tierErr *Error

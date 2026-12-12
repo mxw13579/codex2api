@@ -369,8 +369,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
 	}
+	// 标准化只处理首尾空白和信封 type，识别可与分层共用本轮字段快照。
+	attachAgentProfile(c, AgentResponses, rawBody)
 	var tierErr *Error
-	rawBody, tierErr = prepareUltrafastRequest(c, rawBody)
+	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, turnFields)
 	if tierErr != nil {
 		return writeResponsesWSErrorForContext(c, conn, serviceTierAPIError(tierErr))
 	}
