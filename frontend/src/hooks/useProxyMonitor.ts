@@ -1,13 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AdminAPIError, api } from '../api'
-import { createProxyMonitorReader, proxyExitControls, type ExitAction } from '../lib/accountProxyMonitor'
+import { AdminAPIError, api } from '../api.ts'
+import { createProxyMonitorReader, proxyExitControls, type ExitAction } from '../lib/accountProxyMonitor.ts'
 import type { AccountRow, ProxyMonitorSnapshot } from '../types'
+
+type MonitorNotice = {
+  kind: 'saved' | 'conflict' | 'saveFailed'
+  message?: string
+}
 
 type MonitorSelection = {
   id: number
   paused: boolean
   saving: boolean
-  notice?: 'saved' | 'conflict' | 'saveFailed'
+  notice?: MonitorNotice
+}
+
+export function proxyMonitorSaveError(error: unknown): MonitorNotice {
+  if (!(error instanceof AdminAPIError) || error.status !== 409) return { kind: 'saveFailed' }
+
+  // The API also uses the raw response body as a fallback message.
+  const { details, message } = error
+  if (details && typeof details === 'object' && 'error' in details && details.error === message && message.trim()) {
+    return { kind: 'conflict', message: message.trim() }
+  }
+  return { kind: 'conflict' }
 }
 
 export function isProxyMonitorAccount(account: AccountRow) {
@@ -142,11 +158,11 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
     writing.current.add(selection.id)
     setSelection(pending)
     setDetail(undefined)
-    let notice: MonitorSelection['notice'] = 'saved'
+    let notice: MonitorNotice = { kind: 'saved' }
     try {
       await api.updateAccountScheduler(selection.id, patch)
     } catch (error) {
-      notice = error instanceof AdminAPIError && error.status === 409 ? 'conflict' : 'saveFailed'
+      notice = proxyMonitorSaveError(error)
     } finally {
       // Restart both reads on success, conflict or ambiguous failure. A reopened
       // dialog for this account also needs fresh data, but not the old notice.
@@ -159,7 +175,8 @@ export function useProxyMonitor(accounts: AccountRow[], visible: boolean) {
 
   return {
     account, snapshots, paused, loading, failed, detailFailed, saving,
-    detail: currentDetail, controls, disabled, apply, notice: selection?.notice,
+    detail: currentDetail, controls, disabled, apply,
+    notice: selection?.notice?.kind, conflictMessage: selection?.notice?.message,
     open: (row: AccountRow) => {
       setDetail(undefined)
       setDetailFailed(false)

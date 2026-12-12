@@ -374,7 +374,7 @@ export function AccountProxyMonitor({
           </div>
           {saving ? <p role="status" className="text-xs">{t("accounts.proxyMonitor.saving")}</p> : notice && (
             <p role={notice === "saved" ? "status" : "alert"} className={cn("text-xs", notice === "saved" ? statusStyle.healthy.tone : danger)}>
-              {t(`accounts.proxyMonitor.${notice}`)}
+              {monitor.conflictMessage ?? t(`accounts.proxyMonitor.${notice}`)}
             </p>
           )}
           {(failed || detailFailed) ? (

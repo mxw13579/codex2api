@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { api } from "../api.ts";
+import { proxyMonitorSaveError } from "../hooks/useProxyMonitor.ts";
 import { buildProxyBindingContext } from "./accountProxyBinding.ts";
 import {
   compactProxyRows, createProxyMonitorReader, proxyExitControls, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
@@ -251,6 +253,33 @@ test("a failed or wrong-account detail invalidates controls and an aborted read 
   assert.equal((await read(new AbortController().signal)).detail, detail);
   resolve(mix().detail);
   await assert.rejects(old, { name: "AbortError" });
+});
+
+test("only a structured scheduler 409 supplies the monitor conflict message", async (t) => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else delete globalThis.localStorage;
+  });
+  const reason = "出口仍有请求占用，请稍后重试。";
+  const body = JSON.stringify({ error: reason });
+  const responses = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
+  for (const [status, text, expected] of [
+    [409, body, { kind: "conflict", message: reason }],
+    [409, "", { kind: "conflict" }],
+    [409, "raw response", { kind: "conflict" }],
+    [409, JSON.stringify({ error: "  " }), { kind: "conflict" }],
+    [409, JSON.stringify({ error: { message: reason } }), { kind: "conflict" }],
+    [500, body, { kind: "saveFailed" }],
+  ]) {
+    responses.mock.mockImplementationOnce(async () => new Response(text, { status }));
+    await assert.rejects(api.updateAccountScheduler(42, {}), (error) => {
+      assert.deepEqual(proxyMonitorSaveError(error), expected);
+      return true;
+    });
+  }
+  assert.deepEqual(proxyMonitorSaveError(new Error(reason)), { kind: "saveFailed" });
 });
 
 test("monitor translations have the same keys and interpolation variables", () => {
