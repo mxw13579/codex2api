@@ -443,6 +443,7 @@ func main() {
 	// 5. 初始化账号管理器
 	auth.CodexOAuthIdentityHeaders = proxy.CodexOAuthIdentityHeaders
 	store := auth.NewStore(db, tc, settings)
+	store.SetEgressBindings(func(id int64) []string { return wsrelay.GetManager().AccountEgressBindings(id) })
 	store.SetAccountConnectionRetirer(func(accountID int64, removed ...string) {
 		proxy.RetireAccountHTTPClients(accountID, removed...)
 		wsrelay.RetireAccountConnections(accountID, removed...)

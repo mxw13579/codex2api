@@ -28,6 +28,8 @@ func accountMultiProxy(row *database.AccountRow) *auth.MultiProxyConfig {
 		return nil
 	}
 	cfg := auth.ParseMultiProxyConfig(raw)
+	// Drain state belongs to detail.egress_runtime, not the legacy form.
+	cfg.DrainingIDs = nil
 	return &cfg
 }
 
@@ -102,6 +104,46 @@ func (h *Handler) prepareMultiProxy(c *gin.Context, raw json.RawMessage) (*multi
 		return nil, false
 	}
 	return &multiProxySetting{config: cfg, credential: string(encoded)}, true
+}
+
+// An omitted drain list preserves retained routes. An explicit [] cancels it.
+func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multiProxySetting, raw json.RawMessage) (*multiProxySetting, bool) {
+	current := auth.ParseMultiProxyConfig(row.GetCredential(auth.MultiProxyCredentialKey))
+	if setting == nil {
+		setting = &multiProxySetting{config: current}
+	}
+	cfg := &setting.config
+	ids := make(map[int64]bool, len(cfg.Proxies))
+	for _, p := range cfg.Proxies {
+		ids[p.ProxyID] = true
+	}
+	var draining []int64
+	if len(raw) == 0 {
+		for _, id := range current.DrainingIDs {
+			if ids[id] {
+				draining = append(draining, id)
+			}
+		}
+	} else if json.Unmarshal(raw, &draining) != nil || draining == nil {
+		writeError(c, http.StatusBadRequest, "draining_ids 必须是代理 ID 数组")
+		return nil, false
+	}
+	for _, id := range draining {
+		if !cfg.Enabled || !ids[id] {
+			writeError(c, http.StatusBadRequest, "draining_ids 只能包含已配置的代理 ID，不能重复")
+			return nil, false
+		}
+		delete(ids, id)
+	}
+	slices.Sort(draining)
+	cfg.DrainingIDs = draining
+	encoded, err := json.Marshal(cfg)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, "多代理配置编码失败")
+		return nil, false
+	}
+	setting.credential = string(encoded)
+	return setting, true
 }
 
 func (h *Handler) validateMultiProxyEntries(c *gin.Context, entries []auth.MultiProxyEntry) bool {
