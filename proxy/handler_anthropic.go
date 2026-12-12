@@ -985,6 +985,7 @@ func (h *Handler) Messages(c *gin.Context) {
 			lastUpstreamCancel()
 		}
 		attemptCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(attemptCtx, attempt > 0)
 		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
@@ -1268,6 +1269,9 @@ func (h *Handler) Messages(c *gin.Context) {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/messages", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
 			errBody, readErr := readUpstreamErrorBody(readCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(attemptCtx, resp.StatusCode, errBody)
+			}
 			var badRequestDecision badRequestRetryDecision
 			if badRequestRetryHTTPResponse(resp, useWebsocket) && pin == nil && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 				badRequestDecision = badRequestRetry.decide(c.Request.Context(), resp.StatusCode, errBody, readErr, account, proxyURL, !c.Writer.Written())
@@ -1653,6 +1657,7 @@ func (h *Handler) Messages(c *gin.Context) {
 		var terminalFailurePayload []byte
 		var preContentErrorCandidate []byte
 		contentStarted := false
+		var observedContent, committedBeforeFailure bool
 		var anthropicResp *anthropicResponse
 		promptPolicyIncidentID := ""
 		upstreamCyberPolicyLogged := false
@@ -1742,6 +1747,9 @@ func (h *Handler) Messages(c *gin.Context) {
 					terminalFailurePayload = append([]byte(nil), data...)
 					gotTerminal = true
 					preContentErrorCandidate = nil
+				}
+				if eventType == "error" || eventType == "response.failed" {
+					committedBeforeFailure = streamAttempt.downstreamWrote(wroteAnyBody)
 				}
 				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
 				if eventType == "error" && continuousRetryBuffersAttempts(continuousRetryPolicy) {
@@ -1878,6 +1886,7 @@ func (h *Handler) Messages(c *gin.Context) {
 					return false
 				}
 				parsed := gjson.ParseBytes(data)
+				observedContent = observedContent || isFirstTokenResult(parsed)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 				if eventType == "error" {
 					terminalFailurePayload = terminalUpstreamErrorPayload(data)
@@ -1968,7 +1977,10 @@ func (h *Handler) Messages(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
-		recordMultiProxyStream(attemptCtx, outcome)
+		if !isRelayAccount && usage != nil {
+			recordProxyUsage(attemptCtx, usage)
+		}
+		recordProxyStreamOutcome(attemptCtx, outcome, contentStarted || observedContent, committedBeforeFailure)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/messages", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}

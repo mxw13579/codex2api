@@ -57,6 +57,9 @@ type WsConnection struct {
 	// 拨号时选定的普通代理，连接创建后只读。可能含凭据，禁止记录。
 	dialProxyURL string
 
+	// 只保留拨号出口的统计对象，供请求结束后的连接关闭计数。
+	wsObserver *auth.ProxyWSObserver
+
 	// 连接池键
 	PoolKey string
 
@@ -118,18 +121,6 @@ type WsConnection struct {
 	// 首帧 response.create 是否声明了托管 web_search（由 writeMu 保护首写记录）。
 	initialWebSearchKnown atomic.Bool
 	initialWebSearch      atomic.Bool
-}
-
-func (wc *WsConnection) recordInitialWebSearch(data []byte) {
-	if wc == nil || wc.initialWebSearchKnown.Load() {
-		return
-	}
-	if gjson.GetBytes(data, "type").String() != "response.create" {
-		return
-	}
-	if wc.initialWebSearchKnown.CompareAndSwap(false, true) {
-		wc.initialWebSearch.Store(proxy.CodexBodyDeclaresHostedWebSearch(data))
-	}
 }
 
 func (wc *WsConnection) initializedWithoutWebSearch() bool {
@@ -254,31 +245,42 @@ func (wc *WsConnection) SetState(state ConnectionState) {
 
 // WriteMessage 安全写入消息
 func (wc *WsConnection) WriteMessage(messageType int, data []byte) error {
+	_, _, err := wc.writeMessage(messageType, data)
+	return err
+}
+
+// sent 以 response.create 实际写出为准，后续读租约提交仍可能失败。
+func (wc *WsConnection) writeMessage(messageType int, data []byte) (sent, reused bool, err error) {
 	wc.writeMu.Lock()
 	defer wc.writeMu.Unlock()
 
 	if !wc.IsConnected() || wc.conn == nil {
-		return fmt.Errorf("websocket connection is not connected")
+		return false, false, fmt.Errorf("websocket connection is not connected")
 	}
 	leaseID, tracksLease, err := wc.beginReadLeaseWrite(messageType)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 
 	wc.conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
 	defer wc.conn.SetWriteDeadline(time.Time{})
 
-	writeErr := wc.conn.WriteMessage(messageType, data)
-	if writeErr == nil && (messageType == websocket.TextMessage || messageType == websocket.BinaryMessage) {
+	err = wc.conn.WriteMessage(messageType, data)
+	if err == nil && (messageType == websocket.TextMessage || messageType == websocket.BinaryMessage) {
 		wc.Touch()
-		if messageType == websocket.TextMessage {
-			wc.recordInitialWebSearch(data)
+	}
+	if err == nil && messageType == websocket.TextMessage && gjson.GetBytes(data, "type").String() == "response.create" {
+		sent = true
+		reused = wc.initialWebSearchKnown.Load()
+		if !reused {
+			wc.initialWebSearch.Store(proxy.CodexBodyDeclaresHostedWebSearch(data))
+			wc.initialWebSearchKnown.Store(true)
 		}
 	}
 	if tracksLease {
-		return wc.completeReadLeaseWrite(leaseID, writeErr)
+		err = wc.completeReadLeaseWrite(leaseID, err)
 	}
-	return writeErr
+	return sent, reused, err
 }
 
 // HTTPResponse 返回 HTTP 握手响应

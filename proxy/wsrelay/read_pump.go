@@ -24,11 +24,12 @@ const (
 )
 
 var (
-	errReadPumpQueueOverflow = errors.New("websocket read pump queue exceeds its payload or item limit")
-	errReadPumpIdleFrame     = errors.New("websocket read pump received a business frame without an active lease")
-	errReadPumpUncommitted   = errors.New("websocket read pump received a business frame before request write committed")
-	errReadPumpStopped       = errors.New("websocket read pump stopped")
-	probeSequence            atomic.Uint64
+	errReadPumpQueueOverflow   = errors.New("websocket read pump queue exceeds its payload or item limit")
+	errReadPumpIdleFrame       = errors.New("websocket read pump received a business frame without an active lease")
+	errReadPumpIdleFailedFrame = fmt.Errorf("%w: type=%q", errReadPumpIdleFrame, "response.failed")
+	errReadPumpUncommitted     = errors.New("websocket read pump received a business frame before request write committed")
+	errReadPumpStopped         = errors.New("websocket read pump stopped")
+	probeSequence              atomic.Uint64
 )
 
 type readLeasePhase uint8
@@ -203,17 +204,11 @@ func (wc *WsConnection) runReadPump() {
 		if captured.idleSniff {
 			// 空闲期帧从不投递给任何后续租约（帧在无租约时刻开始，归属已定），
 			// 只在"丢弃元数据"与"销毁连接"之间裁决，不延长业务空闲窗口。
-			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-			if isIdleDroppableMetadataFrame(eventType) {
-				// 连接级元数据帧不属于任何请求，但其中的 codex.rate_limits 是
-				// 上一轮结束后的权威用量信号；在丢弃前交给只做内存更新的 observer。
-				notifyIdleMetadataObserver(wc.account, eventType, payload)
-				wc.endIdleSniff()
-				wc.touchInbound()
-				continue
+			if err := wc.handleIdleFrame(payload); err != nil {
+				wc.finishReadPump(err, true)
+				return
 			}
-			wc.finishReadPump(fmt.Errorf("%w: type=%q", errReadPumpIdleFrame, eventType), true)
-			return
+			continue
 		}
 		// Never wait for the request writer in the sole raw reader. A response can
 		// arrive just before WriteMessage returns; queue it with the captured
@@ -225,6 +220,23 @@ func (wc *WsConnection) runReadPump() {
 			return
 		}
 	}
+}
+
+func (wc *WsConnection) handleIdleFrame(payload []byte) error {
+	rawType := gjson.GetBytes(payload, "type").String()
+	if rawType == "response.failed" {
+		return errReadPumpIdleFailedFrame
+	}
+	eventType := strings.TrimSpace(rawType)
+	if !isIdleDroppableMetadataFrame(eventType) {
+		return fmt.Errorf("%w: type=%q", errReadPumpIdleFrame, eventType)
+	}
+	// 连接级元数据帧不属于任何请求，但其中的 codex.rate_limits 是
+	// 上一轮结束后的权威用量信号；在丢弃前交给只做内存更新的 observer。
+	notifyIdleMetadataObserver(wc.account, eventType, payload)
+	wc.endIdleSniff()
+	wc.touchInbound()
+	return nil
 }
 
 // isIdleDroppableMetadataFrame 判断空闲期（无活跃租约）收到的业务帧是否可以

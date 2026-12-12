@@ -209,30 +209,41 @@ func forwardCodexAlphaSearch(ctx context.Context, source string, account *auth.A
 	// 复用网关同款 transport（支持 uTLS Chrome 指纹），与 /responses、清单透传一致。
 	// 池化而非每次新建，避免一次性 uTLS transport 泄漏连接（issue #446）。
 	client := getCodexMaintenanceClient(account, proxyURL)
+	direct := source == codexSearchSourceDirect
+	if direct {
+		req = observeAuxiliaryHTTP(req)
+	}
 	started := time.Now()
 	resp, err := executeHTTPWithContinuousRetryKeepalive(reqCtx, func() (*http.Response, error) {
 		return client.Do(req)
 	})
-	if source == codexSearchSourceDirect {
-		recordMultiProxyDispatch(ctx, resp, err, nil)
-	}
 	if err != nil {
+		if direct {
+			recordMultiProxyDispatch(ctx, resp, err, nil)
+		}
 		return nil, fmt.Errorf("codex search request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	accepted := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+	if direct && accepted {
+		ProxyObservationLease(ctx).RecordAccepted()
+	}
 
 	body, err := readAllLimitedWithContinuousRetryKeepalive(reqCtx, resp.Body, codexAlphaSearchBodyLimit)
-	if source == codexSearchSourceDirect && resp.StatusCode == http.StatusOK {
-		if err != nil {
+	if direct {
+		switch {
+		case !accepted:
+			recordProxyHTTPError(ctx, resp.StatusCode, body)
+		case err != nil:
 			recordMultiProxyDispatch(ctx, nil, err, nil)
-		} else {
+		default:
 			recordMultiProxyStatus(ctx, resp.StatusCode)
 		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read codex search response: %w", err)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !accepted {
 		log.Printf("codex alpha search 上游返回 %d: %s", resp.StatusCode, truncateForLog(body, 512))
 	} else {
 		logCodexAlphaSearchSuccess(source, account.ID(), resp.StatusCode, time.Since(started), body)

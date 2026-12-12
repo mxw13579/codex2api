@@ -25,23 +25,52 @@ type httpConnStats struct {
 	logger   *log.Logger
 }
 
-func (s *httpConnStats) trace(req *http.Request, account *auth.Account) *http.Request {
+func (s *httpConnStats) trace(req *http.Request, account *auth.Account) (*http.Request, *auth.MultiProxyLease) {
 	if account == nil || account.ID() <= 0 || req.Method != http.MethodPost || req.URL == nil {
-		return req
+		return req, nil
 	}
 	// Resin 会在原始 Codex 路径前加上反代前缀。中转账号即使路径相同也不计入。
 	path := req.URL.Path
 	if !strings.HasSuffix(path, "/backend-api/codex/responses") && !strings.HasSuffix(path, "/backend-api/codex/responses/compact") {
-		return req
+		return req, nil
 	}
-	if account.IsRelayStyle() || isCodexDetectorRequest(req.Context()) {
-		return req
+	ctx := req.Context()
+	if account.IsRelayStyle() || isCodexDetectorRequest(ctx) {
+		return req, nil
 	}
 
 	accountID := account.ID()
+	lease := ProxyObservationLease(ctx)
+	if auth.IsCodexAuthorizationRecoveryProbe(ctx, account) {
+		lease = nil
+	}
+	return traceProxyWrites(req, lease, func(info httptrace.GotConnInfo) { s.record(accountID, info) }), lease
+}
+
+func observeAuxiliaryHTTP(req *http.Request) *http.Request {
+	lease := ProxyObservationLease(req.Context())
+	if lease == nil {
+		return req
+	}
+	return traceProxyWrites(req, lease, nil)
+}
+
+func traceProxyWrites(req *http.Request, lease *auth.MultiProxyLease, record func(httptrace.GotConnInfo)) *http.Request {
 	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		s.record(accountID, info)
+		if record != nil {
+			record(info)
+		}
+		if lease != nil {
+			lease.RecordHTTPConnection(info.Reused)
+		}
 	}}
+	if lease != nil {
+		trace.WroteRequest = func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				lease.RecordSend(false, false)
+			}
+		}
+	}
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 }
 

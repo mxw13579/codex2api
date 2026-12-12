@@ -165,10 +165,13 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string, diagnosticBody ...[]byte) (*http.Response, error) {
 	requestID := cookieLogRequestID(req.Context()) // freeze before a later turn can reset the shared trace
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
-	req = codexHTTPConnStats.trace(req, account)
+	req, lease := codexHTTPConnStats.trace(req, account)
 	reqStart := time.Now()
 	resp, err := client.Do(req)
 	reqDuration := time.Since(reqStart)
+	if lease != nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		lease.RecordAccepted()
+	}
 	record(resp)
 	sentRequest := req
 	if resp != nil && resp.Request != nil {

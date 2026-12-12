@@ -31,6 +31,23 @@ func TestMultiProxyMonitorConnectionStates(t *testing.T) {
 		exits[1].WSDialing != 1 || exits[1].WSBusy != 0 || exits[1].WSIdle != 0 {
 		t.Fatal("incorrect per-account connection states")
 	}
+
+	attach(1, "")
+	attach(1, second).SetState(StateDisconnected)
+	aggregate := []auth.MultiProxyExitSnapshot{{Available: true}}
+	m.FillProxyConnections(1, aggregate)
+	if aggregate[0].WSBusy != 1 || aggregate[0].WSIdle != 2 || aggregate[0].WSDialing != 1 {
+		t.Fatal("single exit must include all live routes and pending dials for this account")
+	}
+	for _, entries := range [][]auth.MultiProxyExitSnapshot{
+		{{}},
+		{{Available: true}, {RouteURL: second}},
+	} {
+		m.FillProxyConnections(1, entries)
+		if entries[0].WSBusy != 0 || entries[0].WSIdle != 0 || entries[0].WSDialing != 0 {
+			t.Fatal("unavailable or non-unique empty route collected connections")
+		}
+	}
 }
 
 func TestMultiProxyRetireWebsocketRoute(t *testing.T) {

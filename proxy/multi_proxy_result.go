@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/codex2api/auth"
 	"github.com/tidwall/gjson"
 )
 
@@ -19,7 +20,61 @@ type multiProxyResultRecorder interface {
 // before parsing a buffered body. A later retry gets a different lease.
 func multiProxyLease(ctx context.Context) multiProxyResultRecorder {
 	lease, _ := ctx.Value(multiProxyLeaseContextKey{}).(multiProxyResultRecorder)
+	if lease != nil {
+		return lease
+	}
+	fixed, _ := ctx.Value(singleProxyWorkerContextKey{}).(*auth.MultiProxyLease)
+	if fixed == nil {
+		return nil
+	}
+	return fixed
+}
+
+// ProxyObservationLease follows the exact attempt, including late transport
+// callbacks. Fixed-route holds keep their separate worker context key.
+func ProxyObservationLease(ctx context.Context) *auth.MultiProxyLease {
+	if fixed, _ := ctx.Value(singleProxyWorkerContextKey{}).(*auth.MultiProxyLease); fixed != nil {
+		return fixed
+	}
+	lease, _ := ctx.Value(multiProxyLeaseContextKey{}).(*auth.MultiProxyLease)
 	return lease
+}
+
+func markProxyRetry(ctx context.Context, retry bool) {
+	if retry {
+		ProxyObservationLease(ctx).SetRetry(true)
+	}
+}
+
+func recordProxyUsage(ctx context.Context, usage *UsageInfo) {
+	if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0) {
+		ProxyObservationLease(ctx).RecordUsage(usage.InputTokens, usage.OutputTokens, usage.CachedTokens)
+	}
+}
+
+func proxyOverloaded(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	for _, path := range []string{"response.error.code", "response.status_details.error.code", "error.code", "code"} {
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, path).String()), "server_is_overloaded") {
+			return true
+		}
+	}
+	return false
+}
+
+func recordProxyHTTPError(ctx context.Context, status int, body []byte) {
+	lease := multiProxyLease(ctx)
+	if lease == nil || (status >= 200 && status < 300) {
+		return
+	}
+	failure := ""
+	if proxyOverloaded(body) {
+		ProxyObservationLease(ctx).RecordOverloadStage(false, false)
+		failure = "overloaded"
+	}
+	recordMultiProxyResult(ctx, lease, status, failure)
 }
 
 func recordMultiProxyStatus(ctx context.Context, status int) {
@@ -47,7 +102,10 @@ func recordMultiProxyDispatch(ctx context.Context, resp *http.Response, err erro
 		return
 	}
 	if resp != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		recordMultiProxyResult(ctx, lease, resp.StatusCode, "")
+		// The existing error-body reader supplies the structured error code.
+		if resp.Body == nil || resp.Body == http.NoBody {
+			recordMultiProxyResult(ctx, lease, resp.StatusCode, "")
+		}
 		return
 	}
 	if err == nil {
@@ -120,6 +178,8 @@ func recordMultiProxyLiveCreate(ctx context.Context, lease multiProxyResultRecor
 	if result.created != nil {
 		// LiveCreate returns 200 only after reading the SDP and validating the call ID.
 		status = http.StatusOK
+	} else if proxyOverloaded(result.body) {
+		failure = "overloaded"
 	} else if result.err != nil && status == 0 {
 		status, failure = multiProxyRequestFailure(result.err)
 	}
@@ -127,6 +187,10 @@ func recordMultiProxyLiveCreate(ctx context.Context, lease multiProxyResultRecor
 }
 
 func recordMultiProxyStream(ctx context.Context, outcome streamOutcome) {
+	recordProxyStreamOutcome(ctx, outcome, false, false)
+}
+
+func recordProxyStreamOutcome(ctx context.Context, outcome streamOutcome, content, committed bool) {
 	if outcome.terminalLocal {
 		return
 	}
@@ -148,6 +212,9 @@ func recordMultiProxyStream(ctx context.Context, outcome streamOutcome) {
 	failure := ""
 	if outcome.logStatusCode == logStatusUpstreamStreamBreak {
 		failure = "transport"
+	} else if proxyOverloaded(outcome.failurePayload) || ProxyObservationLease(ctx).UpstreamOverloaded() {
+		ProxyObservationLease(ctx).RecordOverloadStage(content, committed)
+		failure = "overloaded"
 	} else if outcome.logStatusCode == http.StatusOK && isActualUpstreamStreamFailure(outcome, "") {
 		failure = "upstream"
 	}
