@@ -111,6 +111,56 @@ function mix(draining = [], removable = []) {
   return { detail, snapshot };
 }
 
+test("matching exits prefer configured and sampled countries before successful probes", () => {
+  const { detail, snapshot } = mix();
+  const proxies = detail.multi_proxy.proxies;
+  proxies[0].country_code = "JP";
+  proxies[1].country_code = "US";
+  for (const sample of snapshot.exits) sample.country_code = "CA";
+  delete snapshot.exits[3].country_code;
+  const ctx = buildProxyBindingContext({ proxies: [
+    { id: 31, url: "http://pool.example:80", test_status: "success", test_location: "英国" },
+    { id: 16, url: "http://pool.example:81", test_status: "success", test_location: "法国·巴黎" },
+    { id: 12, url: proxies[2].proxy_url, test_status: "success", test_location: "日本" },
+  ] });
+  snapshot.exits.reverse();
+  const rows = proxyMonitorRows(detail, ctx, snapshot);
+  assert.deepEqual(rows.map(row => row.country), ["JP", "US", "CA", "FR"]);
+  assert.equal(rowsFor([exit(0, { country_code: "GB" })])[0].country, "GB");
+});
+
+test("a stale snapshot cannot transfer country labels across reordered pool or manual exits", () => {
+  const { detail, snapshot } = mix();
+  const entries = detail.multi_proxy.proxies;
+  entries.forEach((entry, index) => {
+    entry.country_code = ["JP", "DE", "US", "FR"][index];
+    snapshot.exits[index].country_code = entry.country_code;
+  });
+  const ctx = buildProxyBindingContext({});
+  for (const order of [[3, 2, 1, 0], [1, 0, 3, 2]]) {
+    detail.multi_proxy.proxies = order.map(index => entries[index]);
+    const rows = proxyMonitorRows(detail, ctx, snapshot);
+    assert.deepEqual(rows.map(row => row.country), ["", "", "", ""]);
+  }
+});
+
+test("shared endpoints display only the sampled country without borrowing credentials or a pool ID", () => {
+  const proxies = [
+    { proxy_url: "http://first@shared.invalid:8080" },
+    { proxy_url: "http://second@shared.invalid:8080", country_code: "GB" },
+  ];
+  const exits = [
+    exit(0, { endpoint: "shared.invalid:8080", country_code: "GB" }),
+    exit(1, { endpoint: "shared.invalid:8080" }),
+  ];
+  const ctx = buildProxyBindingContext({ proxies: [
+    { id: 55, url: proxies[0].proxy_url, test_status: "success", test_ip: "192.0.2.1", test_location: "美国" },
+  ] });
+  const rows = proxyMonitorRows({ multi_proxy: { enabled: true, proxies } }, ctx, { exits });
+  assert.deepEqual(rows.map(row => row.country), ["GB", ""]);
+  assert.doesNotMatch(JSON.stringify(rows), /first|second|displayId|192\.0\.2/);
+});
+
 test("drain and cancel replace the full set of configuration positions, including manual exits", () => {
   const { detail, snapshot } = mix([1, 3]);
   snapshot.exits.reverse();

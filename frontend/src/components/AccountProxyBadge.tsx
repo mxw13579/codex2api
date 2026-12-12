@@ -2,18 +2,21 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle, Globe, Plus } from "lucide-react";
 
 import {
-  formatProxyCountry,
   formatProxyDisplayURL,
   formatProxyEndpoint,
   formatProxyEgressSummary,
   formatProxyShortName,
+  proxyCountryCode,
+  proxyExitInfo,
   proxyIsUsable,
   resolveAccountProxyBinding,
   type AccountProxyBindingKind,
   type ProxyBindingAccount,
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
+import { countryName } from "../lib/proxyCountry.ts";
 import { cn } from "@/lib/utils";
+import ProxyCountryFlag from "./ProxyCountryFlag";
 
 // 账号列表里的代理徽章：一眼看出这个号在走谁的出口，以及它是不是已经没有出口了。
 // 判定全在 lib/accountProxyBinding，本组件只负责配色与文案。
@@ -49,31 +52,32 @@ export default function AccountProxyBadge({
   onClick,
   className,
 }: AccountProxyBadgeProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const binding = resolveAccountProxyBinding(account, ctx);
   const shortName = formatProxyShortName(binding.proxy, binding.url);
-  const egress = formatProxyEgressSummary(binding.proxy);
+  const single = binding.kind === "bound" || binding.kind === "bound_custom" || binding.kind === "bound_unusable";
+  const code = single ? proxyCountryCode(account?.proxy_country_code, binding.proxy) : "";
+  const countryLabel = (value: string) => countryName(value, i18n.language) || t("accounts.multiProxyUnknownCountry");
   const latency = binding.proxy?.test_latency_ms ?? 0;
   // 提示里的 URL 一律打掉账密：列表 hover 不是"我要看凭据"的动作。
   const safeURL = formatProxyDisplayURL(binding.url);
 
   let text: string;
-  let countrySummary = "";
+  const exitCodes: string[] = [];
   let tip: string;
   switch (binding.kind) {
     case "multi": {
       const proxies = account?.multi_proxy?.proxies ?? [];
       text = `${t("accounts.multiProxyLabel")} · ${proxies.length}`;
       const effective = ctx.resinEnabled ? 0 : account?.base_concurrency_effective;
-      const countries = new Map<string, number>();
-      const unknown = t("accounts.multiProxyUnknownCountry");
       const lines = [];
       if (ctx.resinEnabled) lines.push(t("accounts.multiProxyResin"));
       if (effective !== undefined) lines.push(t("accounts.multiProxyEffective", { total: effective }));
-      for (const { proxy_id, proxy_url, concurrency } of proxies) {
-        const proxy = proxy_id === undefined ? ctx.managed.get(proxy_url ?? "") : ctx.byId.get(proxy_id);
-        const country = formatProxyCountry(proxy) || unknown;
-        countries.set(country, (countries.get(country) ?? 0) + 1);
+      for (const entry of proxies) {
+        const { proxy_id, proxy_url, concurrency } = entry;
+        const { proxy, countryCode } = proxyExitInfo(entry, ctx);
+        const country = countryLabel(countryCode);
+        exitCodes.push(countryCode);
         const name = proxy ? formatProxyShortName(proxy, proxy.url) : "";
         const ip = proxy?.test_status === "success" ? proxy.test_ip?.trim() : "";
         const unavailable = proxy_id !== undefined && (!proxy || !proxyIsUsable(proxy));
@@ -85,9 +89,6 @@ export default function AccountProxyBadge({
           unavailable && t("accounts.multiProxyUnavailable"),
         ].filter(Boolean).join(" · "));
       }
-      const labels = Array.from(countries, ([name, count]) => count > 1 ? `${name} ×${count}` : name);
-      countrySummary = labels.slice(0, 3).join(" / ");
-      if (labels.length > 3) countrySummary += ` +${labels.length - 3}`;
       tip = lines.join("\n");
       break;
     }
@@ -102,9 +103,7 @@ export default function AccountProxyBadge({
         binding.proxy?.test_status === "success" && latency > 0
           ? `${shortName} · ${latency}ms`
           : shortName;
-      tip = [t("accounts.proxyTipBound", { url: safeURL }), egress]
-        .filter(Boolean)
-        .join("\n");
+      tip = t("accounts.proxyTipBound", { url: safeURL });
       break;
     case "bound_custom":
       text = shortName;
@@ -139,6 +138,10 @@ export default function AccountProxyBadge({
       break;
   }
 
+  if (single) {
+    const name = countryLabel(code);
+    tip += `\n${formatProxyEgressSummary(binding.proxy, name) || name}`;
+  }
   const title = onClick ? `${tip}\n${t("accounts.proxyTipEdit")}` : tip;
   const Icon =
     !binding.usable
@@ -155,15 +158,23 @@ export default function AccountProxyBadge({
         TONE[binding.usable ? binding.kind : "bound_unusable"],
       )}
     >
-      <Icon className="size-2.5 shrink-0" />
+      {(!single || !binding.usable) && <Icon className="size-2.5 shrink-0" />}
+      {single && <ProxyCountryFlag code={code} className={code ? "w-3.5" : "size-3"} />}
       <span className="truncate">{text}</span>
     </span>
   );
 
-  const body = countrySummary ? (
+  const body = exitCodes.length ? (
     <span className="inline-flex min-w-0 max-w-full flex-col items-start gap-1">
       {badge}
-      <span className="max-w-full truncate text-[11px] font-medium text-muted-foreground">{countrySummary}</span>
+      <span className="inline-flex max-w-full items-center gap-1 text-[10px] text-muted-foreground">
+        {exitCodes.slice(0, 4).map((value, index) => (
+          <span key={index} className="inline-flex" title={countryLabel(value)}>
+            <ProxyCountryFlag code={value} className={value ? "w-3.5" : "size-3"} />
+          </span>
+        ))}
+        {exitCodes.length > 4 && `+${exitCodes.length - 4}`}
+      </span>
     </span>
   ) : badge;
 

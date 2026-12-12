@@ -10,6 +10,7 @@
 //      两边必须恒等；任何"聪明"的归一化都会造出假的失配。
 
 import type { AccountMultiProxy } from "../types";
+import { resolveCountryCode } from "./proxyCountry.ts";
 
 export type AccountProxyBindingKind =
   | "multi"
@@ -53,6 +54,7 @@ export interface ProxyBindingAccount {
   base_concurrency_effective?: number;
   multi_proxy?: AccountMultiProxy;
   proxy_url?: string | null;
+  proxy_country_code?: string;
   group_ids?: number[] | null;
 }
 
@@ -209,20 +211,20 @@ export function resolveAccountProxyBinding(
   return { ...base, kind: "direct" };
 }
 
-/** 徽章里显示的短名：优先代理备注，其次 host:port，最后原样 URL。 */
+/** 徽章里显示的短名：优先代理备注，其次 host:port。 */
 export function formatProxyShortName(
   proxy: ProxyBindingProxy | null,
   url: string,
 ): string {
   const label = trimValue(proxy?.label);
-  if (label) return label;
+  if (label && !label.includes("://") && !label.includes("@")) return label;
   const target = trimValue(url) || trimValue(proxy?.url);
   if (!target) return "";
   try {
     const parsed = new URL(target);
-    return parsed.host || target;
+    return parsed.host || "***";
   } catch {
-    return target;
+    return /[@:/?#]/.test(target) ? "***" : target;
   }
 }
 
@@ -236,10 +238,11 @@ export function formatProxyDisplayURL(url: string): string {
   if (!target) return "";
   try {
     const parsed = new URL(target);
-    if (!parsed.username && !parsed.password) return target;
-    return `${parsed.protocol}//***:***@${parsed.host}`;
+    if (!parsed.host) return "***";
+    const mask = parsed.username || parsed.password ? "***:***@" : "";
+    return `${parsed.protocol}//${mask}${parsed.host}`;
   } catch {
-    return target;
+    return /[@:/?#]/.test(target) ? "***" : target;
   }
 }
 
@@ -258,15 +261,34 @@ export function formatProxyCountry(proxy: ProxyBindingProxy | null | undefined):
   return trimValue(proxy.test_location?.split("·", 1)[0]);
 }
 
+export function proxyCountryCode(code: string | undefined, proxy?: ProxyBindingProxy | null): string {
+  return resolveCountryCode(code) || resolveCountryCode(formatProxyCountry(proxy));
+}
+
+export function proxyExitInfo(entry: AccountMultiProxy["proxies"][number], ctx?: ProxyBindingContext) {
+  const proxy = entry.proxy_id === undefined
+    ? ctx?.managed.get(trimValue(entry.proxy_url))
+    : ctx?.byId.get(entry.proxy_id);
+  return { proxy, countryCode: proxyCountryCode(entry.country_code, proxy) };
+}
+
 /** 代理池条目的出口信息摘要（IP / 地区 / 延迟），未测过则为空串。 */
 export function formatProxyEgressSummary(
   proxy: ProxyBindingProxy | null,
+  countryLabel?: string,
 ): string {
   if (!proxy || proxy.test_status !== "success") return "";
   const latency = proxy.test_latency_ms ?? 0;
+  let location = trimValue(proxy.test_location);
+  if (countryLabel) {
+    const [country, ...regions] = location.split("·");
+    location = resolveCountryCode(country) === resolveCountryCode(countryLabel)
+      ? [countryLabel, ...regions].join("·")
+      : countryLabel;
+  }
   return [
     trimValue(proxy.test_ip),
-    trimValue(proxy.test_location),
+    location,
     latency > 0 ? `${latency}ms` : "",
   ]
     .filter(Boolean)

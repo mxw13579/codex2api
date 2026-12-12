@@ -8,6 +8,7 @@ import {
   inheritedBaseConcurrency,
   newMultiProxyDraft,
   pastedProxyRows,
+  resetFixedCountryOnChange,
   resolveMultiProxy,
   schedulerConcurrencyFields,
 } from "./accountMultiProxy.ts";
@@ -63,6 +64,95 @@ test("multiline and spreadsheet paste create URL-only exits without a proxy pool
   assert.equal(resolveMultiProxy(draft, true).total, null);
 });
 
+test("single country is optional on add and an explicit clear on edit", () => {
+  const draft = newMultiProxyDraft();
+  draft.countryCode = "新加坡";
+  assert.deepEqual(resolveMultiProxy(draft).fields, { proxy_country_code: "SG" });
+  draft.countryCode = "";
+  assert.deepEqual(resolveMultiProxy(draft).fields, {});
+
+  const form = formStateFromAccount({ ...account, proxy_country_code: "jp" });
+  assert.equal(resetFixedCountryOnChange(form.multiProxy, account.proxy_url).countryCode, "JP");
+  const replacement = "http://changed.invalid";
+  const changed = resetFixedCountryOnChange(form.multiProxy, replacement);
+  assert.equal(changed.countryCode, "");
+  assert.equal(schedulerConcurrencyFields({ ...changed, countryCode: "JP" }, 4, replacement).proxy_country_code, "JP");
+  assert.equal(form.multiProxy.countryCode, "JP");
+  assert.deepEqual(resolveMultiProxy(form.multiProxy).fields, {});
+  form.multiProxy.countryCode = "";
+  assert.deepEqual(resolveMultiProxy(form.multiProxy).fields, { proxy_country_code: "" });
+  const { payload } = buildQuickConfigSavePayload(form, true);
+  assert.equal(payload.proxy_country_code, "");
+  assert.equal("proxy_url" in payload, false);
+  assert.equal("base_concurrency_override" in payload, false);
+  form.multiProxy.countryCode = "GB";
+  assert.deepEqual(schedulerConcurrencyFields(form.multiProxy, 4, account.proxy_url), { proxy_country_code: "GB" });
+  assert.deepEqual(schedulerConcurrencyFields(form.multiProxy, 3, ""), {
+    proxy_country_code: "GB", proxy_url: null, base_concurrency_override: 3,
+  });
+});
+
+test("spreadsheet countries normalize independently and stay local to each exit", () => {
+  const manual = pastedProxyRows("a\t2\t 美国 \r\nb\t\tJapan\nc\t3\tgb\nd\t1\tunknown\ne\t1\t", "4");
+  const draft = {
+    ...newMultiProxyDraft(), enabled: true, countryCode: "HK", manual,
+    values: new Map([[7, "2"]]), countries: new Map([[7, "CA"]]),
+  };
+  assert.deepEqual(resolveMultiProxy(draft).fields, {
+    multi_proxy: { enabled: true, proxies: [
+      { proxy_id: 7, concurrency: 2, country_code: "CA" },
+      { proxy_url: "a", concurrency: 2, country_code: "US" },
+      { proxy_url: "b", concurrency: 1, country_code: "JP" },
+      { proxy_url: "c", concurrency: 3, country_code: "GB" },
+      { proxy_url: "d", concurrency: 1 },
+      { proxy_url: "e", concurrency: 1 },
+    ] },
+  });
+  draft.enabled = false;
+  assert.deepEqual(resolveMultiProxy(draft).fields, { proxy_country_code: "HK" });
+  const original = { url: "first", concurrency: "3", countryCode: "DE" };
+  assert.deepEqual(pastedProxyRows("other\t2", "3", original), [{ url: "other", concurrency: "2" }]);
+  assert.deepEqual(pastedProxyRows("first\nsecond", "3", original), [
+    { url: "first", concurrency: "3", countryCode: "DE" },
+    { url: "second", concurrency: "1" },
+  ]);
+  assert.deepEqual(pastedProxyRows("first\t2\t", "3", original), [{ url: "first", concurrency: "2" }]);
+});
+
+test("country-only edits preserve mixed exit order, IDs, addresses and effective capacity", () => {
+  const proxies = [
+    { proxy_url: "first", concurrency: 1, country_code: "US" },
+    { proxy_id: 9, concurrency: 2, country_code: "GB" },
+    { proxy_url: "second", concurrency: 3 },
+    { proxy_id: 7, concurrency: 4 },
+  ];
+  const form = formStateFromAccount({
+    ...account, proxy_country_code: "SG", base_concurrency_effective: 8,
+    multi_proxy: { enabled: true, proxies },
+  });
+  const draft = form.multiProxy;
+  assert.equal(draft.manual[0].countryCode, "US");
+  assert.equal(draft.countries.get(9), "GB");
+  assert.deepEqual(resolveMultiProxy(draft).fields, {});
+  draft.values = new Map([[7, "4"], [9, "2"]]);
+  draft.countries = new Map([[7, "JP"], [9, ""]]);
+  const resolved = resolveMultiProxy(draft);
+  assert.equal(effectiveMultiProxyConcurrency(draft, resolved, new Map(), false), 8);
+  assert.deepEqual(resolved.fields.multi_proxy.proxies, [
+    proxies[0], { proxy_id: 9, concurrency: 2, country_code: "" }, proxies[2], { ...proxies[3], country_code: "JP" },
+  ]);
+  assert.equal(resolveMultiProxy(draft, true).total, null);
+  draft.countries = new Map([[9, "GB"]]);
+  draft.manual = [{ ...draft.manual[0], countryCode: "" }, { ...draft.manual[1], countryCode: "HK" }];
+  const { payload } = buildQuickConfigSavePayload(form, true);
+  assert.deepEqual(payload.multi_proxy.proxies, [
+    { proxy_url: "first", concurrency: 1, country_code: "" }, proxies[1], { ...proxies[2], country_code: "HK" }, proxies[3],
+  ]);
+  assert.equal("proxy_country_code" in payload, false);
+  assert.equal("proxy_url" in payload, false);
+  assert.equal("base_concurrency_override" in payload, false);
+});
+
 test("blank default rows are optional but each filled exit needs a positive safe integer", () => {
   const blank = { url: "  ", concurrency: "1" };
   const draft = { ...newMultiProxyDraft(), enabled: true, manual: [blank] };
@@ -74,6 +164,8 @@ test("blank default rows are optional but each filled exit needs a positive safe
     assert.equal(resolveMultiProxy(draft).total, null);
   }
   draft.manual = [{ ...blank, concurrency: "3" }];
+  assert.equal(resolveMultiProxy(draft).total, null);
+  draft.manual = [{ ...blank, countryCode: "US" }];
   assert.equal(resolveMultiProxy(draft).total, null);
 });
 
@@ -138,6 +230,7 @@ test("legacy and disabled accounts retain the manual payload, including explicit
   const legacy = buildQuickConfigSavePayload(formStateFromAccount(account), true);
   assert.equal(legacy.ok, true);
   assert.equal("multi_proxy" in legacy.payload, false);
+  assert.equal("proxy_country_code" in legacy.payload, false);
   assert.equal(legacy.payload.base_concurrency_override, 4);
   assert.equal(legacy.payload.proxy_url, account.proxy_url);
   const form = formStateFromAccount({ ...account, multi_proxy: { ...config, enabled: false } });

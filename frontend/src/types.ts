@@ -469,6 +469,7 @@ export interface ProxyMonitorExit {
   index: number
   draining?: boolean
   proxy_id?: number
+  country_code?: string
   endpoint: string
   available: boolean
   concurrency: number
@@ -500,7 +501,7 @@ export interface ProxyMonitorSnapshot {
 
 export interface AccountMultiProxy {
   enabled: boolean
-  proxies: Array<{ proxy_id?: number; proxy_url?: string; concurrency: number }>
+  proxies: Array<{ proxy_id?: number; proxy_url?: string; concurrency: number; country_code?: string }>
 }
 
 export interface AccountEgressRuntime {
@@ -515,6 +516,7 @@ export interface AccountEgressRuntime {
 }
 
 export interface AccountRow {
+  proxy_country_code?: string
   multi_proxy?: AccountMultiProxy
   egress_runtime?: AccountEgressRuntime
   codex_last_refresh_at?: string
@@ -1194,6 +1196,7 @@ export interface RecycleBinAccountRow {
 export type RecycleBinAccountsResponse = ApiListResponse<'accounts', RecycleBinAccountRow>
 
 export interface AddAccountRequest {
+  proxy_country_code?: string
   multi_proxy?: AccountMultiProxy
   name?: string
   refresh_token?: string
@@ -1207,6 +1210,7 @@ export interface AddAccountRequest {
 }
 
 export interface AddATAccountRequest {
+  proxy_country_code?: string
   multi_proxy?: AccountMultiProxy
   name?: string
   access_token: string
@@ -1767,6 +1771,7 @@ export interface GrokBatchImportResponse {
 }
 
 export interface UpdateAccountSchedulerRequest {
+  proxy_country_code?: string
   expected_revision?: string
   draining_indexes?: number[]
   multi_proxy?: AccountMultiProxy

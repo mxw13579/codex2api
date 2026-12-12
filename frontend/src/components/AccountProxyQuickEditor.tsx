@@ -8,6 +8,7 @@ import { useToast } from "../hooks/useToast";
 import { getErrorMessage } from "../utils/error";
 import {
   accountMultiProxyDraft,
+  resetFixedCountryOnChange,
   resolveMultiProxy,
   type MultiProxyDraft,
   type MultiProxySource,
@@ -76,11 +77,16 @@ export default function AccountProxyQuickEditor({
     setMultiProxy(allowMultiProxy && account ? accountMultiProxyDraft(account) : undefined);
   }
 
+  const changeAddress = (url: string) => {
+    setValue(url);
+    setMultiProxy(draft => resetFixedCountryOnChange(draft, url));
+  };
   const busy = saving || testing;
   const trimmed = value.trim();
   const boundURL = (account?.proxy_url ?? "").trim();
-  const { fields, total } = resolveMultiProxy(multiProxy, ctx.resinEnabled);
-  const dirty = Boolean(fields.multi_proxy) || (!multiProxy?.enabled && trimmed !== boundURL);
+  const { fields, total } = resolveMultiProxy(multiProxy, ctx.resinEnabled, trimmed);
+  const configChanged = Boolean(fields.multi_proxy) || fields.proxy_country_code !== undefined;
+  const dirty = configChanged || (!multiProxy?.enabled && trimmed !== boundURL);
 
   const handleTest = async () => {
     if (!trimmed || testing) return;
@@ -124,7 +130,7 @@ export default function AccountProxyQuickEditor({
     if (!account || busy || total === null) return;
     // 切换多代理时只提交变更，保留原维护代理和手动并发（精简列表可能未返回这些值）。
     const changeURL = !multiProxy?.enabled && nextURL !== boundURL;
-    if (!changeURL && !fields.multi_proxy) return;
+    if (!changeURL && !configChanged) return;
     if (changeURL && nextURL && !isValidProxyInput(nextURL)) {
       showToast(t("accounts.proxyQuickInvalid"), "error");
       return;
@@ -134,6 +140,7 @@ export default function AccountProxyQuickEditor({
       await api.updateAccountScheduler(account.id, {
         ...fields,
         ...(changeURL ? { proxy_url: nextURL } : {}),
+        ...(changeURL && !nextURL && multiProxy ? { proxy_country_code: "" } : {}),
       });
       showToast(
         changeURL && !nextURL
@@ -224,7 +231,7 @@ export default function AccountProxyQuickEditor({
               value={value}
               disabled={busy}
               onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                setValue(event.target.value)
+                changeAddress(event.target.value)
               }
             />
             <Button
@@ -242,7 +249,7 @@ export default function AccountProxyQuickEditor({
             className="w-full"
             proxies={proxies}
             disabled={busy}
-            onSelect={setValue}
+            onSelect={changeAddress}
           />
         </div>
       </div>

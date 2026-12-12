@@ -9,6 +9,8 @@ import {
   formatProxyEgressSummary,
   formatProxyShortName,
   isManagedProxyUnavailable,
+  proxyCountryCode,
+  proxyExitInfo,
   proxyIsUsable,
   resolveAccountProxyBinding,
 } from "./accountProxyBinding.ts";
@@ -67,6 +69,25 @@ test("exit countries come from successful probes and preserve missing country fi
   assert.equal(formatProxyCountry(undefined), "");
 });
 
+test("single and multi-exit countries prefer manual codes over successful probe countries", () => {
+  const ctx = ctxWith();
+  assert.equal(proxyCountryCode("CA", healthy), "CA");
+  assert.equal(proxyCountryCode(undefined, healthy), "HK");
+  assert.equal(proxyCountryCode("", { ...healthy, test_location: "United Kingdom·England·London" }), "GB");
+  assert.equal(proxyCountryCode(undefined, { ...healthy, test_location: "·大阪府·大阪" }), "");
+  assert.equal(proxyCountryCode(undefined, { ...healthy, test_status: "error" }), "");
+  assert.equal(proxyCountryCode("JP", failed), "JP");
+  for (const entry of [{ proxy_id: healthy.id }, { proxy_url: ` ${healthy.url} ` }]) {
+    assert.equal(proxyExitInfo(entry, ctx).countryCode, "HK");
+    assert.equal(proxyExitInfo({ ...entry, country_code: "US" }, ctx).countryCode, "US");
+  }
+  assert.equal(proxyExitInfo({ proxy_url: "http://other.invalid", country_code: "JP" }).countryCode, "JP");
+  assert.equal(proxyExitInfo({ proxy_id: 999 }, ctx).countryCode, "");
+  const located = { ...healthy, test_location: "美国·加州" };
+  assert.equal(formatProxyEgressSummary(located, "Canada"), "1.2.3.4 · Canada · 82ms");
+  assert.equal(formatProxyEgressSummary(located, "United States"), "1.2.3.4 · United States·加州 · 82ms");
+});
+
 test("manual exits work with an empty pool and hide credentials from display", () => {
   const proxy_url = "socks5://fixture:synthetic@exit.invalid:1080";
   const account = { multi_proxy: { enabled: true, proxies: [{ proxy_url, concurrency: 2 }] } };
@@ -75,6 +96,11 @@ test("manual exits work with an empty pool and hide credentials from display", (
   assert.equal(resolveAccountProxyBinding({ ...account, base_concurrency_effective: 0 }, ctx).usable, false);
   assert.equal(formatProxyEndpoint(proxy_url), "socks5://exit.invalid:1080");
   assert.equal(formatProxyEndpoint("invalid-address"), "***");
+  assert.equal(formatProxyShortName({ label: proxy_url, url: proxy_url }, proxy_url), "exit.invalid:1080");
+  assert.equal(formatProxyDisplayURL("http://exit.invalid/path?token=synthetic"), "http://exit.invalid");
+  for (const format of [formatProxyDisplayURL, formatProxyShortName.bind(null, null)]) {
+    assert.equal(format("http://fixture:synthetic@"), "***");
+  }
 });
 
 test("explicit multi-proxy bindings use only their available IDs even with pool routing off", () => {

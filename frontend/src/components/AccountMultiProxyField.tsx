@@ -11,10 +11,13 @@ import {
   type MultiProxyDraft,
 } from "../lib/accountMultiProxy";
 import { formatProxyCountry, formatProxyShortName, proxyIsUsable } from "../lib/accountProxyBinding";
+import { countryName } from "../lib/proxyCountry";
+import ProxyCountrySelect from "./ProxyCountrySelect";
 import { Input } from "./ui/input";
 
 const PAGE_SIZE = 50;
-const emptyRow = { url: "", concurrency: "1" };
+const emptyRow = { url: "", concurrency: "1", countryCode: "" };
+const rowGrid = "grid grid-cols-[minmax(0,1fr)_5rem_2rem] gap-2 @sm:grid-cols-[minmax(0,1fr)_5.5rem_6.5rem_2rem]";
 
 function proxyDetails(proxy: ProxyRow | undefined, unknownCountry: string) {
   const shortName = proxy ? formatProxyShortName(proxy, proxy.url) : "";
@@ -48,7 +51,7 @@ export default function AccountMultiProxyField({
   value,
   onChange,
 }: AccountMultiProxyFieldProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const unknownCountry = t("accounts.multiProxyUnknownCountry");
@@ -105,7 +108,7 @@ export default function AccountMultiProxyField({
   }
 
   return (
-    <div className="space-y-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+    <div className="@container min-w-0 space-y-2 rounded-xl border border-border/70 bg-muted/20 p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-sm font-semibold">{t("accounts.proxyMode")}</span>
         <div role="group" aria-label={t("accounts.proxyMode")} className="flex rounded-lg bg-muted p-1 text-xs font-medium">
@@ -128,6 +131,17 @@ export default function AccountMultiProxyField({
           </button>
         </div>
       </div>
+      {!value.enabled && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-muted-foreground">{t("accounts.proxyCountryOptional")}</span>
+          <ProxyCountrySelect
+            className="h-8 w-26"
+            label={t("accounts.proxyCountry")}
+            value={value.countryCode ?? ""}
+            onChange={(countryCode) => onChange({ ...value, countryCode })}
+          />
+        </div>
+      )}
       {(value.enabled || resinEnabled) && (
         <p className="text-xs text-muted-foreground">
           {t(resinEnabled ? "accounts.multiProxyResin" : "accounts.multiProxyHint")}
@@ -135,13 +149,14 @@ export default function AccountMultiProxyField({
       )}
       {value.enabled && (
         <fieldset disabled={resinEnabled} className="min-w-0 space-y-1.5 text-xs">
-          <div className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] gap-2 font-medium">
+          <div className={`${rowGrid} font-medium`}>
             <span>{t("accounts.multiProxyAddress")}</span>
             <span>{t("accounts.concurrency")}</span>
+            <span className="hidden @sm:block">{t("accounts.proxyCountry")}</span>
           </div>
           <div className="max-h-56 space-y-1.5 overflow-y-auto">
             {rows.map((row, index) => (
-              <div key={index} className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] items-center gap-2">
+              <div key={index} className={`${rowGrid} items-center`}>
                 <Input
                   className="h-8"
                   autoComplete="off"
@@ -149,14 +164,19 @@ export default function AccountMultiProxyField({
                   spellCheck={false}
                   placeholder={t("accounts.multiProxyAddress")}
                   aria-label={`${t("accounts.multiProxyAddress")} ${index + 1}`}
-                  aria-invalid={!row.url.trim() && row.concurrency !== "1"}
+                  aria-invalid={!row.url.trim() && (row.concurrency !== "1" || !!row.countryCode)}
                   value={row.url}
-                  onChange={(event) => replaceRow(index, [{ ...row, url: event.target.value }])}
+                  onChange={(event) => {
+                    const url = event.target.value;
+                    const changed = row.url.trim() !== url.trim() && value.initialManual?.some(initial =>
+                      initial.url === row.url.trim() && initial.countryCode === row.countryCode);
+                    replaceRow(index, [{ ...row, url, countryCode: changed ? "" : row.countryCode }]);
+                  }}
                   onPaste={(event) => {
                     const text = event.clipboardData.getData("text/plain");
                     if (!/[\r\n\t]/.test(text)) return;
                     event.preventDefault();
-                    const pasted = pastedProxyRows(text, row.concurrency);
+                    const pasted = pastedProxyRows(text, row.concurrency, row);
                     if (pasted.length) replaceRow(index, pasted);
                   }}
                 />
@@ -168,11 +188,21 @@ export default function AccountMultiProxyField({
                   value={row.concurrency}
                   onChange={(event) => replaceRow(index, [{ ...row, concurrency: event.target.value }])}
                 />
+                <div className="col-span-full row-start-2 flex flex-wrap items-center justify-between gap-1 @sm:col-span-1 @sm:row-auto">
+                  <span className="text-muted-foreground @sm:hidden">{t("accounts.proxyCountryOptional")}</span>
+                  <ProxyCountrySelect
+                    className="h-8 w-26"
+                    label={`${t("accounts.proxyCountry")} ${index + 1}`}
+                    value={row.countryCode ?? ""}
+                    disabled={resinEnabled}
+                    onChange={(countryCode) => replaceRow(index, [{ ...row, countryCode }])}
+                  />
+                </div>
                 <button
                   type="button"
                   className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-40"
                   aria-label={`${t("accounts.multiProxyRemove")} ${index + 1}`}
-                  disabled={rows.length === 1 && !row.url && row.concurrency === "1"}
+                  disabled={rows.length === 1 && !row.url && row.concurrency === "1" && !row.countryCode}
                   onClick={() => replaceRow(index, [])}
                 >
                   <X className="size-4" />
@@ -219,6 +249,7 @@ export default function AccountMultiProxyField({
               const proxy = available.get(id);
               const { name, country, ip } = proxyDetails(proxy ?? unavailableRows.get(id), unknownCountry);
               const input = value.values.get(id);
+              const selectedCountry = input !== undefined ? value.countries?.get(id) ?? "" : "";
               return (
                 <div key={id} className="flex min-h-10 flex-wrap items-center gap-2 py-1">
                   <label className="flex min-w-0 flex-[1_1_12rem] cursor-pointer items-center gap-2 text-xs">
@@ -235,23 +266,36 @@ export default function AccountMultiProxyField({
                       </span>
                       {!proxy && <span className="block text-destructive">{t("accounts.multiProxyUnavailable")}</span>}
                       <span className="block text-muted-foreground [overflow-wrap:anywhere]">
-                        {country}{ip && ` · ${ip}`}
+                        {countryName(selectedCountry, i18n.language) || country}{ip && ` · ${ip}`}
                       </span>
                     </span>
                   </label>
                   {input !== undefined && (
-                    <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-                      {t("accounts.concurrency")}
-                      <Input
-                        className="h-8 w-20 text-foreground"
-                        inputMode="numeric"
-                        aria-label={`#${id} ${t("accounts.concurrency")}`}
-                        disabled={!proxy}
-                        aria-invalid={!validProxyConcurrency(input)}
-                        value={input}
-                        onChange={(event) => update(id, event.target.value)}
+                    <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                        {t("accounts.concurrency")}
+                        <Input
+                          className="h-8 w-20 text-foreground"
+                          inputMode="numeric"
+                          aria-label={`#${id} ${t("accounts.concurrency")}`}
+                          disabled={!proxy}
+                          aria-invalid={!validProxyConcurrency(input)}
+                          value={input}
+                          onChange={(event) => update(id, event.target.value)}
+                        />
+                      </label>
+                      <ProxyCountrySelect
+                        className="h-8 w-26"
+                        label={`#${id} ${t("accounts.proxyCountry")}`}
+                        value={selectedCountry}
+                        disabled={resinEnabled}
+                        onChange={(code) => {
+                          const countries = new Map(value.countries);
+                          countries.set(id, code);
+                          onChange({ ...value, countries });
+                        }}
                       />
-                    </label>
+                    </div>
                   )}
                 </div>
               );

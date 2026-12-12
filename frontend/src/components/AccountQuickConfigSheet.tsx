@@ -16,7 +16,7 @@ import type {
 } from "../types";
 import { api, type ProxyRow } from "../api";
 import AccountMultiProxyField from "./AccountMultiProxyField";
-import { inheritedBaseConcurrency } from "../lib/accountMultiProxy";
+import { inheritedBaseConcurrency, resetFixedCountryOnChange } from "../lib/accountMultiProxy";
 import { useToast } from "../hooks/useToast";
 import { getErrorMessage } from "../utils/error";
 import {
@@ -466,7 +466,10 @@ export default function AccountQuickConfigSheet({
                 <Input
                   value={form.proxyUrl}
                   onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                    patchForm({ proxyUrl: e.target.value })
+                    patchForm({
+                      proxyUrl: e.target.value,
+                      multiProxy: resetFixedCountryOnChange(form.multiProxy, e.target.value),
+                    })
                   }
                   placeholder="http://user:pass@host:port"
                 />

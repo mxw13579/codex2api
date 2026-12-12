@@ -1,9 +1,11 @@
 import type { AccountImportCounts, AccountMultiProxy, AccountRow } from "../types";
 import { proxyIsUsable, type ProxyBindingProxy } from "./accountProxyBinding.ts";
+import { resolveCountryCode } from "./proxyCountry.ts";
 
 export type MultiProxySource = Pick<
   AccountRow,
   | "multi_proxy"
+  | "proxy_country_code"
   | "base_concurrency_override"
   | "base_concurrency_effective"
   | "openai_responses_api"
@@ -18,17 +20,27 @@ export type MultiProxySource = Pick<
 interface ManualProxyRow {
   url: string;
   concurrency: string;
+  countryCode?: string;
+}
+
+interface InitialPoolEntry {
+  concurrency: string;
+  countryCode: string;
+  manualBefore: number;
 }
 
 export interface MultiProxyDraft {
   enabled: boolean;
+  countryCode?: string;
+  initialCountryCode?: string;
   values: ReadonlyMap<number, string>;
-  initial?: ReadonlyMap<number, string>;
+  countries?: ReadonlyMap<number, string>;
+  initial?: ReadonlyMap<number, InitialPoolEntry>;
   manual?: readonly ManualProxyRow[];
   initialManual?: readonly ManualProxyRow[];
   initialEffective?: number;
-  missingBaseOverride?: boolean;
-  missingProxyUrl?: boolean;
+  initialBaseOverride?: number | null;
+  initialProxyUrl?: string | null;
 }
 
 export function newMultiProxyDraft(): MultiProxyDraft {
@@ -50,38 +62,64 @@ export function accountMultiProxyDraft(
     return undefined;
   }
 
+  const countryCode = resolveCountryCode(account.proxy_country_code);
   const config = account.multi_proxy;
   const values = new Map<number, string>();
+  const countries = new Map<number, string>();
+  const initial = new Map<number, InitialPoolEntry>();
   const manual: ManualProxyRow[] = [];
   for (const proxy of config?.proxies ?? []) {
     const concurrency = String(proxy.concurrency);
-    if (proxy.proxy_id !== undefined) values.set(proxy.proxy_id, concurrency);
-    else if (proxy.proxy_url) manual.push({ url: proxy.proxy_url.trim(), concurrency });
+    const code = resolveCountryCode(proxy.country_code);
+    if (proxy.proxy_id !== undefined) {
+      values.set(proxy.proxy_id, concurrency);
+      countries.set(proxy.proxy_id, code);
+      initial.set(proxy.proxy_id, { concurrency, countryCode: code, manualBefore: manual.length });
+    } else if (proxy.proxy_url) {
+      manual.push({ url: proxy.proxy_url.trim(), concurrency, ...(code && { countryCode: code }) });
+    }
   }
   return {
     enabled: config?.enabled ?? false,
+    countryCode,
+    initialCountryCode: countryCode,
     values,
-    initial: config?.enabled ? values : undefined,
+    countries,
+    initial: config?.enabled ? initial : undefined,
     manual,
     initialManual: config?.enabled ? manual : undefined,
     initialEffective: account.base_concurrency_effective,
-    missingBaseOverride: account.base_concurrency_override === undefined,
-    missingProxyUrl: account.proxy_url === undefined,
+    initialBaseOverride: account.base_concurrency_override,
+    initialProxyUrl: account.proxy_url,
   };
+}
+
+export function resetFixedCountryOnChange(draft: MultiProxyDraft | undefined, url: string) {
+  if (draft?.initialCountryCode && draft.countryCode === draft.initialCountryCode &&
+      url.trim() !== draft.initialProxyUrl?.trim()) {
+    return { ...draft, countryCode: "" };
+  }
+  return draft;
 }
 
 export function filledProxyRows(draft: MultiProxyDraft): ManualProxyRow[] {
   // 默认空行和刚添加的空行不影响已有绑定。
-  return (draft.manual ?? []).filter((row) => row.url.trim() || row.concurrency !== "1");
+  return (draft.manual ?? []).filter((row) => row.url.trim() || row.concurrency !== "1" || row.countryCode);
 }
 
-export function pastedProxyRows(text: string, firstConcurrency: string): ManualProxyRow[] {
+export function pastedProxyRows(text: string, firstConcurrency: string, firstRow?: ManualProxyRow): ManualProxyRow[] {
   const rows: ManualProxyRow[] = [];
   for (const line of text.split(/\r\n?|\n/)) {
-    const [address, limit] = line.split("\t");
+    const [address, limit, country] = line.split("\t");
     const url = address.trim();
     if (!url) continue;
-    rows.push({ url, concurrency: limit?.trim() || (rows.length ? "1" : firstConcurrency) });
+    const keepFirst = !rows.length && (!firstRow?.url.trim() || firstRow.url.trim() === url);
+    const countryCode = resolveCountryCode(country ?? (keepFirst ? firstRow?.countryCode : undefined));
+    rows.push({
+      url,
+      concurrency: limit?.trim() || (rows.length ? "1" : firstConcurrency),
+      ...(countryCode && { countryCode }),
+    });
   }
   return rows;
 }
@@ -91,31 +129,44 @@ export function validProxyConcurrency(input: string): boolean {
   return /^\d+$/.test(input) && Number.isSafeInteger(value) && value > 0;
 }
 
-export function resolveMultiProxy(draft?: MultiProxyDraft, resinEnabled = false): {
+export function resolveMultiProxy(draft?: MultiProxyDraft, resinEnabled = false, fixedURL?: string): {
   // 关闭时为 0，启用但配置无效时为 null。
   total: number | null;
-  fields: { multi_proxy?: AccountMultiProxy };
+  fields: { multi_proxy?: AccountMultiProxy; proxy_country_code?: string };
+  countryOnly?: boolean;
 } {
   if (!draft?.enabled) {
+    const code = resolveCountryCode(draft?.countryCode);
+    const changedURL = fixedURL !== undefined && fixedURL.trim() !== (draft?.initialProxyUrl ?? "").trim();
+    const previous = changedURL ? "" : draft?.initialCountryCode ?? "";
     return {
       total: 0,
-      fields: draft?.initial ? { multi_proxy: { enabled: false, proxies: [] } } : {},
+      fields: {
+        ...(draft?.initial && { multi_proxy: { enabled: false, proxies: [] } }),
+        ...(code !== previous && { proxy_country_code: code }),
+      },
     };
   }
 
   let total = 0;
   let changed = draft.initial?.size !== draft.values.size;
-  const proxies: AccountMultiProxy["proxies"] = [];
+  let countryChanged = false;
+  const pool = new Map<number, AccountMultiProxy["proxies"][number]>();
   for (const [proxy_id, input] of draft.values) {
     if (!Number.isSafeInteger(proxy_id) || proxy_id < 1 || !validProxyConcurrency(input)) {
       return { total: null, fields: {} };
     }
     const concurrency = Number(input);
     total += concurrency;
-    if (draft.initial?.get(proxy_id) !== String(concurrency)) changed = true;
-    proxies.push({ proxy_id, concurrency });
+    const initial = draft.initial?.get(proxy_id);
+    const code = resolveCountryCode(draft.countries?.get(proxy_id));
+    if (initial?.concurrency !== String(concurrency)) changed = true;
+    if (initial?.countryCode !== code) countryChanged = true;
+    pool.set(proxy_id, { proxy_id, concurrency, ...((code || initial?.countryCode) && { country_code: code }) });
   }
+  const manualProxies: AccountMultiProxy["proxies"] = [];
   const initialManual = draft.initialManual ?? [];
+  const initialCountries = new Map(initialManual.map(row => [row.url, row.countryCode]));
   const manual = filledProxyRows(draft);
   if (manual.length !== initialManual.length) changed = true;
   for (const [index, row] of manual.entries()) {
@@ -125,11 +176,34 @@ export function resolveMultiProxy(draft?: MultiProxyDraft, resinEnabled = false)
     total += concurrency;
     const initial = initialManual[index];
     if (initial?.url !== proxy_url || initial.concurrency !== String(concurrency)) changed = true;
-    proxies.push({ proxy_url, concurrency });
+    const code = resolveCountryCode(row.countryCode);
+    if ((initial?.countryCode ?? "") !== code) countryChanged = true;
+    const includeCountry = code || initialCountries.get(proxy_url);
+    manualProxies.push({ proxy_url, concurrency, ...(includeCountry && { country_code: code }) });
   }
   if (!total || !Number.isSafeInteger(total)) return { total: null, fields: {} };
-  if (resinEnabled && changed) return { total: null, fields: {} };
-  return { total, fields: changed ? { multi_proxy: { enabled: true, proxies } } : {} };
+  if (!changed && !countryChanged) return { total, fields: {} };
+  if (resinEnabled) return { total: null, fields: {} };
+
+  // 两种出口分开编辑，保存时按原池条目前的手填行数恢复交错顺序。
+  const proxies: AccountMultiProxy["proxies"] = [];
+  let nextManual = 0;
+  for (const [id, entry] of draft.initial ?? []) {
+    const proxy = pool.get(id);
+    if (!proxy) continue;
+    while (nextManual < entry.manualBefore && nextManual < manualProxies.length) {
+      proxies.push(manualProxies[nextManual++]);
+    }
+    proxies.push(proxy);
+    pool.delete(id);
+  }
+  for (const proxy of pool.values()) proxies.push(proxy);
+  while (nextManual < manualProxies.length) proxies.push(manualProxies[nextManual++]);
+  return {
+    total,
+    fields: { multi_proxy: { enabled: true, proxies } },
+    ...(!changed && { countryOnly: true }),
+  };
 }
 
 export function effectiveMultiProxyConcurrency(
@@ -140,7 +214,7 @@ export function effectiveMultiProxyConcurrency(
 ): number | null {
   if (!draft.enabled || resinEnabled) return 0;
   if (resolved.total === null) return null;
-  if (!resolved.fields.multi_proxy && draft.initialEffective !== undefined) {
+  if ((!resolved.fields.multi_proxy || resolved.countryOnly) && draft.initialEffective !== undefined) {
     return draft.initialEffective;
   }
   let effective = resolved.total;
@@ -162,16 +236,21 @@ export function schedulerConcurrencyFields(
   proxyUrl: string,
   resinEnabled = false,
 ) {
-  const { fields, total } = resolveMultiProxy(draft, resinEnabled);
+  const { fields, total } = resolveMultiProxy(draft, resinEnabled, proxyUrl);
   if (total === null) return null;
   // 即使多代理未变化而省略 multi_proxy，也不能写回隐藏的手动设置。
   if (draft?.enabled) return fields;
-  // lite 未下发的手动值不能在关闭多代理时被空表单清除。
+  // 精简列表可能缺少手动设置。单改国家时也省略未修改的地址和并发。
   const url = proxyUrl.trim();
+  const countryChanged = fields.proxy_country_code !== undefined;
+  const skipBase = draft && (countryChanged || draft.initialBaseOverride === undefined)
+    && base === (draft.initialBaseOverride ?? null);
+  const skipUrl = draft && (countryChanged || draft.initialProxyUrl === undefined)
+    && url === (draft.initialProxyUrl ?? "").trim();
   return {
     ...fields,
-    ...(draft?.missingBaseOverride && base === null ? {} : { base_concurrency_override: base }),
-    ...(draft?.missingProxyUrl && !url ? {} : { proxy_url: url || null }),
+    ...(!skipBase && { base_concurrency_override: base }),
+    ...(!skipUrl && { proxy_url: url || null }),
   };
 }
 

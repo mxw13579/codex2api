@@ -6,7 +6,9 @@ import {
 } from "lucide-react";
 import type { AccountRow, ProxyMonitorSnapshot } from "../types";
 import type { useProxyMonitor } from "../hooks/useProxyMonitor";
-import type { ProxyBindingContext } from "../lib/accountProxyBinding";
+import { proxyExitInfo, type ProxyBindingContext } from "../lib/accountProxyBinding";
+import { countryName } from "../lib/proxyCountry.ts";
+import ProxyCountryFlag from "./ProxyCountryFlag";
 import {
   compactProxyRows, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
   type MonitorRow,
@@ -43,17 +45,29 @@ const statusStyle = {
   idle: { icon: CircleDashed, tone: "text-muted-foreground" },
 };
 
+function ExitCountry({ code, compact = false }: { code: string; compact?: boolean }) {
+  const { t, i18n } = useTranslation();
+  const name = code ? countryName(code, i18n.language) : t("accounts.multiProxyUnknownCountry");
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 font-medium" title={name}>
+      <ProxyCountryFlag code={code} className={compact ? (code ? "w-3.5" : "size-3") : undefined} />
+      {!compact && name}
+    </span>
+  );
+}
+
 function ExitMark({ row, compact = false }: { row: MonitorRow; compact?: boolean }) {
   return (
     <span className="inline-flex min-w-0 items-center gap-1 font-mono">
       <span className="size-2 shrink-0 rounded-sm" style={{ backgroundColor: row.color }} />
+      {compact && <ExitCountry code={row.country} compact />}
       <span className="truncate">{compact && row.displayId !== undefined ? `#${row.displayId}` : `E${row.index + 1}`}</span>
     </span>
   );
 }
 
 export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: MonitorProps & { onOpen: () => void }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const rows = snapshot ? proxyMonitorRows(account, ctx, snapshot) : [];
   const visible = compactProxyRows(rows);
   const totals = proxyMonitorTotals(rows);
@@ -64,7 +78,7 @@ export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: Mon
     `E${row.index + 1}`,
     row.proxy_id === undefined && t("accounts.proxyMonitor.manual"),
     row.displayId !== undefined && `#${row.displayId}`,
-    row.country,
+    row.country ? countryName(row.country, i18n.language) : t("accounts.multiProxyUnknownCountry"),
     row.endpoint,
     row.draining && t("accounts.proxyMonitor.draining"),
     t(`accounts.proxyMonitor.status.${row.status}`),
@@ -86,7 +100,7 @@ export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: Mon
         {visible.map((row) => {
           const { icon: Icon, tone } = statusStyle[row.status];
           return (
-            <span key={row.index} className="grid grid-cols-[32%_1fr_auto] items-center gap-1">
+            <span key={row.index} className="grid grid-cols-[42%_1fr_auto] items-center gap-1">
               <ExitMark row={row} compact />
               <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
                 <span className="block h-full rounded-full" style={{
@@ -104,7 +118,14 @@ export function ProxyMonitorCell({ account, ctx, snapshot, onOpen, onEdit }: Mon
           );
         })}
         {rows.length > visible.length && <span className="text-right text-muted-foreground">+{rows.length - visible.length}</span>}
-        {!rows.length && <span className="truncate text-muted-foreground">{t(snapshot ? "accounts.proxyMonitor.empty" : "accounts.proxyMonitor.pending")}</span>}
+        {!rows.length && (
+          <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
+            {!snapshot && account.multi_proxy?.proxies?.slice(0, 4).map((entry, index) => (
+              <ExitCountry key={index} code={proxyExitInfo(entry, ctx).countryCode} compact />
+            ))}
+            <span className="truncate">{t(snapshot ? "accounts.proxyMonitor.empty" : "accounts.proxyMonitor.pending")}</span>
+          </span>
+        )}
       </Button>
       <Button
         type="button" size="icon-xs" variant="ghost" className="absolute top-0 right-0 text-muted-foreground"
@@ -289,7 +310,7 @@ function ExitDetails({ row, actions }: { row: MonitorRow; actions: ExitActions }
         {row.draining && <span className={cn("inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 font-medium", warning)}>
           <Hourglass className="size-3" />{t("accounts.proxyMonitor.draining")}
         </span>}
-        <span className="font-medium">{row.country || t("accounts.multiProxyUnknownCountry")}</span>
+        <ExitCountry code={row.country} />
         {row.displayId !== undefined && <span className="font-mono text-muted-foreground">#{row.displayId}</span>}
         {row.proxy_id === undefined && <span className="text-muted-foreground">{t("accounts.proxyMonitor.manual")}</span>}
         <span className="order-last w-full break-all font-mono text-muted-foreground sm:order-none sm:w-auto">{row.endpoint}{row.ip && ` → ${row.ip}`}</span>

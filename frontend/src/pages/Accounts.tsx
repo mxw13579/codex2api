@@ -33,6 +33,7 @@ import {
   effectiveMultiProxyConcurrency,
   inheritedBaseConcurrency,
   newMultiProxyDraft,
+  resetFixedCountryOnChange,
   resolveMultiProxy,
   schedulerConcurrencyFields,
   type MultiProxyDraft,
@@ -4530,6 +4531,7 @@ export default function Accounts() {
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
     const multiProxy = options.proxyConfig?.fields.multi_proxy;
+    const proxyCountryCode = options.proxyConfig?.fields.proxy_country_code;
     const carriesFileProxies = !multiProxy && options.importFileProxies && isJSON;
     const trimmedImportProxy = multiProxy ? "" : options.proxyUrl?.trim();
 
@@ -4537,6 +4539,7 @@ export default function Accounts() {
       const formData = new FormData();
       if (format !== "txt") formData.append("format", format);
       if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
+      if (proxyCountryCode) formData.append("proxy_country_code", proxyCountryCode);
       if (multiProxy) formData.append("multi_proxy", JSON.stringify(multiProxy));
       const timezone = options.timezone?.trim();
       if (timezone) formData.append("timezone", timezone);
@@ -10424,7 +10427,10 @@ export default function Accounts() {
                           <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
                             {renderProxyInput({
                               value: editProxyUrl,
-                              onChange: setEditProxyUrl,
+                              onChange: (url) => {
+                                setEditProxyUrl(url);
+                                setEditMultiProxy(draft => resetFixedCountryOnChange(draft, url));
+                              },
                             })}
                           </div>
                         )}

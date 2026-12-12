@@ -1,8 +1,8 @@
 import type { api } from "../api";
 import type { AccountRow, ProxyMonitorExit, ProxyMonitorSnapshot, UpdateAccountSchedulerRequest } from "../types";
 import {
-  formatProxyCountry,
   formatProxyEndpoint,
+  proxyCountryCode,
   type ProxyBindingContext,
 } from "./accountProxyBinding.ts";
 
@@ -146,12 +146,21 @@ export function proxyMonitorRows(
   ctx: ProxyBindingContext,
   snapshot: ProxyMonitorSnapshot,
 ) {
-  return (snapshot.exits ?? []).map((exit) => {
-    const config = account.multi_proxy?.proxies?.[exit.index];
-    const manualUrl = config?.proxy_url?.trim();
+  const entries = account.multi_proxy?.proxies;
+  return (snapshot.exits ?? []).map(({ country_code, ...exit }) => {
+    const config = entries?.[exit.index];
+    // A sampled index can refer to a different exit after a reorder.
+    const matches = config && config.proxy_id === exit.proxy_id &&
+      (exit.proxy_id !== undefined || matchesManualEndpoint(config.proxy_url, exit.endpoint));
+    // A masked endpoint cannot distinguish two accounts on the same proxy
+    // server. In that case only the sample itself identifies its country.
+    const ambiguous = matches && !exit.proxy_id && entries?.some(other =>
+      other !== config && matchesManualEndpoint(other.proxy_url, exit.endpoint));
+    const manualUrl = matches && !ambiguous && config.proxy_url?.trim();
     const proxy = exit.proxy_id !== undefined
       ? ctx.byId.get(exit.proxy_id)
-      : manualUrl && matchesManualEndpoint(manualUrl, exit.endpoint) ? ctx.managed.get(manualUrl) : undefined;
+      : manualUrl ? ctx.managed.get(manualUrl) : undefined;
+    const code = ambiguous || !entries ? country_code : matches ? config.country_code ?? country_code : undefined;
     // A sticky session or an idle socket alone does not indicate recent traffic.
     const active = exit.dispatches_60s > 0 || exit.success_60s > 0 || exit.occupied > 0 ||
       exit.ws_busy > 0 || exit.ws_dialing > 0;
@@ -159,7 +168,7 @@ export function proxyMonitorRows(
       ...exit,
       endpoint: displayEndpoint(exit.endpoint),
       last_error: exit.last_error && errorCodes.has(exit.last_error) ? exit.last_error : undefined,
-      country: formatProxyCountry(proxy),
+      country: proxyCountryCode(code, proxy),
       displayId: exit.proxy_id ?? proxy?.id,
       ip: proxy?.test_status === "success" ? proxy.test_ip?.trim() : undefined,
       color: exitColors[exit.index % exitColors.length],

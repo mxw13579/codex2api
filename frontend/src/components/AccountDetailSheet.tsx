@@ -50,13 +50,27 @@ import {
   formatLongUsageWindowLabel,
   getAccountStatusBadgeStatus,
 } from "../lib/usageFormat";
+import ProxyCountryFlag from "./ProxyCountryFlag";
+import { countryName } from "../lib/proxyCountry.ts";
 import {
-  formatProxyCountry,
   formatProxyEndpoint,
+  proxyCountryCode,
+  proxyExitInfo,
   proxyIsUsable,
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
 import { shouldHandleAccountDetailKeyNavigation } from "../lib/accountDetailSheetKeyboard";
+
+function ProxyCountry({ code }: { code: string }) {
+  const { t, i18n } = useTranslation();
+  const name = code ? countryName(code, i18n.language) : t("accounts.multiProxyUnknownCountry");
+  return (
+    <span className="inline-flex items-center gap-1 break-words font-medium" title={name}>
+      <ProxyCountryFlag code={code} />
+      {name}
+    </span>
+  );
+}
 
 function isFutureTime(value?: string): boolean {
   if (!value) return false;
@@ -290,6 +304,9 @@ export default function AccountDetailSheet({
       ? account.multi_proxy
       : undefined;
   const singleProxyUrl = multiProxy ? undefined : account?.proxy_url;
+  const accountProxyCode = account?.proxy_url
+    ? proxyCountryCode(account.proxy_country_code, proxyBindingCtx?.managed.get(account.proxy_url.trim()))
+    : "";
   // Grok API Key 无 refresh_token；Codex AT-only / Responses 也不走 AT 刷新。
   const refreshDisabled = Boolean(
     account &&
@@ -526,10 +543,9 @@ export default function AccountDetailSheet({
                     </p>
                   )}
                   <ul className="max-h-64 divide-y divide-border overflow-y-auto">
-                    {multiProxy.proxies.map(({ proxy_id, proxy_url, concurrency }, index) => {
-                      const proxy = proxy_id === undefined
-                        ? proxyBindingCtx?.managed.get(proxy_url ?? "")
-                        : proxyBindingCtx?.byId.get(proxy_id);
+                    {multiProxy.proxies.map((entry, index) => {
+                      const { proxy_id, proxy_url, concurrency } = entry;
+                      const { proxy, countryCode } = proxyExitInfo(entry, proxyBindingCtx);
                       const ip = proxy?.test_status === "success" && proxy.test_ip?.trim();
                       const unavailable = proxyBindingCtx?.resinEnabled || (proxy_id !== undefined && (!proxy || !proxyIsUsable(proxy)));
                       return (
@@ -538,9 +554,7 @@ export default function AccountDetailSheet({
                             <span className="break-all font-mono text-muted-foreground">
                               {proxy_url ? formatProxyEndpoint(proxy_url) : `#${proxy_id}`}
                             </span>
-                            <span className="break-words font-medium">
-                              {formatProxyCountry(proxy) || t("accounts.multiProxyUnknownCountry")}
-                            </span>
+                            <ProxyCountry code={countryCode} />
                             <span className="ml-auto text-muted-foreground tabular-nums">
                               {t("accounts.multiProxyLimit")} {concurrency}
                             </span>
@@ -558,7 +572,10 @@ export default function AccountDetailSheet({
                   {account.proxy_url && (
                     <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 p-3">
                       <span className="text-muted-foreground">{t("accounts.multiProxyMaintenance")}</span>
-                      <span className="break-all font-mono">{formatProxyEndpoint(account.proxy_url)}</span>
+                      <span className="inline-flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                        <ProxyCountry code={accountProxyCode} />
+                        <span className="break-all font-mono">{formatProxyEndpoint(account.proxy_url)}</span>
+                      </span>
                     </div>
                   )}
                 </div>
@@ -900,8 +917,9 @@ export default function AccountDetailSheet({
                       <span className="shrink-0 text-muted-foreground">
                         {t("accounts.detailProxy")}
                       </span>
-                      <span className="min-w-0 break-all text-right font-mono text-[11px] text-foreground">
-                        {singleProxyUrl}
+                      <span className="inline-flex min-w-0 flex-wrap items-center justify-end gap-x-2 gap-y-1 text-right text-foreground">
+                        <ProxyCountry code={accountProxyCode} />
+                        <span className="break-all font-mono text-[11px]">{formatProxyEndpoint(singleProxyUrl)}</span>
                       </span>
                     </div>
                   )}
