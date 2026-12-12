@@ -13,6 +13,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
 
@@ -43,7 +44,9 @@ func (h *Handler) fillMultiProxyCapacity(ctx context.Context, accounts ...*accou
 	usable := make(map[int64]bool)
 	for _, account := range accounts {
 		for _, entry := range account.MultiProxy.Proxies {
-			usable[entry.ProxyID] = false
+			if entry.ProxyID > 0 {
+				usable[entry.ProxyID] = false
+			}
 		}
 	}
 	rows, err := h.db.ListProxiesByIDs(ctx, slices.Collect(maps.Keys(usable)))
@@ -60,7 +63,12 @@ func (h *Handler) fillMultiProxyCapacity(ctx context.Context, accounts ...*accou
 	for _, account := range accounts {
 		account.BaseConcurrencyEffective = 0
 		for _, entry := range account.MultiProxy.Proxies {
-			if usable[entry.ProxyID] && entry.Concurrency > 0 {
+			available := usable[entry.ProxyID]
+			if entry.ProxyURL != "" {
+				_, err := security.ParseProxyURL(entry.ProxyURL)
+				available = err == nil
+			}
+			if available && entry.Concurrency > 0 {
 				account.BaseConcurrencyEffective += entry.Concurrency
 			}
 		}
@@ -115,14 +123,13 @@ func (h *Handler) validateMultiProxyEntries(c *gin.Context, entries []auth.Multi
 	}
 	ids := make([]int64, 0, len(entries))
 	seen := make(map[int64]bool, len(entries))
+	manual := make(map[string]bool)
 	var total int64
-	for _, entry := range entries {
-		if entry.ProxyID <= 0 || entry.Concurrency <= 0 {
-			writeError(c, http.StatusBadRequest, "multi_proxy 的 proxy_id 和 concurrency 必须为正整数")
-			return false
-		}
-		if seen[entry.ProxyID] {
-			writeError(c, http.StatusBadRequest, "multi_proxy 的 proxy_id 不能重复")
+	for i := range entries {
+		entry := &entries[i]
+		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
+		if entry.Concurrency <= 0 || entry.ProxyID < 0 || (entry.ProxyID > 0) == (entry.ProxyURL != "") {
+			writeError(c, http.StatusBadRequest, "每个出口需指定代理地址或代理 ID，并设置正整数并发")
 			return false
 		}
 		if entry.Concurrency > math.MaxInt64-total {
@@ -130,8 +137,23 @@ func (h *Handler) validateMultiProxyEntries(c *gin.Context, entries []auth.Multi
 			return false
 		}
 		total += entry.Concurrency
+		if entry.ProxyURL != "" {
+			if manual[entry.ProxyURL] {
+				writeError(c, http.StatusBadRequest, "多代理出口地址不能重复")
+				return false
+			}
+			manual[entry.ProxyURL] = true
+			continue
+		}
+		if seen[entry.ProxyID] {
+			writeError(c, http.StatusBadRequest, "multi_proxy 的 proxy_id 不能重复")
+			return false
+		}
 		seen[entry.ProxyID] = true
 		ids = append(ids, entry.ProxyID)
+	}
+	if len(ids) == 0 {
+		return true
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
@@ -145,6 +167,10 @@ func (h *Handler) validateMultiProxyEntries(c *gin.Context, entries []auth.Multi
 		return false
 	}
 	for _, row := range rows {
+		if manual[strings.TrimSpace(row.URL)] {
+			writeError(c, http.StatusBadRequest, "多代理出口地址不能重复")
+			return false
+		}
 		if multiProxyUnavailable(row) {
 			writeError(c, http.StatusBadRequest, "multi_proxy 包含已禁用或测试失败的代理")
 			return false

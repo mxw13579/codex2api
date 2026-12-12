@@ -343,7 +343,7 @@ func (h *Handler) logLiveUsage(record *liveCallRecord) {
 	input := &database.UsageLogInput{
 		RequestID:         record.RequestID,
 		UpstreamRequestID: record.UpstreamRequestID,
-		UpstreamProxyID:   record.UpstreamProxyID,
+		UpstreamProxyID:   max(record.UpstreamProxyID, 0), // 手填出口的负数标识仅用于续接。
 		UpstreamProxyName: record.UpstreamProxyName,
 		AccountID:         record.AccountID,
 		Channel:           database.UpstreamChannelCodex,

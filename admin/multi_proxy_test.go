@@ -254,6 +254,56 @@ func TestMultiProxyCapacityAndBindingsAfterProxyChanges(t *testing.T) {
 	}
 }
 
+func TestMultiProxyManualExits(t *testing.T) {
+	ctx := t.Context()
+	db := newTestAdminDB(t)
+	id := insertTestAccount(t, db)
+	store := newAdminProxyTestStore(t, db)
+	store.SetProxyPoolEnabled(true)
+	if err := store.LoadAccountByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{db: db, store: store}
+	const first = "socks5://first.invalid:1080"
+	const second = "http://second.invalid:8080"
+	const cfg = `{"enabled":true,"proxies":[{"proxy_url":"` + first + `","concurrency":1},{"proxy_url":"` + second + `","concurrency":2}]}`
+	patch := func(config string) {
+		t.Helper()
+		rec := patchAccountScheduler(t, h, id, `{"multi_proxy":`+config+`}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scheduler status %d", rec.Code)
+		}
+	}
+	patch(cfg)
+	account := store.FindByID(id)
+	if account.GetBaseConcurrencyEffective() != 3 || store.ResolveProxyForAccount(account) != first {
+		t.Fatal("manual routes did not take effect with an empty pool")
+	}
+	for _, url := range []string{first, second, second} {
+		lease := account.AcquireMultiProxy(ctx, "manual", url, 0, true, nil)
+		if lease == nil || lease.URL != url || lease.ProxyID >= 0 || account.MultiProxyURL(lease.ProxyID) != url {
+			t.Fatal("manual lease lost its route")
+		}
+		defer lease.Release()
+	}
+	row, err := db.GetAccountByID(ctx, id)
+	if err != nil || row.GetCredential(auth.MultiProxyCredentialKey) != cfg {
+		t.Fatal("manual entries did not round trip")
+	}
+	store.ApplyAccountMultiProxy(id, auth.ParseMultiProxyConfig(row.GetCredential(auth.MultiProxyCredentialKey)))
+	if extra := account.AcquireMultiProxy(ctx, "overflow", "", 0, false, nil); extra != nil {
+		extra.Release()
+		t.Fatal("reload lost occupied slots")
+	}
+	patch(`{"enabled":true,"proxies":[{"proxy_url":"unparsed-address","concurrency":2}]}`)
+	if !account.MultiProxyEnabled() || store.AccountHasUsableEgress(account) {
+		t.Fatal("unparseable manual exit must not dispatch directly")
+	}
+	if rows, err := db.ListProxies(ctx); err != nil || len(rows) != 0 {
+		t.Fatal("manual exits registered in the shared pool")
+	}
+}
+
 func TestMultiProxyRejectsInvalidRequestsBeforeWrite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()

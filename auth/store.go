@@ -5612,6 +5612,7 @@ func (s *Store) resolveProxyForAccountSnapshot(acc *Account, dispatch bool) (str
 
 	var accountID int64
 	var accountProxy string
+	var manualExit string
 	var groupIDs []int64
 	// Resin 承担 Codex 出站时,代理池 fail-closed 对 Codex 账号不再成立:出口 IP 由
 	// Resin 提供,池空或绑定的托管代理已禁用都不会让它脏 IP 直连。选出的代理照常返回
@@ -5631,6 +5632,15 @@ func (s *Store) resolveProxyForAccountSnapshot(acc *Account, dispatch bool) (str
 		}
 		accountID = acc.DBID
 		accountProxy = strings.TrimSpace(acc.ProxyURL)
+		// 仅手填出口的新账号在空池中也需要用代理刷新令牌。
+		if acc.MultiProxyEnabled() && accountProxy == "" {
+			for _, route := range acc.multiProxy.routes {
+				if route.ProxyURL != "" {
+					manualExit = route.url
+					break
+				}
+			}
+		}
 		groupIDs = cloneInt64Slice(acc.GroupIDs)
 		resinCarriesEgress = ResinEgressEnabled() && !acc.isRelayStyleLocked()
 		acc.mu.RUnlock()
@@ -5681,6 +5691,9 @@ func (s *Store) resolveProxyForAccountSnapshot(acc *Account, dispatch bool) (str
 	}
 
 	proxyURL := strings.TrimSpace(s.globalProxy)
+	if proxyURL == "" {
+		proxyURL = manualExit
+	}
 	return proxyURL, proxyURL != "" || !s.proxyPoolEnabled || resinCarriesEgress
 }
 
@@ -6221,7 +6234,7 @@ func (s *Store) loadFromDB(ctx context.Context) error {
 			proxyPoolRefreshed = true
 			s.enabledProxies.Store(nil)
 			if err := s.ReloadProxyPool(); err != nil {
-				log.Print("启动时刷新代理池失败，暂停多代理账号出站")
+				log.Print("启动时刷新代理池失败，暂停使用池内出口")
 			}
 			account.mu.Lock()
 			s.setMultiProxyLocked(account, account.multiProxy.config)

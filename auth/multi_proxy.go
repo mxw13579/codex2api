@@ -17,8 +17,9 @@ import (
 const MultiProxyCredentialKey = "multi_proxy"
 
 type MultiProxyEntry struct {
-	ProxyID     int64 `json:"proxy_id"`
-	Concurrency int64 `json:"concurrency"`
+	ProxyID     int64  `json:"proxy_id,omitempty"`
+	ProxyURL    string `json:"proxy_url,omitempty"`
+	Concurrency int64  `json:"concurrency"`
 }
 
 type MultiProxyConfig struct {
@@ -144,9 +145,17 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (bool, []s
 	m.config = cfg
 	var routes []multiProxyRoute
 	var capacity int64
-	if index := s.enabledProxies.Load(); cfg.Enabled && index != nil {
+	if index := s.enabledProxies.Load(); cfg.Enabled {
 		for _, entry := range cfg.Proxies {
-			url := (*index)[entry.ProxyID]
+			url := strings.TrimSpace(entry.ProxyURL)
+			if entry.ProxyID > 0 && index != nil {
+				url = (*index)[entry.ProxyID]
+			} else if entry.ProxyID == 0 && url != "" {
+				// 手填出口只在运行时分配稳定的负数标识，供重试、在途计数和 Live 续接使用。
+				entry.ProxyID = int64(affinityKeyHash(url)) | (-1 << 63)
+			} else {
+				continue
+			}
 			if url == "" || entry.Concurrency <= 0 {
 				continue
 			}
