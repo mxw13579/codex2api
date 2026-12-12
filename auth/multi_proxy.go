@@ -268,6 +268,26 @@ func (l *MultiProxyLease) drop() {
 	a.mu.Unlock()
 }
 
+// The account-wide limit reserves space for strict continuations. Fresh
+// selection must not spend that space when the remaining routes are full.
+func (a *Account) hasFreshEgressCapacity() bool {
+	if !a.MultiProxyEnabled() {
+		return true
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	m := a.multiProxy
+	if len(m.config.DrainingIDs) == 0 {
+		return true
+	}
+	for _, route := range m.routes {
+		if !route.draining && m.occupied[route.ProxyID] < route.Concurrency {
+			return true
+		}
+	}
+	return false
+}
+
 // Fresh sessions prefer the lowest utilization. Stable tie-breaking keeps
 // repeated prefixes on the same route even before affinity is published.
 func (m *multiProxyState) choose(key, preferred string, strict, wait bool) (multiProxyRoute, bool) {
@@ -317,7 +337,9 @@ func (a *Account) AcquireMultiProxy(ctx context.Context, key, preferred string, 
 			lease.refs.Store(1)
 			if guard != nil {
 				guard.proxyLease = lease
-				if busy {
+				// Borrowing another exit during drain must not move a sticky
+				// binding still required by a strict continuation.
+				if preferred != "" && r.url != preferred {
 					guard.preserveAccountID = a.DBID
 				}
 			}

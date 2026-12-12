@@ -5830,7 +5830,7 @@ func (s *Store) ResolveUsableProxyForAccount(acc *Account) (string, bool) {
 
 func (s *Store) withUsableEgressFilter(filter AccountFilter) AccountFilter {
 	return func(acc *Account) bool {
-		if !s.accountHasUsableEgress(acc) {
+		if !s.accountHasUsableEgress(acc) || !acc.hasFreshEgressCapacity() {
 			return false
 		}
 		if filter != nil && !filter(acc) {
@@ -5968,11 +5968,19 @@ func (s *Store) RemoveProxyURLs(proxyURLs []string) {
 	s.refreshMultiProxyAccounts()
 	s.proxyPoolReloadMu.Unlock()
 
+	// Do not call FindByID under sessionMu: a guarded switch holds the
+	// account lock while checking session bindings.
+	multi := make(map[int64]bool)
+	for _, account := range s.accountSnapshotAccounts() {
+		if account.MultiProxyEnabled() {
+			multi[account.DBID] = true
+		}
+	}
 	s.sessionMu.Lock()
 	for key, binding := range s.sessionBindings {
 		// Strict continuations need the original route even while it is
 		// unavailable. Fresh requests discard invalid bindings at selection.
-		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove && !s.FindByID(binding.accountID).MultiProxyEnabled() {
+		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove && !multi[binding.accountID] {
 			delete(s.sessionBindings, key)
 		}
 	}
@@ -8442,9 +8450,11 @@ func (s *Store) takeByIDModeWithCapacity(id int64, apiKeyID int64, exclude map[i
 	if !s.accountAllowedForAPIKey(target, apiKeyID) {
 		return nil, false
 	}
-	filter = s.withUsableEgressFilter(filter)
-	if filter != nil && !filter(target) {
+	if !s.accountHasUsableEgress(target) || (filter != nil && !filter(target)) {
 		return nil, false
+	}
+	if !continuation && !target.hasFreshEgressCapacity() {
+		return nil, true
 	}
 
 	maxConcurrency := s.maxConcurrency.Load()
@@ -8696,8 +8706,7 @@ func (s *Store) hasContinuationCandidateWithDispatch(key string, apiKeyID int64,
 	if acc.MultiProxyEnabled() && !s.affinityProxyStillValid(accountID, binding.proxyURL) {
 		return false
 	}
-	filter = s.withUsableEgressFilter(filter)
-	if filter != nil && !filter(acc) {
+	if !s.accountHasUsableEgress(acc) || (filter != nil && !filter(acc)) {
 		return false
 	}
 
