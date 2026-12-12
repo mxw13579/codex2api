@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -129,9 +130,12 @@ func TestSelectOAuthProxyBalanceTargetsHonorsMode(t *testing.T) {
 			ProxyURL:    "  http://bound  ",
 		},
 		{
-			ID:          2,
-			Type:        "oauth",
-			Credentials: map[string]interface{}{"refresh_token": "rt-unbound"},
+			ID:   2,
+			Type: "oauth",
+			Credentials: map[string]interface{}{
+				"refresh_token":              "rt-unbound",
+				auth.MultiProxyCredentialKey: `{"enabled":false,"proxies":[]}`,
+			},
 		},
 		{
 			ID:   3,
@@ -139,6 +143,14 @@ func TestSelectOAuthProxyBalanceTargetsHonorsMode(t *testing.T) {
 			Credentials: map[string]interface{}{
 				"upstream_type": auth.UpstreamOpenAIResponses,
 				"api_key":       "sk-relay",
+			},
+		},
+		{
+			ID:   4,
+			Type: "oauth",
+			Credentials: map[string]interface{}{
+				"refresh_token":              "rt-multi",
+				auth.MultiProxyCredentialKey: `{"enabled":true,"proxies":[{"proxy_id":1,"concurrency":3}]}`,
 			},
 		},
 	}
@@ -162,8 +174,16 @@ func TestAutoBalanceProxiesAssignsOnlyOAuthAccounts(t *testing.T) {
 		candidateProxy = "http://candidate.example:8080"
 		manualProxy    = "http://manual.example:8080"
 	)
-	if _, err := db.InsertProxy(ctx, candidateProxy, "candidate"); err != nil {
+	candidateID, err := db.InsertProxy(ctx, candidateProxy, "candidate")
+	if err != nil {
 		t.Fatalf("InsertProxy: %v", err)
+	}
+	multiID, err := db.InsertAccountWithCredentials(ctx, "multi-oauth", map[string]interface{}{
+		"refresh_token":              "rt-multi",
+		auth.MultiProxyCredentialKey: fmt.Sprintf(`{"enabled":true,"proxies":[{"proxy_id":%d,"concurrency":5}]}`, candidateID),
+	}, manualProxy)
+	if err != nil {
+		t.Fatalf("InsertAccountWithCredentials: %v", err)
 	}
 
 	codexOAuthID, err := db.InsertAccount(ctx, "codex-oauth", "rt-codex", "")
@@ -214,13 +234,17 @@ func TestAutoBalanceProxiesAssignsOnlyOAuthAccounts(t *testing.T) {
 		t.Fatalf("status = %d, want %d; body=%s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
 	var payload struct {
-		Assigned int `json:"assigned"`
+		Assigned     int                       `json:"assigned"`
+		Distribution []autoBalanceDistribution `json:"distribution"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
 	if payload.Assigned != 2 {
 		t.Fatalf("assigned = %d, want 2 OAuth accounts", payload.Assigned)
+	}
+	if len(payload.Distribution) != 1 || payload.Distribution[0].BoundCount != 3 {
+		t.Fatalf("distribution = %+v, want two assignments plus one multi-proxy binding", payload.Distribution)
 	}
 
 	assertProxyURL := func(id int64, want string) {
@@ -233,6 +257,7 @@ func TestAutoBalanceProxiesAssignsOnlyOAuthAccounts(t *testing.T) {
 			t.Fatalf("account %d proxy = %q, want %q", id, row.ProxyURL, want)
 		}
 	}
+	assertProxyURL(multiID, manualProxy)
 	assertProxyURL(codexOAuthID, candidateProxy)
 	assertProxyURL(grokOAuthID, candidateProxy)
 	assertProxyURL(responsesAPIID, manualProxy)

@@ -39,7 +39,7 @@ type balanceAccount struct {
 	current string
 }
 
-// isOAuthProxyBalanceTarget 只允许真正可刷新的 OAuth 账号参与自动均衡。
+// isOAuthProxyBalanceTarget 只允许单代理模式下可刷新的 OAuth 账号参与自动均衡。
 // API Key、中转 API、AT-only、Session Token 与 Agent Identity 账号都不应被
 // 自动改变出口；它们已有的手工绑定仍会作为 baseline 负载参与容量计算。
 func isOAuthProxyBalanceTarget(row *database.AccountRow) bool {
@@ -47,6 +47,9 @@ func isOAuthProxyBalanceTarget(row *database.AccountRow) bool {
 		return false
 	}
 	if strings.TrimSpace(row.GetCredential("api_key")) != "" {
+		return false
+	}
+	if auth.ParseMultiProxyConfig(row.GetCredential(auth.MultiProxyCredentialKey)).Enabled {
 		return false
 	}
 
@@ -206,8 +209,7 @@ func (h *Handler) AutoBalanceProxies(c *gin.Context) {
 		return
 	}
 
-	// 待分配账号集合只包含可刷新的 OAuth 账号。unbound 模式只挑未绑定的;
-	// all 模式重排全部 OAuth，非 OAuth 账号不参与但其已有绑定仍计入 baseline。
+	// 两种模式都保留多代理账号的绑定，作为基线负载参与容量计算。
 	targets := selectOAuthProxyBalanceTargets(rows, mode)
 	if len(targets) == 0 {
 		c.JSON(http.StatusOK, gin.H{"message": "没有需要分配的 OAuth 账号", "assigned": 0, "kept": 0, "skipped": 0})

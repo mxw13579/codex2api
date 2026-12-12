@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -31,6 +32,64 @@ func findProxyRow(t *testing.T, db *DB, id int64) *ProxyRow {
 	}
 	t.Fatalf("proxy %d not found", id)
 	return nil
+}
+
+func TestCountAccountsByProxyURLMultiProxy(t *testing.T) {
+	db := newProxyTestDB(t)
+	ctx := context.Background()
+	const (
+		first  = "http://first.example:8080"
+		second = "http://second.example:8080"
+		legacy = "http://legacy.example:8080"
+	)
+	firstID, err := db.InsertProxy(ctx, first, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondID, err := db.InsertProxy(ctx, second, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi := fmt.Sprintf(`{"enabled":true,"proxies":[{"proxy_id":%d,"concurrency":5},{"proxy_id":%d,"concurrency":2}]}`, firstID, secondID)
+	insert := func(url string, config string) int64 {
+		t.Helper()
+		credentials := map[string]interface{}{}
+		if config != "" {
+			credentials["multi_proxy"] = config
+		}
+		id, err := db.InsertAccountWithCredentials(ctx, "fixture", credentials, url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insert("  "+first+"  ", "")
+	disabled := insert(first, `{"enabled":false,"proxies":[]}`)
+	if err := db.SetAccountEnabled(ctx, disabled, false); err != nil {
+		t.Fatal(err)
+	}
+	insert(legacy, multi)
+	insert("", multi)
+	insert("", multi)
+	insert(legacy, `{"enabled":true,"proxies":[]}`)
+	insert(legacy, `{"enabled":true,"proxies":[{"proxy_id":99999,"concurrency":1}]}`)
+	insert(legacy, fmt.Sprintf(`{"enabled":true,"proxies":[{"proxy_id":%d},{"proxy_id":%d}]}`, secondID, secondID))
+	deleted := insert(legacy, multi)
+	marked := insert(legacy, multi)
+	if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET status = 'deleted' WHERE id = ?`, deleted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.conn.ExecContext(ctx, `UPDATE accounts SET error_message = 'deleted' WHERE id = ?`, marked); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.CountAccountsByProxyURL(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int64{first: 5, second: 4}; !maps.Equal(got, want) {
+		t.Fatalf("CountAccountsByProxyURL = %v, want %v", got, want)
+	}
 }
 
 func TestGetProxyReturnsRequestedRow(t *testing.T) {

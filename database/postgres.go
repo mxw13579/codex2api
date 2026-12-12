@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3933,8 +3935,7 @@ type ProxyRow struct {
 	TestLocation  string    `json:"test_location"`
 	TestLatencyMs int       `json:"test_latency_ms"`
 	TestStatus    string    `json:"test_status"`
-	// BoundCount 是绑定到该代理的账号数,由列表接口按 proxy_url 聚合填充,
-	// 前端据此免拉全量账号(代理页大号池卡死问题)。
+	// BoundCount 是绑定到该代理的账号数，由列表接口按出口 URL 聚合填充。
 	BoundCount int64                   `json:"bound_count"`
 	RiskScore  *ProxyRiskScoreSnapshot `json:"risk_score,omitempty"`
 }
@@ -3968,16 +3969,21 @@ func (db *DB) SetAccountProxyURLs(ctx context.Context, assignments map[int64]str
 	return tx.Commit()
 }
 
-// CountAccountsByProxyURL 统计各 proxy_url 绑定的未删除账号数。
-// 供代理列表页展示绑定数,替代前端拉全量账号自行聚合。
+// CountAccountsByProxyURL 按出口 URL 统计未删除账号的绑定数。
 func (db *DB) CountAccountsByProxyURL(ctx context.Context) (map[string]int64, error) {
+	// SQL 先合并相同绑定，只取 multi_proxy 字符串，避免加载整份账号凭据。
+	multiProxy := `CASE WHEN jsonb_typeof(credentials->'multi_proxy') = 'string'
+		THEN credentials->>'multi_proxy' END`
+	if db.isSQLite() {
+		multiProxy = `CASE WHEN instr(credentials, '"multi_proxy"') > 0 AND json_valid(credentials)
+			AND json_type(credentials, '$.multi_proxy') = 'text'
+			THEN json_extract(credentials, '$.multi_proxy') END`
+	}
 	rows, err := db.conn.QueryContext(ctx, `
-		SELECT TRIM(proxy_url), COUNT(*)
+		SELECT TRIM(COALESCE(proxy_url, '')), COALESCE(`+multiProxy+`, ''), COUNT(*)
 		FROM accounts
-		WHERE TRIM(COALESCE(proxy_url, '')) <> ''
-		  AND status <> 'deleted'
-		  AND COALESCE(error_message, '') <> 'deleted'
-		GROUP BY TRIM(proxy_url)
+		WHERE status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'
+		GROUP BY 1, 2
 	`)
 	if err != nil {
 		return nil, err
@@ -3985,15 +3991,47 @@ func (db *DB) CountAccountsByProxyURL(ctx context.Context) (map[string]int64, er
 	defer rows.Close()
 
 	out := make(map[string]int64)
+	byID := make(map[int64]int64)
 	for rows.Next() {
-		var url string
+		var url, raw string
 		var count int64
-		if err := rows.Scan(&url, &count); err != nil {
+		if err := rows.Scan(&url, &raw, &count); err != nil {
 			return nil, err
 		}
-		out[url] = count
+		var cfg struct {
+			Enabled bool `json:"enabled"`
+			Proxies []struct {
+				ProxyID int64 `json:"proxy_id"`
+			} `json:"proxies"`
+		}
+		if raw == "" || json.Unmarshal([]byte(raw), &cfg) != nil || !cfg.Enabled {
+			if url != "" {
+				out[url] += count
+			}
+			continue
+		}
+		// 多代理按绑定 ID 计数，忽略并发数和保留的单代理 URL。
+		seen := make(map[int64]bool, len(cfg.Proxies))
+		for _, entry := range cfg.Proxies {
+			if entry.ProxyID > 0 && !seen[entry.ProxyID] {
+				seen[entry.ProxyID] = true
+				byID[entry.ProxyID] += count
+			}
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	proxies, err := db.ListProxiesByIDs(ctx, slices.Collect(maps.Keys(byID)))
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range proxies {
+		if url := strings.TrimSpace(p.URL); url != "" {
+			out[url] += byID[p.ID]
+		}
+	}
+	return out, nil
 }
 
 // ListProxies 获取所有代理
