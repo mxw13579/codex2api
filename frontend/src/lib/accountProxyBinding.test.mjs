@@ -5,6 +5,7 @@ import {
   buildProxyBindingContext,
   formatProxyCountry,
   formatProxyDisplayURL,
+  formatProxyEndpoint,
   formatProxyEgressSummary,
   formatProxyShortName,
   isManagedProxyUnavailable,
@@ -64,6 +65,16 @@ test("exit countries come from successful probes and preserve missing country fi
   assert.equal(formatProxyCountry({ ...healthy, test_status: "error" }), "");
   assert.equal(formatProxyCountry({ ...healthy, test_status: "untested" }), "");
   assert.equal(formatProxyCountry(undefined), "");
+});
+
+test("manual exits work with an empty pool and hide credentials from display", () => {
+  const proxy_url = "socks5://fixture:synthetic@exit.invalid:1080";
+  const account = { multi_proxy: { enabled: true, proxies: [{ proxy_url, concurrency: 2 }] } };
+  const ctx = ctxWith({ proxies: [] });
+  assert.equal(resolveAccountProxyBinding(account, ctx).usable, true);
+  assert.equal(resolveAccountProxyBinding({ ...account, base_concurrency_effective: 0 }, ctx).usable, false);
+  assert.equal(formatProxyEndpoint(proxy_url), "socks5://exit.invalid:1080");
+  assert.equal(formatProxyEndpoint("invalid-address"), "***");
 });
 
 test("explicit multi-proxy bindings use only their available IDs even with pool routing off", () => {

@@ -1,17 +1,20 @@
+import { Plus, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ProxyRow } from "../api";
 import {
   effectiveMultiProxyConcurrency,
+  filledProxyRows,
+  pastedProxyRows,
   resolveMultiProxy,
   validProxyConcurrency,
   type MultiProxyDraft,
 } from "../lib/accountMultiProxy";
 import { formatProxyCountry, formatProxyShortName, proxyIsUsable } from "../lib/accountProxyBinding";
 import { Input } from "./ui/input";
-import { Switch } from "./ui/switch";
 
 const PAGE_SIZE = 50;
+const emptyRow = { url: "", concurrency: "1" };
 
 function proxyDetails(proxy: ProxyRow | undefined, unknownCountry: string) {
   const shortName = proxy ? formatProxyShortName(proxy, proxy.url) : "";
@@ -80,6 +83,13 @@ export default function AccountMultiProxyField({
   const resolved = resolveMultiProxy(value);
   const { total } = resolved;
   const effective = effectiveMultiProxyConcurrency(value, resolved, available, resinEnabled);
+  const rows = value.manual?.length ? value.manual : [emptyRow];
+  const selected = value.values.size + filledProxyRows(value).length;
+
+  function replaceRow(index: number, replacements: typeof rows) {
+    const manual = [...rows.slice(0, index), ...replacements, ...rows.slice(index + 1)];
+    onChange({ ...value, manual });
+  }
 
   function update(id: number, input: string | null) {
     const values = new Map(value.values);
@@ -88,28 +98,106 @@ export default function AccountMultiProxyField({
     onChange({ ...value, values });
   }
 
+  function setMode(enabled: boolean) {
+    setQuery("");
+    setPage(1);
+    onChange({ ...value, enabled });
+  }
+
   return (
     <div className="space-y-2 rounded-xl border border-border/70 bg-muted/20 p-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="space-y-1">
-          <div className="text-sm font-semibold">{t("accounts.multiProxyLabel")}</div>
-          <p className="text-xs text-muted-foreground">
-            {t(resinEnabled ? "accounts.multiProxyResin" : "accounts.multiProxyHint")}
-          </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-semibold">{t("accounts.proxyMode")}</span>
+        <div role="group" aria-label={t("accounts.proxyMode")} className="flex rounded-lg bg-muted p-1 text-xs font-medium">
+          <button
+            type="button"
+            aria-pressed={!value.enabled}
+            className="rounded-md px-3 py-1.5 text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+            onClick={() => setMode(false)}
+          >
+            {t("accounts.singleProxyMode")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={value.enabled}
+            className="rounded-md px-3 py-1.5 text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm disabled:opacity-50"
+            disabled={resinEnabled && !value.enabled}
+            onClick={() => setMode(true)}
+          >
+            {t("accounts.multiProxyMode")}
+          </button>
         </div>
-        <Switch
-          aria-label={t("accounts.multiProxyLabel")}
-          checked={value.enabled}
-          disabled={resinEnabled && !value.enabled}
-          onCheckedChange={(enabled) => {
-            setQuery("");
-            setPage(1);
-            onChange({ ...value, enabled });
-          }}
-        />
       </div>
+      {(value.enabled || resinEnabled) && (
+        <p className="text-xs text-muted-foreground">
+          {t(resinEnabled ? "accounts.multiProxyResin" : "accounts.multiProxyHint")}
+        </p>
+      )}
       {value.enabled && (
-        <>
+        <fieldset disabled={resinEnabled} className="min-w-0 space-y-1.5 text-xs">
+          <div className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] gap-2 font-medium">
+            <span>{t("accounts.multiProxyAddress")}</span>
+            <span>{t("accounts.concurrency")}</span>
+          </div>
+          <div className="max-h-56 space-y-1.5 overflow-y-auto">
+            {rows.map((row, index) => (
+              <div key={index} className="grid grid-cols-[minmax(0,1fr)_5.5rem_2rem] items-center gap-2">
+                <Input
+                  className="h-8"
+                  autoComplete="off"
+                  autoFocus={index > 0 && index === rows.length - 1 && !row.url}
+                  spellCheck={false}
+                  placeholder={t("accounts.multiProxyAddress")}
+                  aria-label={`${t("accounts.multiProxyAddress")} ${index + 1}`}
+                  aria-invalid={!row.url.trim() && row.concurrency !== "1"}
+                  value={row.url}
+                  onChange={(event) => replaceRow(index, [{ ...row, url: event.target.value }])}
+                  onPaste={(event) => {
+                    const text = event.clipboardData.getData("text/plain");
+                    if (!/[\r\n\t]/.test(text)) return;
+                    event.preventDefault();
+                    const pasted = pastedProxyRows(text, row.concurrency);
+                    if (pasted.length) replaceRow(index, pasted);
+                  }}
+                />
+                <Input
+                  className="h-8"
+                  inputMode="numeric"
+                  aria-label={`${t("accounts.concurrency")} ${index + 1}`}
+                  aria-invalid={!validProxyConcurrency(row.concurrency)}
+                  value={row.concurrency}
+                  onChange={(event) => replaceRow(index, [{ ...row, concurrency: event.target.value }])}
+                />
+                <button
+                  type="button"
+                  className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-40"
+                  aria-label={`${t("accounts.multiProxyRemove")} ${index + 1}`}
+                  disabled={rows.length === 1 && !row.url && row.concurrency === "1"}
+                  onClick={() => replaceRow(index, [])}
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <button
+              type="button"
+              className="flex items-center gap-1 py-1 font-medium text-primary hover:underline disabled:opacity-50"
+              onClick={() => onChange({ ...value, manual: [...rows, emptyRow] })}
+            >
+              <Plus className="size-3.5" />
+              {t("accounts.multiProxyAdd")}
+            </button>
+            <span className="text-muted-foreground">{t("accounts.multiProxyPaste")}</span>
+          </div>
+        </fieldset>
+      )}
+      {value.enabled && available.size + unavailable.length > 0 && (
+        <details open={!!value.initial?.size} className="space-y-2">
+          <summary className="cursor-pointer text-xs font-medium">
+            {t("accounts.multiProxyPool", { selected: value.values.size })}
+          </summary>
           {(available.size + unavailable.length > 5 || query) && (
             <Input
               type="search"
@@ -193,20 +281,20 @@ export default function AccountMultiProxyField({
           {keyword && options.length === 0 && (
             <p className="text-xs text-muted-foreground">{t("common.noData")}</p>
           )}
-          <p
-            aria-live="polite"
-            className={total === null ? "text-xs text-destructive" : "text-xs font-semibold"}
-          >
-            {available.size === 0 && unavailable.length === 0
-              ? t("accounts.multiProxyEmpty")
-              : total === null
-                ? t("accounts.multiProxyInvalid")
-                : t("accounts.multiProxyTotal", { total, selected: value.values.size })}
-            {total !== null && effective !== total && (
-              <span className="ml-2 text-destructive">{t("accounts.multiProxyEffective", { total: effective })}</span>
-            )}
-          </p>
-        </>
+        </details>
+      )}
+      {value.enabled && (
+        <p
+          aria-live="polite"
+          className={total === null ? "text-xs text-destructive" : "text-xs font-semibold"}
+        >
+          {total === null
+            ? t("accounts.multiProxyInvalid")
+            : t("accounts.multiProxyTotal", { total, selected })}
+          {total !== null && effective !== total && (
+            <span className="ml-2 text-destructive">{t("accounts.multiProxyEffective", { total: effective })}</span>
+          )}
+        </p>
       )}
     </div>
   );

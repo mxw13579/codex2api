@@ -15,10 +15,17 @@ export type MultiProxySource = Pick<
   | "agent_identity"
 > & { proxy_url?: string | null };
 
+interface ManualProxyRow {
+  url: string;
+  concurrency: string;
+}
+
 export interface MultiProxyDraft {
   enabled: boolean;
   values: ReadonlyMap<number, string>;
   initial?: ReadonlyMap<number, string>;
+  manual?: readonly ManualProxyRow[];
+  initialManual?: readonly ManualProxyRow[];
   initialEffective?: number;
   missingBaseOverride?: boolean;
   missingProxyUrl?: boolean;
@@ -45,17 +52,38 @@ export function accountMultiProxyDraft(
 
   const config = account.multi_proxy;
   const values = new Map<number, string>();
+  const manual: ManualProxyRow[] = [];
   for (const proxy of config?.proxies ?? []) {
-    values.set(proxy.proxy_id, String(proxy.concurrency));
+    const concurrency = String(proxy.concurrency);
+    if (proxy.proxy_id !== undefined) values.set(proxy.proxy_id, concurrency);
+    else if (proxy.proxy_url) manual.push({ url: proxy.proxy_url.trim(), concurrency });
   }
   return {
     enabled: config?.enabled ?? false,
     values,
     initial: config?.enabled ? values : undefined,
+    manual,
+    initialManual: config?.enabled ? manual : undefined,
     initialEffective: account.base_concurrency_effective,
     missingBaseOverride: account.base_concurrency_override === undefined,
     missingProxyUrl: account.proxy_url === undefined,
   };
+}
+
+export function filledProxyRows(draft: MultiProxyDraft): ManualProxyRow[] {
+  // 默认空行和刚添加的空行不影响已有绑定。
+  return (draft.manual ?? []).filter((row) => row.url.trim() || row.concurrency !== "1");
+}
+
+export function pastedProxyRows(text: string, firstConcurrency: string): ManualProxyRow[] {
+  const rows: ManualProxyRow[] = [];
+  for (const line of text.split(/\r\n?|\n/)) {
+    const [address, limit] = line.split("\t");
+    const url = address.trim();
+    if (!url) continue;
+    rows.push({ url, concurrency: limit?.trim() || (rows.length ? "1" : firstConcurrency) });
+  }
+  return rows;
 }
 
 export function validProxyConcurrency(input: string): boolean {
@@ -87,6 +115,18 @@ export function resolveMultiProxy(draft?: MultiProxyDraft, resinEnabled = false)
     if (draft.initial?.get(proxy_id) !== String(concurrency)) changed = true;
     proxies.push({ proxy_id, concurrency });
   }
+  const initialManual = draft.initialManual ?? [];
+  const manual = filledProxyRows(draft);
+  if (manual.length !== initialManual.length) changed = true;
+  for (const [index, row] of manual.entries()) {
+    const proxy_url = row.url.trim();
+    if (!proxy_url || !validProxyConcurrency(row.concurrency)) return { total: null, fields: {} };
+    const concurrency = Number(row.concurrency);
+    total += concurrency;
+    const initial = initialManual[index];
+    if (initial?.url !== proxy_url || initial.concurrency !== String(concurrency)) changed = true;
+    proxies.push({ proxy_url, concurrency });
+  }
   if (!total || !Number.isSafeInteger(total)) return { total: null, fields: {} };
   if (resinEnabled && changed) return { total: null, fields: {} };
   return { total, fields: changed ? { multi_proxy: { enabled: true, proxies } } : {} };
@@ -103,10 +143,10 @@ export function effectiveMultiProxyConcurrency(
   if (!resolved.fields.multi_proxy && draft.initialEffective !== undefined) {
     return draft.initialEffective;
   }
-  let effective = 0;
+  let effective = resolved.total;
   for (const [id, input] of draft.values) {
     const proxy = byId.get(id);
-    if (proxy && proxyIsUsable(proxy)) effective += Number(input);
+    if (!proxy || !proxyIsUsable(proxy)) effective -= Number(input);
   }
   return effective;
 }

@@ -2068,6 +2068,7 @@ export default function Accounts() {
   const [showImportPicker, setShowImportPicker] = useState(false);
   const [importTimezone, setImportTimezone] = useState("");
   const [importProxyUrl, setImportProxyUrl] = useState("");
+  const [importMultiProxy, setImportMultiProxy] = useState(newMultiProxyDraft);
   const [importCustomHeadersText, setImportCustomHeadersText] = useState("");
   const [importWorkspaceRouteID, setImportWorkspaceRouteID] = useState("");
   const [showSub2APIImport, setShowSub2APIImport] = useState(false);
@@ -2198,7 +2199,7 @@ export default function Accounts() {
   );
   const [quickGroupIds, setQuickGroupIds] = useState<number[]>([]);
   const [quickGroupSubmitting, setQuickGroupSubmitting] = useState(false);
-  // 代理徽章点开的快速绑定弹窗：只改 proxy_url 一个字段。
+  // 代理徽章直接打开代理编辑器。
   const [quickProxyAccount, setQuickProxyAccount] = useState<AccountRow | null>(
     null,
   );
@@ -3615,6 +3616,30 @@ export default function Accounts() {
     />
   );
 
+  const closeAddAccount = () => {
+    setShowAdd(false);
+    setAllowDuplicate(false);
+    setAddMethod("oauth");
+    setOauthStep("generate");
+    setOauthSession(null);
+    setOauthCallbackUrl("");
+    setOauthName("");
+    setOpenAIForm({
+      base_url: "https://api.openai.com",
+      api_key: "",
+      models: [],
+      proxy_url: "",
+    });
+    setOpenAIModelDraft("");
+    setOpenAIModelMappingText("");
+    setOpenAIModelMappingMode("form");
+    setOpenAIModelMappingEntries(emptyModelMappingEntries());
+    setSessionJson("");
+    setSessionProxyUrl("");
+    setAddCustomHeadersText("");
+    setWorkspaceRouteID("");
+  };
+
   const addProxyConfig = resolveMultiProxy(addMultiProxy, resinEnabled);
   const showAddResult = (counts?: AccountImportCounts) => {
     const feedback = accountAddFeedback(addMultiProxy.enabled, counts);
@@ -3622,11 +3647,22 @@ export default function Accounts() {
   };
   const addMultiProxyField = (
     <AccountMultiProxyField
+      key={addMethod}
       proxies={proxyPool}
       resinEnabled={resinEnabled}
       value={addMultiProxy}
       onChange={setAddMultiProxy}
     />
+  );
+
+  const addProxyFields = (
+    <>
+      {addMultiProxyField}
+      {!addMultiProxy.enabled && renderProxyInput({
+        value: addForm.proxy_url,
+        onChange: (proxy_url) => setAddForm((form) => ({ ...form, proxy_url })),
+      })}
+    </>
   );
 
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
@@ -3638,6 +3674,7 @@ export default function Accounts() {
     }
     const payload: AddAccountRequest = {
       ...addForm,
+      proxy_url: addMultiProxy.enabled ? "" : addForm.proxy_url,
       ...addProxyConfig.fields,
       ...(credential === "st" ? { refresh_token: "" } : { session_token: "" }),
       timezone: addTimezone.trim() || undefined,
@@ -3699,6 +3736,7 @@ export default function Accounts() {
       // 身份去重/合并结果（已有账号更新、重复跳过）。
       const res = await postAdminSSE("/accounts/at?stream=true", {
         ...atForm,
+        proxy_url: addMultiProxy.enabled ? "" : atForm.proxy_url,
         ...addProxyConfig.fields,
         timezone: addTimezone.trim() || undefined,
         allow_duplicate: allowDuplicate,
@@ -3795,8 +3833,16 @@ export default function Accounts() {
     }
   };
 
+  const sessionImportOptions = {
+    proxyUrl: sessionProxyUrl,
+    proxyConfig: addProxyConfig,
+    customHeadersText: addCustomHeadersText,
+    workspaceRouteID,
+    timezone: addTimezone,
+  };
+
   const handleAddSession = async () => {
-    if (!sessionJson.trim() || importing) return;
+    if (!sessionJson.trim() || importing || addProxyConfig.total === null) return;
     setSubmitting(true);
     try {
       // 解析 session JSON，构造为文件导入
@@ -3806,14 +3852,11 @@ export default function Accounts() {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
       const file = new File([blob], "session.json", { type: "application/json" });
-      const imported = await importFiles([file], "json", {
-        proxyUrl: sessionProxyUrl,
-        customHeadersText: addCustomHeadersText,
-        workspaceRouteID,
-        timezone: addTimezone,
-      });
+      const imported = await importFiles([file], "json", sessionImportOptions);
       if (!imported) return;
       setShowAdd(false);
+      setAddMultiProxy(newMultiProxyDraft());
+      setSessionProxyUrl("");
       setSessionJson("");
       setAddCustomHeadersText("");
       setWorkspaceRouteID("");
@@ -4343,16 +4386,44 @@ export default function Accounts() {
     return completed;
   };
 
+  const importProxyConfig = resolveMultiProxy(importMultiProxy, resinEnabled);
+  const fileImportOptions = {
+    proxyUrl: importProxyUrl,
+    proxyConfig: importProxyConfig,
+    importFileProxies,
+    customHeadersText: importCustomHeadersText,
+    workspaceRouteID: importWorkspaceRouteID.trim() || undefined,
+    timezone: importTimezone,
+  };
+
+  const closeImportPicker = () => {
+    setShowImportPicker(false);
+    setShowPasteImport(false);
+    setPasteImportText("");
+    setImportMultiProxy(newMultiProxyDraft());
+    setImportProxyUrl("");
+    setImportFileProxies(false);
+    setImportTimezone("");
+    setImportCustomHeadersText("");
+    setImportWorkspaceRouteID("");
+  };
+
   const importFiles = async (
     files: File[],
     format: "txt" | "json" | "json_at" | "at_txt",
     options: {
       proxyUrl?: string;
+      proxyConfig?: ReturnType<typeof resolveMultiProxy>;
+      importFileProxies?: boolean;
       customHeadersText?: string;
       workspaceRouteID?: string;
       timezone?: string;
     } = {},
   ) => {
+    if (options.proxyConfig?.total === null) {
+      showToast(t("accounts.multiProxyInvalid"), "error");
+      return false;
+    }
     const parsedCustomHeaders = parseCustomHeadersText(options.customHeadersText ?? "");
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
@@ -4412,13 +4483,15 @@ export default function Accounts() {
     // 本次导入注册进代理池的代理统计,跨批累加后在结束 toast 里汇报。
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
-    const carriesFileProxies = importFileProxies && isJSON;
+    const multiProxy = options.proxyConfig?.fields.multi_proxy;
+    const carriesFileProxies = !multiProxy && options.importFileProxies && isJSON;
+    const trimmedImportProxy = multiProxy ? "" : options.proxyUrl?.trim();
 
     const makeForm = (batch: File[]) => {
       const formData = new FormData();
       if (format !== "txt") formData.append("format", format);
-      const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
       if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
+      if (multiProxy) formData.append("multi_proxy", JSON.stringify(multiProxy));
       const timezone = options.timezone?.trim();
       if (timezone) formData.append("timezone", timezone);
       if (carriesFileProxies) formData.append("import_proxy", "true");
@@ -4611,6 +4684,23 @@ export default function Accounts() {
     });
   };
 
+  const importDroppedFiles = async (jsonFiles: File[], txtFiles: File[]) => {
+    // 页面直接拖放只使用当前打开的导入表单，避免沿用上一次填写的代理。
+    const fromSession = showAdd && addMethod === "session";
+    const options = showImportPicker
+      ? fileImportOptions
+      : fromSession ? sessionImportOptions : undefined;
+    const imported = await runMixedAccountImport(
+      jsonFiles.length > 0,
+      txtFiles.length > 0,
+      () => importFiles(jsonFiles, "json", options),
+      () => importFiles(txtFiles, "txt", options),
+    );
+    if (!imported) return;
+    if (showImportPicker) closeImportPicker();
+    if (fromSession) closeAddAccount();
+  };
+
   const handleDrop = async (e: DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -4659,12 +4749,7 @@ export default function Accounts() {
         (f) => f.name.split(".").pop()?.toLowerCase() === "json",
       );
 
-      await runMixedAccountImport(
-        jsonFiles.length > 0,
-        txtFiles.length > 0,
-        () => importFiles(jsonFiles, "json"),
-        () => importFiles(txtFiles, "txt"),
-      );
+      await importDroppedFiles(jsonFiles, txtFiles);
       return;
     }
 
@@ -4684,18 +4769,7 @@ export default function Accounts() {
       }
     }
 
-    await runMixedAccountImport(
-      jsonFiles.length > 0,
-      txtFiles.length > 0,
-      () => importFiles(jsonFiles, "json"),
-      () => importFiles(txtFiles, "txt"),
-    );
-  };
-
-  const fileImportOptions = {
-    customHeadersText: importCustomHeadersText,
-    workspaceRouteID: importWorkspaceRouteID.trim() || undefined,
-    timezone: importTimezone,
+    await importDroppedFiles(jsonFiles, txtFiles);
   };
 
   const handleFileImport = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -4705,7 +4779,7 @@ export default function Accounts() {
       showToast(t("accounts.selectTxtFile"), "error");
       return;
     }
-    setShowImportPicker(false);
+    closeImportPicker();
     await importFiles(files, "txt", fileImportOptions);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
@@ -4713,7 +4787,7 @@ export default function Accounts() {
   const handleJsonImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (!files || files.length === 0) return;
-    setShowImportPicker(false);
+    closeImportPicker();
     await importFiles(Array.from(files), "json", fileImportOptions);
     if (jsonInputRef.current) jsonInputRef.current.value = "";
   };
@@ -4721,7 +4795,7 @@ export default function Accounts() {
   const handleJsonAtImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (!files || files.length === 0) return;
-    setShowImportPicker(false);
+    closeImportPicker();
     await importFiles(Array.from(files), "json_at", fileImportOptions);
     if (jsonAtInputRef.current) jsonAtInputRef.current.value = "";
   };
@@ -4733,7 +4807,7 @@ export default function Accounts() {
       showToast(t("accounts.selectTxtFile"), "error");
       return;
     }
-    setShowImportPicker(false);
+    closeImportPicker();
     await importFiles(files, "at_txt", fileImportOptions);
     if (atFileInputRef.current) atFileInputRef.current.value = "";
   };
@@ -4741,7 +4815,6 @@ export default function Accounts() {
   const handleFolderImport = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
     if (!files || files.length === 0) return;
-    setShowImportPicker(false);
 
     const validFiles = Array.from(files).filter((f) => {
       const ext = f.name.split(".").pop()?.toLowerCase();
@@ -4761,6 +4834,7 @@ export default function Accounts() {
       (f) => f.name.split(".").pop()?.toLowerCase() === "json",
     );
 
+    closeImportPicker();
     try {
       await runMixedAccountImport(
         jsonFiles.length > 0,
@@ -4787,9 +4861,7 @@ export default function Accounts() {
     const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
     const file = new File([blob], "paste.json", { type: "application/json" });
     const imported = await importFiles([file], "json", fileImportOptions);
-    if (!imported) return;
-    setShowPasteImport(false);
-    setPasteImportText("");
+    if (imported) closeImportPicker();
   };
 
   const handleExport = async (
@@ -6334,10 +6406,7 @@ export default function Accounts() {
     openQuickConfig: (account) => setQuickConfigAccount(account),
     openChannelMonitor: (account) => setChannelMonitorAccount(account),
     openQuickGroupEditor,
-    openQuickProxyEditor: (account) => {
-      if (account.multi_proxy?.enabled) setQuickConfigAccount(account);
-      else setQuickProxyAccount(account);
-    },
+    openQuickProxyEditor: (account) => setQuickProxyAccount(account),
     openHrefEditor: (account) => setHrefAccount(account),
     openHref: (account) => {
       if (!openAccountHref(account)) {
@@ -6790,10 +6859,7 @@ export default function Accounts() {
                         size="sm"
                         className="shrink-0"
                         disabled={importing}
-                        onClick={() => {
-                          setImportTimezone("");
-                          setShowImportPicker(true);
-                        }}
+                        onClick={() => setShowImportPicker(true)}
                       >
                         <Upload className="size-3.5" />
                         <span className="hidden md:inline">
@@ -8098,29 +8164,7 @@ export default function Accounts() {
             show={showAdd}
             title={t("accounts.addTitle")}
             contentClassName="sm:max-w-[780px]"
-            onClose={() => {
-              setShowAdd(false);
-              setAllowDuplicate(false);
-              setAddMethod("oauth");
-              setOauthStep("generate");
-              setOauthSession(null);
-              setOauthCallbackUrl("");
-              setOauthName("");
-              setOpenAIForm({
-                base_url: "https://api.openai.com",
-                api_key: "",
-                models: [],
-                proxy_url: "",
-              });
-              setOpenAIModelDraft("");
-              setOpenAIModelMappingText("");
-              setOpenAIModelMappingMode("form");
-              setOpenAIModelMappingEntries(emptyModelMappingEntries());
-              setSessionJson("");
-              setSessionProxyUrl("");
-              setAddCustomHeadersText("");
-              setWorkspaceRouteID("");
-            }}
+            onClose={closeAddAccount}
             footer={
               <>
                 {(addMethod === "rt" ||
@@ -8137,32 +8181,7 @@ export default function Accounts() {
                     {t("accounts.allowDuplicate")}
                   </label>
                 )}
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    setShowAdd(false);
-                    setAllowDuplicate(false);
-                    setAddMethod("oauth");
-                    setOauthStep("generate");
-                    setOauthSession(null);
-                    setOauthCallbackUrl("");
-                    setOauthName("");
-                    setOpenAIForm({
-                      base_url: "https://api.openai.com",
-                      api_key: "",
-                      models: [],
-                      proxy_url: "",
-                    });
-                    setOpenAIModelDraft("");
-                    setOpenAIModelMappingText("");
-                    setOpenAIModelMappingMode("form");
-                    setOpenAIModelMappingEntries(emptyModelMappingEntries());
-                    setSessionJson("");
-                    setSessionProxyUrl("");
-                    setAddCustomHeadersText("");
-                    setWorkspaceRouteID("");
-                  }}
-                >
+                <Button variant="outline" onClick={closeAddAccount}>
                   {t("common.cancel")}
                 </Button>
                 {addMethod === "rt" ? (
@@ -8189,7 +8208,7 @@ export default function Accounts() {
                 ) : addMethod === "session" ? (
                   <Button
                     onClick={() => void handleAddSession()}
-                    disabled={importing || submitting || !sessionJson.trim()}
+                    disabled={importing || submitting || addProxyConfig.total === null || !sessionJson.trim()}
                   >
                     {submitting ? t("accounts.adding") : t("accounts.submit")}
                   </Button>
@@ -8319,6 +8338,18 @@ export default function Accounts() {
                 <Fingerprint className="size-3.5" />
                 {t("accounts.addMethodAgentIdentity")}
               </button>
+              <button
+                type="button"
+                disabled={importing || submitting || agentIdentityFilesImporting || oauthGenerating || oauthCompleting}
+                onClick={() => {
+                  closeAddAccount();
+                  setShowImportPicker(true);
+                }}
+                className="flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-sm font-semibold text-muted-foreground transition-all hover:text-foreground disabled:opacity-50"
+              >
+                <Upload className="size-3.5" />
+                {t("accounts.importFile")}
+              </button>
             </div>
 
             {addMethod === "rt" ? (
@@ -8340,15 +8371,7 @@ export default function Accounts() {
                     rows={6}
                   />
                 </div>
-                {renderProxyInput({
-                  value: addForm.proxy_url,
-                  onChange: (value) =>
-                    setAddForm((form) => ({
-                      ...form,
-                      proxy_url: value,
-                    })),
-                })}
-                {addMultiProxyField}
+                {addProxyFields}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -8375,15 +8398,7 @@ export default function Accounts() {
                     rows={6}
                   />
                 </div>
-                {renderProxyInput({
-                  value: addForm.proxy_url,
-                  onChange: (value) =>
-                    setAddForm((form) => ({
-                      ...form,
-                      proxy_url: value,
-                    })),
-                })}
-                {addMultiProxyField}
+                {addProxyFields}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -8413,15 +8428,11 @@ export default function Accounts() {
                     rows={6}
                   />
                 </div>
-                {renderProxyInput({
-                  value: atForm.proxy_url,
-                  onChange: (value) =>
-                    setAtForm((form) => ({
-                      ...form,
-                      proxy_url: value,
-                    })),
-                })}
                 {addMultiProxyField}
+                {!addMultiProxy.enabled && renderProxyInput({
+                  value: atForm.proxy_url,
+                  onChange: (proxy_url) => setAtForm((form) => ({ ...form, proxy_url })),
+                })}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -8448,7 +8459,8 @@ export default function Accounts() {
                     rows={10}
                   />
                 </div>
-                {renderProxyInput({
+                {addMultiProxyField}
+                {!addMultiProxy.enabled && renderProxyInput({
                   value: sessionProxyUrl,
                   label: t("accounts.importProxyLabel"),
                   onChange: setSessionProxyUrl,
@@ -8955,21 +8967,27 @@ export default function Accounts() {
             show={showImportPicker}
             title={t("accounts.importTitle")}
             contentClassName="sm:max-w-[640px]"
-            onClose={() => {
-              setShowImportPicker(false);
-              setShowPasteImport(false);
-              setPasteImportText('');
-            }}
+            onClose={closeImportPicker}
           >
             <div className="mb-4 space-y-1.5">
-              {renderProxyInput({
-                value: importProxyUrl,
-                label: t("accounts.importProxyLabel"),
-                onChange: setImportProxyUrl,
-              })}
-              <p className="text-[11px] text-muted-foreground">
-                {t("accounts.importProxyHint")}
-              </p>
+              <AccountMultiProxyField
+                proxies={proxyPool}
+                resinEnabled={resinEnabled}
+                value={importMultiProxy}
+                onChange={setImportMultiProxy}
+              />
+              {importMultiProxy.enabled ? (
+                <p className="text-xs text-muted-foreground">{t("accounts.multiProxyNewOnly")}</p>
+              ) : (
+                <>
+                  {renderProxyInput({
+                    value: importProxyUrl,
+                    label: t("accounts.importProxyLabel"),
+                    onChange: setImportProxyUrl,
+                  })}
+                  <p className="text-[11px] text-muted-foreground">{t("accounts.importProxyHint")}</p>
+                </>
+              )}
               <NewAccountTimezoneField value={importTimezone} onChange={setImportTimezone} />
               {renderCustomHeadersTextarea({
                 value: importCustomHeadersText,
@@ -8988,18 +9006,20 @@ export default function Accounts() {
                 />
                 {t("accounts.allowDuplicate")}
               </label>
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                <input
-                  type="checkbox"
-                  className="size-3.5"
-                  checked={importFileProxies}
-                  onChange={(e) => setImportFileProxies(e.target.checked)}
-                />
-                {t("accounts.importFileProxies")}
-              </label>
-              <p className="text-[11px] text-muted-foreground">
-                {t("accounts.importFileProxiesHint")}
-              </p>
+              {!importMultiProxy.enabled && (
+                <>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="size-3.5"
+                      checked={importFileProxies}
+                      onChange={(e) => setImportFileProxies(e.target.checked)}
+                    />
+                    {t("accounts.importFileProxies")}
+                  </label>
+                  <p className="text-[11px] text-muted-foreground">{t("accounts.importFileProxiesHint")}</p>
+                </>
+              )}
               <div className="space-y-1.5 pt-1">
                 <label className="text-xs font-medium text-foreground">
                   {t("accounts.importGroupsLabel")}
@@ -9026,13 +9046,13 @@ export default function Accounts() {
                 </p>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <fieldset
+              className="grid min-w-0 grid-cols-2 gap-3 disabled:opacity-50"
+              disabled={importing || importProxyConfig.total === null}
+            >
               <button
                 className="flex items-center gap-3 rounded-xl border border-border px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                onClick={() => {
-                  setShowImportPicker(false);
-                  fileInputRef.current?.click();
-                }}
+                onClick={() => fileInputRef.current?.click()}
               >
                 <FileText className="size-5 shrink-0 text-muted-foreground" />
                 <div>
@@ -9046,10 +9066,7 @@ export default function Accounts() {
               </button>
               <button
                 className="flex items-center gap-3 rounded-xl border border-border px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                onClick={() => {
-                  setShowImportPicker(false);
-                  jsonInputRef.current?.click();
-                }}
+                onClick={() => jsonInputRef.current?.click()}
               >
                 <FileJson className="size-5 shrink-0 text-muted-foreground" />
                 <div>
@@ -9063,10 +9080,7 @@ export default function Accounts() {
               </button>
               <button
                 className="flex items-center gap-3 rounded-xl border border-border px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                onClick={() => {
-                  setShowImportPicker(false);
-                  jsonAtInputRef.current?.click();
-                }}
+                onClick={() => jsonAtInputRef.current?.click()}
               >
                 <FileJson className="size-5 shrink-0 text-muted-foreground" />
                 <div>
@@ -9080,10 +9094,7 @@ export default function Accounts() {
               </button>
               <button
                 className="flex items-center gap-3 rounded-xl border border-border px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                onClick={() => {
-                  setShowImportPicker(false);
-                  atFileInputRef.current?.click();
-                }}
+                onClick={() => atFileInputRef.current?.click()}
               >
                 <Fingerprint className="size-5 shrink-0 text-muted-foreground" />
                 <div>
@@ -9097,10 +9108,7 @@ export default function Accounts() {
               </button>
               <button
                 className="flex items-center gap-3 rounded-xl border border-border px-4 py-3 text-left hover:bg-muted/50 transition-colors"
-                onClick={() => {
-                  setShowImportPicker(false);
-                  folderInputRef.current?.click();
-                }}
+                onClick={() => folderInputRef.current?.click()}
               >
                 <FolderOpen className="size-5 shrink-0 text-muted-foreground" />
                 <div>
@@ -9129,7 +9137,7 @@ export default function Accounts() {
                   </div>
                 </div>
               </button>
-            </div>
+            </fieldset>
 
             {showPasteImport && (
               <div className="mt-4 space-y-3">
@@ -9152,7 +9160,7 @@ export default function Accounts() {
                   </Button>
                   <Button
                     onClick={() => void handlePasteImport()}
-                    disabled={importing || !pasteImportText.trim()}
+                    disabled={importing || importProxyConfig.total === null || !pasteImportText.trim()}
                   >
                     {t("accounts.submit")}
                   </Button>
@@ -10532,6 +10540,7 @@ export default function Accounts() {
           </Modal>
 
           <AccountProxyQuickEditor
+            allowMultiProxy
             account={quickProxyAccount}
             accountLabel={
               quickProxyAccount ? formatAccountName(quickProxyAccount) : ""

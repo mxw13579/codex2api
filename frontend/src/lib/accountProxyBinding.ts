@@ -151,7 +151,8 @@ export function resolveAccountProxyBinding(
 
   if (account?.multi_proxy?.enabled) {
     const usable = !ctx.resinEnabled && account.base_concurrency_effective !== 0 &&
-      account.multi_proxy.proxies.some(({ proxy_id }) => {
+      account.multi_proxy.proxies.some(({ proxy_id, proxy_url }) => {
+        if (proxy_id === undefined) return Boolean(proxy_url?.trim());
         const proxy = ctx.byId.get(proxy_id);
         return proxy && proxyIsUsable(proxy);
       });
@@ -239,6 +240,15 @@ export function formatProxyDisplayURL(url: string): string {
     return `${parsed.protocol}//***:***@${parsed.host}`;
   } catch {
     return target;
+  }
+}
+
+export function formatProxyEndpoint(url: string): string {
+  try {
+    const { protocol, host } = new URL(url);
+    return host ? `${protocol}//${host}` : "***";
+  } catch {
+    return "***";
   }
 }
 

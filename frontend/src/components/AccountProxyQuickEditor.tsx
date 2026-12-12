@@ -6,7 +6,14 @@ import { Loader2, Unlink, Zap } from "lucide-react";
 import { api, type ProxyRow } from "../api";
 import { useToast } from "../hooks/useToast";
 import { getErrorMessage } from "../utils/error";
+import {
+  accountMultiProxyDraft,
+  resolveMultiProxy,
+  type MultiProxyDraft,
+  type MultiProxySource,
+} from "../lib/accountMultiProxy";
 import type { ProxyBindingContext } from "../lib/accountProxyBinding";
+import AccountMultiProxyField from "./AccountMultiProxyField";
 import AccountProxyBadge from "./AccountProxyBadge";
 import Modal from "./Modal";
 import { ProxyPoolSelect } from "./ProxyPoolSelect";
@@ -28,9 +35,8 @@ function isValidProxyInput(url: string): boolean {
   }
 }
 
-export interface ProxyQuickEditorAccount {
+export interface ProxyQuickEditorAccount extends MultiProxySource {
   id: number;
-  proxy_url?: string | null;
   group_ids?: number[] | null;
 }
 
@@ -40,17 +46,17 @@ interface AccountProxyQuickEditorProps {
   accountLabel: string;
   proxies: ProxyRow[];
   ctx: ProxyBindingContext;
+  allowMultiProxy?: boolean;
   onClose: () => void;
   onSaved: () => void | Promise<void>;
 }
 
-// 只改 proxy_url 一个字段的小弹窗：从账号列表的代理徽章直达，省掉"进编辑页→
-// 翻到网络那一栏→连带提交整张表单"的绕路。
 export default function AccountProxyQuickEditor({
   account,
   accountLabel,
   proxies,
   ctx,
+  allowMultiProxy = false,
   onClose,
   onSaved,
 }: AccountProxyQuickEditorProps) {
@@ -58,6 +64,7 @@ export default function AccountProxyQuickEditor({
   const { showToast } = useToast();
 
   const [value, setValue] = useState("");
+  const [multiProxy, setMultiProxy] = useState<MultiProxyDraft>();
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [syncedId, setSyncedId] = useState<number | null>(null);
@@ -66,12 +73,14 @@ export default function AccountProxyQuickEditor({
   if (accountID !== syncedId) {
     setSyncedId(accountID);
     setValue((account?.proxy_url ?? "").trim());
+    setMultiProxy(allowMultiProxy && account ? accountMultiProxyDraft(account) : undefined);
   }
 
   const busy = saving || testing;
   const trimmed = value.trim();
   const boundURL = (account?.proxy_url ?? "").trim();
-  const dirty = trimmed !== boundURL;
+  const { fields, total } = resolveMultiProxy(multiProxy, ctx.resinEnabled);
+  const dirty = Boolean(fields.multi_proxy) || (!multiProxy?.enabled && trimmed !== boundURL);
 
   const handleTest = async () => {
     if (!trimmed || testing) return;
@@ -112,18 +121,24 @@ export default function AccountProxyQuickEditor({
   };
 
   const submit = async (nextURL: string) => {
-    if (!account || saving) return;
-    if (nextURL && !isValidProxyInput(nextURL)) {
+    if (!account || busy || total === null) return;
+    // 切换多代理时只提交变更，保留原维护代理和手动并发（精简列表可能未返回这些值）。
+    const changeURL = !multiProxy?.enabled && nextURL !== boundURL;
+    if (!changeURL && !fields.multi_proxy) return;
+    if (changeURL && nextURL && !isValidProxyInput(nextURL)) {
       showToast(t("accounts.proxyQuickInvalid"), "error");
       return;
     }
     setSaving(true);
     try {
-      await api.updateAccountScheduler(account.id, { proxy_url: nextURL });
+      await api.updateAccountScheduler(account.id, {
+        ...fields,
+        ...(changeURL ? { proxy_url: nextURL } : {}),
+      });
       showToast(
-        nextURL
-          ? t("accounts.proxyQuickSaveDone")
-          : t("accounts.proxyQuickUnbindDone"),
+        changeURL && !nextURL
+          ? t("accounts.proxyQuickUnbindDone")
+          : t("accounts.proxyQuickSaveDone"),
       );
       await onSaved();
       onClose();
@@ -148,22 +163,24 @@ export default function AccountProxyQuickEditor({
       }}
       footer={
         <>
-          <Button
-            type="button"
-            variant="outline"
-            className="mr-auto gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            disabled={busy || !boundURL}
-            onClick={() => void submit("")}
-          >
-            <Unlink className="size-3.5" />
-            {t("accounts.proxyQuickUnbind")}
-          </Button>
+          {!multiProxy?.enabled && (
+            <Button
+              type="button"
+              variant="outline"
+              className="mr-auto gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={busy || !boundURL}
+              onClick={() => void submit("")}
+            >
+              <Unlink className="size-3.5" />
+              {t("accounts.proxyQuickUnbind")}
+            </Button>
+          )}
           <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
             {t("common.cancel")}
           </Button>
           <Button
             type="button"
-            disabled={busy || !dirty}
+            disabled={busy || total === null || !dirty}
             onClick={() => void submit(trimmed)}
           >
             {saving ? <Loader2 className="size-4 animate-spin" /> : null}
@@ -181,10 +198,22 @@ export default function AccountProxyQuickEditor({
             <span className="text-xs">{t("accounts.proxyQuickCurrent")}</span>
             <AccountProxyBadge account={account} ctx={ctx} />
           </div>
-          <div className="mt-2 text-xs">{t("accounts.proxyQuickDesc")}</div>
+          {!multiProxy?.enabled && (
+            <div className="mt-2 text-xs">{t("accounts.proxyQuickDesc")}</div>
+          )}
         </div>
 
-        <div className="space-y-2.5">
+        {multiProxy && (
+          <fieldset key={accountID} className="min-w-0" disabled={busy}>
+            <AccountMultiProxyField
+              proxies={proxies}
+              resinEnabled={ctx.resinEnabled}
+              value={multiProxy}
+              onChange={setMultiProxy}
+            />
+          </fieldset>
+        )}
+        <div className="space-y-2.5" hidden={multiProxy?.enabled}>
           <label className="block text-sm font-semibold text-muted-foreground">
             {t("accounts.proxyUrl")}
           </label>

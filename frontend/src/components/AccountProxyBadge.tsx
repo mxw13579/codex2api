@@ -4,6 +4,7 @@ import { AlertTriangle, Globe, Plus } from "lucide-react";
 import {
   formatProxyCountry,
   formatProxyDisplayURL,
+  formatProxyEndpoint,
   formatProxyEgressSummary,
   formatProxyShortName,
   proxyIsUsable,
@@ -69,15 +70,15 @@ export default function AccountProxyBadge({
       const lines = [];
       if (ctx.resinEnabled) lines.push(t("accounts.multiProxyResin"));
       if (effective !== undefined) lines.push(t("accounts.multiProxyEffective", { total: effective }));
-      for (const { proxy_id, concurrency } of proxies) {
-        const proxy = ctx.byId.get(proxy_id);
+      for (const { proxy_id, proxy_url, concurrency } of proxies) {
+        const proxy = proxy_id === undefined ? ctx.managed.get(proxy_url ?? "") : ctx.byId.get(proxy_id);
         const country = formatProxyCountry(proxy) || unknown;
         countries.set(country, (countries.get(country) ?? 0) + 1);
         const name = proxy ? formatProxyShortName(proxy, proxy.url) : "";
         const ip = proxy?.test_status === "success" ? proxy.test_ip?.trim() : "";
-        const unavailable = !proxy || !proxyIsUsable(proxy);
+        const unavailable = proxy_id !== undefined && (!proxy || !proxyIsUsable(proxy));
         lines.push([
-          `#${proxy_id} ${country}`,
+          proxy_url ? `${formatProxyEndpoint(proxy_url)} ${country}` : `#${proxy_id} ${country}`,
           ip,
           name !== proxy?.url.trim() && name,
           `${t("accounts.multiProxyLimit")} ${concurrency}`,

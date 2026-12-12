@@ -52,19 +52,11 @@ import {
 } from "../lib/usageFormat";
 import {
   formatProxyCountry,
+  formatProxyEndpoint,
   proxyIsUsable,
   type ProxyBindingContext,
 } from "../lib/accountProxyBinding";
 import { shouldHandleAccountDetailKeyNavigation } from "../lib/accountDetailSheetKeyboard";
-
-function formatMaintenanceProxy(url: string): string {
-  try {
-    const { protocol, host } = new URL(url);
-    return host ? `${protocol}//${host}` : "***";
-  } catch {
-    return "***";
-  }
-}
 
 function isFutureTime(value?: string): boolean {
   if (!value) return false;
@@ -534,14 +526,18 @@ export default function AccountDetailSheet({
                     </p>
                   )}
                   <ul className="max-h-64 divide-y divide-border overflow-y-auto">
-                    {multiProxy.proxies.map(({ proxy_id, concurrency }) => {
-                      const proxy = proxyBindingCtx?.byId.get(proxy_id);
+                    {multiProxy.proxies.map(({ proxy_id, proxy_url, concurrency }, index) => {
+                      const proxy = proxy_id === undefined
+                        ? proxyBindingCtx?.managed.get(proxy_url ?? "")
+                        : proxyBindingCtx?.byId.get(proxy_id);
                       const ip = proxy?.test_status === "success" && proxy.test_ip?.trim();
-                      const unavailable = proxyBindingCtx?.resinEnabled || !proxy || !proxyIsUsable(proxy);
+                      const unavailable = proxyBindingCtx?.resinEnabled || (proxy_id !== undefined && (!proxy || !proxyIsUsable(proxy)));
                       return (
-                        <li key={proxy_id} className="space-y-1 px-3 py-2.5">
+                        <li key={proxy_id ?? `manual-${index}`} className="space-y-1 px-3 py-2.5">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <span className="font-mono text-muted-foreground">#{proxy_id}</span>
+                            <span className="break-all font-mono text-muted-foreground">
+                              {proxy_url ? formatProxyEndpoint(proxy_url) : `#${proxy_id}`}
+                            </span>
                             <span className="break-words font-medium">
                               {formatProxyCountry(proxy) || t("accounts.multiProxyUnknownCountry")}
                             </span>
@@ -562,7 +558,7 @@ export default function AccountDetailSheet({
                   {account.proxy_url && (
                     <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 p-3">
                       <span className="text-muted-foreground">{t("accounts.multiProxyMaintenance")}</span>
-                      <span className="break-all font-mono">{formatMaintenanceProxy(account.proxy_url)}</span>
+                      <span className="break-all font-mono">{formatProxyEndpoint(account.proxy_url)}</span>
                     </div>
                   )}
                 </div>

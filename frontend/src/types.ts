@@ -467,7 +467,7 @@ export interface SubscriptionRefreshResponse {
 
 export interface AccountMultiProxy {
   enabled: boolean
-  proxies: Array<{ proxy_id: number; concurrency: number }>
+  proxies: Array<{ proxy_id?: number; proxy_url?: string; concurrency: number }>
 }
 
 export interface AccountRow {

@@ -7,6 +7,7 @@ import {
   effectiveMultiProxyConcurrency,
   inheritedBaseConcurrency,
   newMultiProxyDraft,
+  pastedProxyRows,
   resolveMultiProxy,
   schedulerConcurrencyFields,
 } from "./accountMultiProxy.ts";
@@ -37,6 +38,85 @@ test("manual creation starts empty, totals unique proxy IDs and omits disabled s
   assert.deepEqual(resolveMultiProxy(draft), { total: 5, fields: { multi_proxy: config } });
   assert.deepEqual(resolveMultiProxy({ ...draft, enabled: false }).fields, {});
   assert.deepEqual(newMultiProxyDraft(), { enabled: false, values: new Map() });
+});
+
+test("multiline and spreadsheet paste create URL-only exits without a proxy pool", () => {
+  const manual = pastedProxyRows("\r\n  exit-a  \r\n\nexit-b\t 3 \nexit-c\r", "2");
+  assert.deepEqual(manual, [
+    { url: "exit-a", concurrency: "2" },
+    { url: "exit-b", concurrency: "3" },
+    { url: "exit-c", concurrency: "1" },
+  ]);
+  const draft = { ...newMultiProxyDraft(), enabled: true, manual };
+  const resolved = resolveMultiProxy(draft);
+  assert.equal(resolved.total, 6);
+  assert.equal(effectiveMultiProxyConcurrency(draft, resolved, new Map(), false), 6);
+  assert.deepEqual(resolved.fields.multi_proxy, {
+    enabled: true,
+    proxies: [
+      { proxy_url: "exit-a", concurrency: 2 },
+      { proxy_url: "exit-b", concurrency: 3 },
+      { proxy_url: "exit-c", concurrency: 1 },
+    ],
+  });
+  assert.deepEqual(resolveMultiProxy({ ...draft, enabled: false }).fields, {});
+  assert.equal(resolveMultiProxy(draft, true).total, null);
+});
+
+test("blank default rows are optional but each filled exit needs a positive safe integer", () => {
+  const blank = { url: "  ", concurrency: "1" };
+  const draft = { ...newMultiProxyDraft(), enabled: true, manual: [blank] };
+  assert.equal(resolveMultiProxy(draft).total, null);
+  draft.values.set(7, "2");
+  assert.equal(resolveMultiProxy(draft).total, 2);
+  for (const concurrency of ["", "0", "-2", "1.5", "1e2", "9007199254740991"]) {
+    draft.manual = [{ url: "exit-a", concurrency }];
+    assert.equal(resolveMultiProxy(draft).total, null);
+  }
+  draft.manual = [{ ...blank, concurrency: "3" }];
+  assert.equal(resolveMultiProxy(draft).total, null);
+});
+
+test("mixed bindings retain IDs and server capacity until a manual exit changes", () => {
+  const multi_proxy = {
+    enabled: true,
+    proxies: [
+      { proxy_id: 7, proxy_url: "pool-entry", concurrency: 2 },
+      { proxy_url: "exit-a", concurrency: 3 },
+      { proxy_url: "exit-b", concurrency: 4 },
+    ],
+  };
+  const form = formStateFromAccount({ ...account, multi_proxy, base_concurrency_effective: 5 });
+  const draft = form.multiProxy;
+  assert.deepEqual(draft.manual, [{ url: "exit-a", concurrency: "3" }, { url: "exit-b", concurrency: "4" }]);
+  draft.manual = [{ url: " exit-a ", concurrency: "03" }, draft.manual[1], { url: "", concurrency: "1" }];
+  assert.deepEqual(resolveMultiProxy(draft, true), { total: 9, fields: {} });
+  assert.equal(effectiveMultiProxyConcurrency(draft, resolveMultiProxy(draft), new Map(), false), 5);
+  draft.manual = [{ url: " exit-c ", concurrency: "3" }, draft.manual[1]];
+  assert.deepEqual(buildQuickConfigSavePayload(form, true).payload.multi_proxy.proxies, [
+    { proxy_id: 7, concurrency: 2 },
+    { proxy_url: "exit-c", concurrency: 3 },
+    { proxy_url: "exit-b", concurrency: 4 },
+  ]);
+  assert.equal(effectiveMultiProxyConcurrency(draft, resolveMultiProxy(draft), new Map(), false), 7);
+  assert.equal(resolveMultiProxy(draft, true).total, null);
+  draft.manual = [];
+  assert.deepEqual(resolveMultiProxy(draft).fields.multi_proxy.proxies, [config.proxies[0]]);
+});
+
+test("manual-only bindings can be switched off, restored and edited", () => {
+  const multi_proxy = { enabled: true, proxies: [{ proxy_url: "exit-a", concurrency: 2 }] };
+  const draft = accountMultiProxyDraft({ ...account, multi_proxy });
+  draft.enabled = false;
+  assert.deepEqual(schedulerConcurrencyFields(draft, 4, account.proxy_url), {
+    multi_proxy: { enabled: false, proxies: [] }, base_concurrency_override: 4, proxy_url: account.proxy_url,
+  });
+  draft.enabled = true;
+  assert.deepEqual(schedulerConcurrencyFields(draft, 4, account.proxy_url), {});
+  draft.manual = [{ url: "exit-a", concurrency: "5" }];
+  assert.deepEqual(schedulerConcurrencyFields(draft, 4, account.proxy_url), {
+    multi_proxy: { enabled: true, proxies: [{ proxy_url: "exit-a", concurrency: 5 }] },
+  });
 });
 
 test("an enabled draft requires at least one proxy and positive integer limits", () => {
