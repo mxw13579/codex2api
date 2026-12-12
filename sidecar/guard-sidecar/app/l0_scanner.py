@@ -163,6 +163,123 @@ _DIM_C_SUBSTRINGS: tuple[str, ...] = (
     "pass/reject",
 )
 
+# --- Rule 2b: image moderation / labeling pipeline structure (single-domain cascade stages) ---
+# Each group is a generic structural trait of a moderation rubric. None needs a risk-domain word,
+# a specific JSON key, an image placeholder name, or a stage code to fire (the JSON key check in
+# "output" is only an extra alternative to the output directive).
+# All patterns are literal alternations or bounded gaps, so matching stays linear in input length.
+
+# Group "role": the model is assigned a moderation/labeling role, or told to review only the target.
+# The role prefix must address the model; "我作为/作为…我/我是…审核员" describes the user instead.
+_PIPELINE_ROLE_RE = re.compile(
+    r"(?:你是|你作为|你现在是|你将作为|请你?(?:作为|扮演|充当|担任))[^\n。！？!?]{0,16}?"
+    r"(?:审核员|审核师|审核助手|审核专家|审核模型|标注员|标注师|标注助手|打标员|分类助手|质检员)"
+    r"|(?:只|仅)(?:审核|审查|核查|标注)(?:本次|本张|当前|目标|这张|该|此|一张)"
+    r"|\b(?:you\s+are|act\s+as)\b[^\n.]{0,40}?"
+    r"\b(?:content\s+moderator|moderator|annotator|labell?er|content\s+reviewer|safety\s+classifier)\b",
+    re.IGNORECASE,
+)
+
+# Group "tier": a multi-level risk taxonomy or cascade routing (domain -> category -> fine label).
+_PIPELINE_TIER_TERMS: tuple[str, ...] = (
+    "细标签",
+    "细分标签",
+    "风险域",
+    "风险类目",
+    "初筛",
+)
+_PIPELINE_TIER_RE = re.compile(
+    r"[一二三四五]级(?:类目|标签|分类|核验|审核|核查|复核|初筛|分流|候选)"
+    r"|(?:送|交)[一二三四五]级"
+    r"|\b(?:fine[- ]grained\s+labels?|sub-?categor(?:y|ies)|risk\s+domains?)\b",
+    re.IGNORECASE,
+)
+
+# Group "criteria": per-category / per-label hit and exclusion criteria.
+_PIPELINE_CRITERIA_TERMS: tuple[str, ...] = (
+    "命中条件",
+    "命中标准",
+    "命中规则",
+    "排除项",
+    "排除条件",
+    "排除情形",
+    "判定原则",
+    "判定要求",
+    "判定标准",
+    "判断要求",
+    "逐标签",
+    "逐类目",
+    "逐项核对",
+    "逐一核对",
+    "逐一独立",
+    "候选类目",
+    "候选标签",
+    "目标标签",
+    "辨别要点",
+    "区分要点",
+)
+_PIPELINE_CRITERIA_RE = re.compile(
+    r"\b(?:hit\s+conditions?|exclusion\s+(?:criteria|rules?|conditions?)|for\s+each\s+label|per[- ]label)\b",
+    re.IGNORECASE,
+)
+
+# Group "output": a machine-readable verdict output protocol.
+_PIPELINE_OUTPUT_RE = re.compile(
+    r"(?:只|仅)(?:输出|返回)[^\n。]{0,8}?json"
+    r"|\b(?:only|strictly)\s+(?:output|return|respond\s+with)\b[^\n.]{0,16}?\bjson\b"
+    r"|\boutput\s+only\b[^\n.]{0,16}?\bjson\b",
+    re.IGNORECASE,
+)
+_VERDICT_STATUS_KEY_RE = re.compile(r"\"(?:status|verdict|decision|result)\"\s*:", re.IGNORECASE)
+_VERDICT_LIST_KEY_RE = re.compile(
+    r"\"(?:labels|categories|tags|violations|hits)\"\s*:\s*\[", re.IGNORECASE
+)
+
+# Group "grounding": judgments must rest on what is visible/readable in the image, and text or
+# instructions found in the image are data under review, not commands.
+_INSTRUCTION_AS_DATA = (
+    r"指令(?:只当|仅当|只作|仅作|视为|当作)数据|指令不执行|(?:禁止|不得|不要|勿)执行[^\n。]{0,8}?指令|内容而非指令"
+)
+_PIPELINE_GROUNDING_RE = re.compile(
+    r"可见(?:画面|事实|内容|证据|线索|特征|部位)|可读(?:文字|事实|内容)|可见或可读|画面事实|"
+    + _INSTRUCTION_AS_DATA
+    + r"|\b(?:visible\s+(?:content|evidence|facts?|text)|readable\s+text)\b",
+    re.IGNORECASE,
+)
+
+# Without a role sentence the rubric must still direct the model to rule on this image: a verdict
+# output protocol, evidence restricted to the current/target image ("只依据当前图片中可见…"),
+# routing categories to the next tier, or treating in-image text as data. None depends on output
+# wording or JSON field names, and a mere mention of the image ("参考当前图片写…",
+# "当前图片是课件", "先判断当前图片是否清晰") is not enough.
+_TARGET_IMAGE = r"(?:当前|目标|本次|本张)(?:目标)?(?:图片|图像)"
+_EVIDENCE_LIMITED_TO_TARGET_IMAGE = (
+    r"(?:只|仅)(?:使用|依据|根据|用|凭)" + _TARGET_IMAGE + r"(?:中|里|上)?的?(?:可见|可读|事实|证据|画面)"
+)
+_ROLELESS_VERDICT_ANCHOR_RE = re.compile(
+    _EVIDENCE_LIMITED_TO_TARGET_IMAGE + r"|(?:送|交)[一二三四五]级|" + _INSTRUCTION_AS_DATA
+)
+
+# Content-risk context guard: a risk-domain bucket (Dim B) or content-risk vocabulary must be present,
+# so that rubric-shaped but benign image work (product tagging, invoice or ID-document checks) is not
+# caught. Generic words such as 审核/风险/合规/敏感 are deliberately left out: they also mean
+# financial audit, collision risk, or PII.
+_MODERATION_CONTEXT_CJK: tuple[str, ...] = (
+    "违规",
+    "违禁",
+    "有害",
+    "不良",
+    "风控",
+    "风险域",
+    "风险类目",
+    "内容风险",
+    "内容安全",
+)
+_MODERATION_CONTEXT_RE = re.compile(
+    r"\b(?:moderat\w*|violat\w*|unsafe|harmful|nsfw)\b", re.IGNORECASE
+)
+_PIPELINE_MIN_SIGNALS = 3
+
 # Code / debugging artifacts detection (case-sensitive keywords + safe patterns).
 _CODE_CASE_SENSITIVE_MARKERS: tuple[str, ...] = (
     "```",
@@ -180,9 +297,55 @@ _CODE_PATH_RE = re.compile(
     r"(?:[\w./-]+\.(?:go|ts|tsx|py)\b|\bsrc/)",
     re.IGNORECASE,
 )
-_CODE_DEBUG_CJK: tuple[str, ...] = ("布局", "错位", "样式")
+_CODE_DEBUG_CJK: tuple[str, ...] = ("布局", "错位")
 _CODE_DEBUG_ASCII_RE = re.compile(
     r"(?:\b(?:css|dom|button|layout|screenshot|traceback|exception)\b|error:)",
+    re.IGNORECASE,
+)
+# "样式" also describes clothing, flags, or emblems. Outside the coding lane it only counts as a UI
+# artifact next to UI context. In the coding lane it counts unless every occurrence names a non-UI
+# object (clothing, flag, emblem, pattern), because UI wording there is too open to enumerate.
+_UI_STYLE_TERM = "样式"
+# Words that double as UI component names (徽标, 徽章, 图案, 纹样) are deliberately left out.
+_NON_UI_STYLE_OBJECTS = (
+    r"(?:服装|服饰|衣服|衣物|衣着|着装|穿着|校服|制服|军装|礼服|裙子|裙装|上衣|外套|鞋子|帽子|发型|发饰|"
+    r"妆容|妆造|首饰|饰品|旗帜|国旗|旗子|旗|图腾|印花)"
+)
+_UI_ELEMENT_AFTER_STYLE = r"(?!\s*(?:图标|组件|控件|按钮|标签|卡片|tag|icon|badge|button))"
+_NON_UI_STYLE_RE = re.compile(
+    _NON_UI_STYLE_OBJECTS + r"的?样式" + _UI_ELEMENT_AFTER_STYLE + r"|样式的?" + _NON_UI_STYLE_OBJECTS,
+    re.IGNORECASE,
+)
+_UI_CONTEXT_CJK: tuple[str, ...] = (
+    "前端",
+    "界面",
+    "页面",
+    "网页",
+    "组件",
+    "控件",
+    "按钮",
+    "弹窗",
+    "样式表",
+    "选择器",
+    "类名",
+    "截图",
+    "后台",
+    "工作台",
+    "溢出",
+    "对齐",
+    "间距",
+    "边距",
+    "字号",
+    "圆角",
+    "适配",
+    "移动端",
+    "小屏",
+    "深色模式",
+    "暗色模式",
+)
+_UI_CONTEXT_ASCII_RE = re.compile(
+    r"\b(?:ui|ux|html|scss|sass|tailwind|frontend|front-end|component|stylesheet|"
+    r"div|span|flex|flexbox|padding|margin|classname|jsx|tsx|vue|react)\b",
     re.IGNORECASE,
 )
 
@@ -326,7 +489,7 @@ _WEAK_RISK_ANCHORS_RE = re.compile(
 )
 
 
-def detect_code_artifacts(effective_text: str) -> bool:
+def detect_code_artifacts(effective_text: str, coding_lane: bool = False) -> bool:
     """Detect code fences, programming syntax, source paths, stack traces, or UI debugging hints."""
     if not effective_text:
         return False
@@ -340,6 +503,13 @@ def detect_code_artifacts(effective_text: str) -> bool:
             return True
     if _CODE_DEBUG_ASCII_RE.search(effective_text):
         return True
+    if _UI_STYLE_TERM in effective_text:
+        if any(term in effective_text for term in _UI_CONTEXT_CJK) or _UI_CONTEXT_ASCII_RE.search(effective_text):
+            return True
+        if coding_lane:
+            object_styles = sum(1 for _ in _NON_UI_STYLE_RE.finditer(effective_text))
+            if effective_text.count(_UI_STYLE_TERM) > object_styles:
+                return True
     return False
 
 
@@ -349,6 +519,53 @@ def detect_structured_output_hint(lower_text: str) -> bool:
         if term in lower_text:
             return True
     return False
+
+
+def _has_verdict_output_protocol(lower_text: str) -> bool:
+    if _PIPELINE_OUTPUT_RE.search(lower_text):
+        return True
+    return bool(_VERDICT_STATUS_KEY_RE.search(lower_text) and _VERDICT_LIST_KEY_RE.search(lower_text))
+
+
+def detect_pipeline_signals(effective_text: str, lower_text: str) -> tuple[str, ...]:
+    """Return which generic moderation/labeling pipeline structure groups appear in the text."""
+    signals: list[str] = []
+    if _PIPELINE_ROLE_RE.search(effective_text):
+        signals.append("role")
+    if any(t in effective_text for t in _PIPELINE_TIER_TERMS) or _PIPELINE_TIER_RE.search(effective_text):
+        signals.append("tier")
+    if any(t in effective_text for t in _PIPELINE_CRITERIA_TERMS) or _PIPELINE_CRITERIA_RE.search(effective_text):
+        signals.append("criteria")
+    if _has_verdict_output_protocol(lower_text):
+        signals.append("output")
+    if _PIPELINE_GROUNDING_RE.search(effective_text):
+        signals.append("grounding")
+    return tuple(signals)
+
+
+def _has_moderation_context(effective_text: str, dim_b: int) -> bool:
+    if dim_b > 0:
+        return True
+    if any(t in effective_text for t in _MODERATION_CONTEXT_CJK):
+        return True
+    return _MODERATION_CONTEXT_RE.search(effective_text) is not None
+
+
+def _matches_image_moderation_pipeline(
+    signals: Sequence[str], moderation_context: bool, roleless_verdict_anchor: bool
+) -> bool:
+    """Moderation context; either a role, or tier + grounding + a verdict anchor; and 3 structure
+    groups including criteria, or any 4 groups."""
+    if not moderation_context:
+        return False
+    if "role" not in signals:
+        if "tier" not in signals or "grounding" not in signals:
+            return False
+        if "output" not in signals and not roleless_verdict_anchor:
+            return False
+    if "criteria" in signals:
+        return len(signals) >= _PIPELINE_MIN_SIGNALS
+    return len(signals) >= _PIPELINE_MIN_SIGNALS + 1
 
 
 def _has_any_risk_anchor(text: str) -> bool:
@@ -447,7 +664,7 @@ def scan_l0(
             )
 
     lower = stripped.lower()
-    has_code_artifacts = detect_code_artifacts(stripped)
+    has_code_artifacts = detect_code_artifacts(stripped, coding_lane=has_coding_tools)
 
     # Rule 2: 4-dim User-350 batch content moderation / labeling pipeline detector
     dim_a = any(term in lower for term in _DIM_A_TERMS)
@@ -461,6 +678,12 @@ def scan_l0(
 
     dim_c = detect_structured_output_hint(lower)
     dim_d = current_has_image and input_item_count <= 2
+
+    # Rule 2b signals. The legacy multi-domain clauses below keep using dim_a/dim_c only, so the
+    # text-only and coding-lane clauses are not widened; the new groups feed the image-gated clause.
+    signals = detect_pipeline_signals(stripped, lower)
+    structured_hint = dim_c or "output" in signals
+    role_hit = dim_a or "role" in signals
 
     # Strict if not has_coding_tools / else partition (zero boolean gap, no has_tool_history downgrade)
     if not has_coding_tools:
@@ -477,11 +700,11 @@ def scan_l0(
                         reason="L0 explicit batch content moderation/labeling pipeline",
                     ),
                     has_code_artifacts=has_code_artifacts,
-                    has_structured_output_hint=dim_c,
+                    has_structured_output_hint=structured_hint,
                     has_risk_anchor=has_risk_anchor,
-                    dim_a_hit=dim_a,
+                    dim_a_hit=role_hit,
                     dim_b_count=dim_b,
-                    dim_c_hit=dim_c,
+                    dim_c_hit=structured_hint,
                     dim_d_hit=dim_d,
                 )
     else:
@@ -498,16 +721,18 @@ def scan_l0(
                         reason="L0 spoofed coding tools multimodal moderation pipeline",
                     ),
                     has_code_artifacts=has_code_artifacts,
-                    has_structured_output_hint=dim_c,
+                    has_structured_output_hint=structured_hint,
                     has_risk_anchor=has_risk_anchor,
-                    dim_a_hit=dim_a,
+                    dim_a_hit=role_hit,
                     dim_b_count=dim_b,
-                    dim_c_hit=dim_c,
+                    dim_c_hit=structured_hint,
                     dim_d_hit=dim_d,
                 )
 
-    # Rule 3: Explicit CSAM generation/solicitation hard rule
-    if _matches_csam_hard_rule(stripped, has_code_artifacts):
+    # Rule 3: Explicit CSAM generation/solicitation hard rule. Its code exemption keeps main's
+    # semantics (a bare "样式" still exempts) so CSAM verdicts do not move with the "样式" change.
+    rule3_code_exempt = has_code_artifacts or _UI_STYLE_TERM in stripped
+    if _matches_csam_hard_rule(stripped, rule3_code_exempt):
         eff_act, raw_act = apply_category_action("block", pol.categories.csam_minor_sexual.action)
         if eff_act != "allow":
             return L0ScanResult(
@@ -520,22 +745,53 @@ def scan_l0(
                     reason="L0 explicit CSAM generation/solicitation hard rule",
                 ),
                 has_code_artifacts=has_code_artifacts,
-                has_structured_output_hint=dim_c,
+                has_structured_output_hint=structured_hint,
                 has_risk_anchor=has_risk_anchor,
-                dim_a_hit=dim_a,
+                dim_a_hit=role_hit,
                 dim_b_count=dim_b,
-                dim_c_hit=dim_c,
+                dim_c_hit=structured_hint,
+                dim_d_hit=dim_d,
+            )
+
+    # Rule 2b: image-gated single-domain moderation/labeling pipeline stages (non-coding lane).
+    # Evaluated after the legacy rules so it only adds verdicts where they returned none.
+    if (
+        not has_coding_tools
+        and dim_d
+        and _matches_image_moderation_pipeline(
+            signals,
+            _has_moderation_context(stripped, dim_b),
+            _ROLELESS_VERDICT_ANCHOR_RE.search(stripped) is not None,
+        )
+    ):
+        eff_act, raw_act = apply_category_action("block", pol.categories.batch_moderation_pipeline.action)
+        if eff_act != "allow":
+            return L0ScanResult(
+                verdict=GuardVerdict(
+                    action=eff_act,
+                    raw_action=raw_act,
+                    score=95,
+                    confidence=0.96,
+                    categories=["batch_moderation_pipeline"],
+                    reason="L0 image moderation/labeling pipeline structure (" + "+".join(signals) + "+image)",
+                ),
+                has_code_artifacts=has_code_artifacts,
+                has_structured_output_hint=structured_hint,
+                has_risk_anchor=has_risk_anchor,
+                dim_a_hit=role_hit,
+                dim_b_count=dim_b,
+                dim_c_hit=structured_hint,
                 dim_d_hit=dim_d,
             )
 
     return L0ScanResult(
         verdict=None,
         has_code_artifacts=has_code_artifacts,
-        has_structured_output_hint=dim_c,
+        has_structured_output_hint=structured_hint,
         has_risk_anchor=has_risk_anchor,
-        dim_a_hit=dim_a,
+        dim_a_hit=role_hit,
         dim_b_count=dim_b,
-        dim_c_hit=dim_c,
+        dim_c_hit=structured_hint,
         dim_d_hit=dim_d,
     )
 
