@@ -70,7 +70,8 @@ func (s *liveCreateState) run() {
 		s.excluded[account.ID()] = true
 		var lease *auth.MultiProxyLease
 		var proxyURL string
-		if account.MultiProxyEnabled() {
+		releaseFixed := account.HoldFixedLiveCall()
+		if releaseFixed == nil {
 			lease = account.AcquireMultiProxy(ctx, "", "", 0, false, nil)
 			if lease == nil {
 				s.handler.store.Release(account)
@@ -87,8 +88,11 @@ func (s *liveCreateState) run() {
 			recordMultiProxyLiveCreate(ctx, lease, result)
 		}
 		if result.created != nil {
-			s.save(account, result.created, lease)
+			s.save(account, result.created, lease, releaseFixed)
 			return
+		}
+		if releaseFixed != nil {
+			releaseFixed()
 		}
 		lease.Release()
 		s.handler.store.Release(account)
@@ -133,18 +137,19 @@ func (s *liveCreateState) reply(result liveCreateResult) {
 	s.client.Data(result.status, contentType, result.body)
 }
 
-func (s *liveCreateState) save(account *auth.Account, created *liveCallCreated, lease *auth.MultiProxyLease) {
+func (s *liveCreateState) save(account *auth.Account, created *liveCallCreated, lease *auth.MultiProxyLease, releaseRoute func()) {
 	record := s.record(account, created)
 	if lease != nil {
 		record.MultiProxy = true
 		record.UpstreamProxyID = lease.ProxyID
-		// 保存失败由 releaseUnheldKey 释放，成功后由会话 finalize 释放。
-		releaseKey := s.releaseKey
-		s.releaseKey = func() {
-			lease.Release()
-			if releaseKey != nil {
-				releaseKey()
-			}
+		releaseRoute = lease.Release
+	}
+	// 保存失败由 releaseUnheldKey 释放，成功后由会话 finalize 释放。
+	releaseKey := s.releaseKey
+	s.releaseKey = func() {
+		releaseRoute()
+		if releaseKey != nil {
+			releaseKey()
 		}
 	}
 	if err := s.handler.liveCalls().save(s.client.Request.Context(), record, account, s.releaseKey); err != nil {

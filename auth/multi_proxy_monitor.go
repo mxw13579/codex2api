@@ -89,7 +89,7 @@ func (m *multiProxyState) recordDispatch(id int64, now time.Time) *multiProxySta
 // RecordResult accepts the first business outcome independently of Release
 // and worker holds. A cancellation consumes the outcome without scoring it.
 func (l *MultiProxyLease) RecordResult(status int, failure string) {
-	if l == nil || l.recorded.Swap(true) || failure == "canceled" {
+	if l == nil || l.stats == nil || l.recorded.Swap(true) || failure == "canceled" {
 		return
 	}
 	a := l.account
@@ -201,7 +201,7 @@ func (a *Account) multiProxySnapshot(now time.Time) (MultiProxySnapshot, bool) {
 		}
 		exit.RouteURL = urls[id]
 		exit.Available = exit.RouteURL != "" && entry.Concurrency > 0 && !resin
-		exit.Occupied = m.occupied[id]
+		exit.Occupied = m.used(id, exit.RouteURL)
 		if stats := m.stats[id]; stats != nil {
 			stats.snapshot(exit, now)
 		}

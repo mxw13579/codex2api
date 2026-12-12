@@ -70,6 +70,7 @@ type multiProxyState struct {
 	routes   []multiProxyRoute
 	capacity int64
 	occupied map[int64]int64
+	fixed    map[string]int64 // 切换前的请求以实际地址归还，兼容池 ID 与手填地址
 	stats    map[int64]*multiProxyStats
 	wake     chan struct{}
 }
@@ -260,6 +261,37 @@ func (s *Store) refreshMultiProxyAccounts() {
 	}
 }
 
+// AcquireFixedProxy 在发布多出口配置的同一把锁下登记单出口请求。
+// 若选号后配置刚好已切换，调用方须重新按多出口规则取得租约。
+func (a *Account) AcquireFixedProxy(url string, guard *SessionAffinityGuard) (*MultiProxyLease, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.MultiProxyEnabled() {
+		return nil, false
+	}
+	if !a.isNativeCodexBearerLocked() {
+		return nil, true
+	}
+	if a.multiProxy == nil {
+		a.multiProxy = &multiProxyState{occupied: make(map[int64]int64)}
+	}
+	m := a.multiProxy
+	if m.fixed == nil {
+		m.fixed = make(map[string]int64)
+	}
+	m.fixed[url]++
+	lease := &MultiProxyLease{account: a, URL: url}
+	lease.refs.Store(1)
+	if guard != nil {
+		guard.proxyLease = lease
+	}
+	return lease, true
+}
+
+func (m *multiProxyState) used(id int64, url string) int64 {
+	return m.occupied[id] + m.fixed[url]
+}
+
 // A lease counts a business attempt, including any worker that is still
 // finishing an abandoned response. HTTP/2 streams count separately.
 type MultiProxyLease struct {
@@ -294,9 +326,16 @@ func (l *MultiProxyLease) drop() {
 	a := l.account
 	a.mu.Lock()
 	m := a.multiProxy
-	m.occupied[l.ProxyID]--
-	if m.occupied[l.ProxyID] == 0 {
-		delete(m.occupied, l.ProxyID)
+	if l.ProxyID == 0 {
+		m.fixed[l.URL]--
+		if m.fixed[l.URL] == 0 {
+			delete(m.fixed, l.URL)
+		}
+	} else {
+		m.occupied[l.ProxyID]--
+		if m.occupied[l.ProxyID] == 0 {
+			delete(m.occupied, l.ProxyID)
+		}
 	}
 	m.notify()
 	a.mu.Unlock()
@@ -311,11 +350,11 @@ func (a *Account) hasFreshEgressCapacity() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	m := a.multiProxy
-	if len(m.config.DrainingIDs) == 0 {
+	if len(m.config.DrainingIDs) == 0 && len(m.fixed) == 0 {
 		return true
 	}
 	for _, route := range m.routes {
-		if !route.draining && m.occupied[route.ProxyID] < route.Concurrency {
+		if !route.draining && m.used(route.ProxyID, route.url) < route.Concurrency {
 			return true
 		}
 	}
@@ -334,7 +373,7 @@ func (m *multiProxyState) choose(key, preferred string, strict, wait bool) (mult
 		if r.draining && (!strict || r.url != preferred) {
 			continue
 		}
-		used := m.occupied[r.ProxyID]
+		used := m.used(r.ProxyID, r.url)
 		if r.url == preferred {
 			if used < r.Concurrency {
 				return r, false

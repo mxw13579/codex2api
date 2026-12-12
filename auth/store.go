@@ -183,7 +183,7 @@ type Account struct {
 	ProxyURL             string
 	multiProxyEnabled    atomic.Bool
 	egressSwitching      atomic.Bool
-	singleProxyWorkers   atomic.Int64
+	fixedLiveCalls       int64 // 单出口 Live 记录没有可供多代理续接的线路标识
 	multiProxy           *multiProxyState
 	CustomHeaders        map[string]string
 	UpstreamType         string
@@ -8405,15 +8405,14 @@ func (s *Store) takeByIDModeWithCapacity(id int64, apiKeyID int64, exclude map[i
 	if !s.accountHasUsableEgress(target) || (filter != nil && !filter(target)) {
 		return nil, false
 	}
-	if !continuation && !target.hasFreshEgressCapacity() {
-		return nil, true
-	}
-
 	maxConcurrency := s.maxConcurrency.Load()
 	now := time.Now()
 	if s.GetLazyMode() && !continuationEligible {
 		if s.tryReclaimSessionSlot(target, sessionKey, true) {
 			return target, false
+		}
+		if !continuation && !target.hasFreshEgressCapacity() {
+			return nil, true
 		}
 		if !s.ensureLazyDispatchReady(target) {
 			return nil, false
@@ -8441,6 +8440,9 @@ func (s *Store) takeByIDModeWithCapacity(id int64, apiKeyID int64, exclude map[i
 	}
 	if s.tryReclaimSessionSlot(target, sessionKey, true) {
 		return target, false
+	}
+	if !continuation && !target.hasFreshEgressCapacity() {
+		return nil, true
 	}
 	acquired, failure := s.tryAcquireAccountWithFailure(target, limit, true)
 	if !acquired {

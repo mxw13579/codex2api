@@ -314,12 +314,13 @@ func TestMultiProxyManualExits(t *testing.T) {
 	if account.GetBaseConcurrencyEffective() != 3 || store.ResolveProxyForAccount(account) != first {
 		t.Fatal("manual routes did not take effect with an empty pool")
 	}
+	var leases []*auth.MultiProxyLease
 	for _, url := range []string{first, second, second} {
 		lease := account.AcquireMultiProxy(ctx, "manual", url, 0, true, nil)
 		if lease == nil || lease.URL != url || lease.ProxyID >= 0 || account.MultiProxyURL(lease.ProxyID) != url {
 			t.Fatal("manual lease lost its route")
 		}
-		defer lease.Release()
+		leases = append(leases, lease)
 	}
 	row, err := db.GetAccountByID(ctx, id)
 	if err != nil || row.GetCredential(auth.MultiProxyCredentialKey) != cfg {
@@ -330,7 +331,14 @@ func TestMultiProxyManualExits(t *testing.T) {
 		extra.Release()
 		t.Fatal("reload lost occupied slots")
 	}
-	patch(`{"enabled":true,"proxies":[{"proxy_url":"unparsed-address","concurrency":2}]}`)
+	const replacement = `{"enabled":true,"proxies":[{"proxy_url":"unparsed-address","concurrency":2}]}`
+	if rec := patchAccountScheduler(t, h, id, `{"multi_proxy":`+replacement+`}`); rec.Code != http.StatusConflict {
+		t.Fatal("quick edit replaced occupied exits")
+	}
+	for _, lease := range leases {
+		lease.Release()
+	}
+	patch(replacement)
 	if !account.MultiProxyEnabled() || store.AccountHasUsableEgress(account) {
 		t.Fatal("unparseable manual exit must not dispatch directly")
 	}

@@ -321,10 +321,10 @@ func stopContinuousRetryTimer(timer *time.Timer) {
 // handler's lease while the worker is still reading or closing a late response.
 func startContinuousRetryWorker(ctx context.Context, work func()) {
 	var release func()
-	if lease, _ := ctx.Value(multiProxyLeaseContextKey{}).(*auth.MultiProxyLease); lease != nil {
+	if fixed, _ := ctx.Value(singleProxyWorkerContextKey{}).(*auth.MultiProxyLease); fixed != nil {
+		release = fixed.Hold()
+	} else if lease, _ := ctx.Value(multiProxyLeaseContextKey{}).(*auth.MultiProxyLease); lease != nil {
 		release = lease.Hold()
-	} else if account, _ := ctx.Value(singleProxyWorkerContextKey{}).(*auth.Account); account != nil {
-		release = account.HoldSingleProxyWorker()
 	}
 	if release == nil {
 		go work()

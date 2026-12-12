@@ -7912,7 +7912,7 @@ func (db *DB) UpdateAccountSchedulerConfig(ctx context.Context, id int64, scoreB
 	return tx.Commit()
 }
 
-var ErrEgressConflict = errors.New("账号出口配置或运行状态已变化")
+var ErrEgressConflict = errors.New("出口配置版本已变化，请刷新账号后重新确认")
 
 // EgressRevision covers only settings a guarded scheduler update can replace.
 func (a *AccountRow) EgressRevision() string {

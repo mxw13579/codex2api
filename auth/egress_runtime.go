@@ -25,12 +25,32 @@ func (s *Store) SetEgressBindings(lookup func(int64) []string) {
 	s.egressBindings = lookup
 }
 
-// A cancelled handler may give back its ordinary slot before the worker
-// finishes closing a late HTTP response. Single mode has no per-route lease.
-func (a *Account) HoldSingleProxyWorker() func() {
-	a.singleProxyWorkers.Add(1)
-	return func() { a.singleProxyWorkers.Add(-1) }
+// 单出口 Live 记录没有多代理线路 ID。创建请求和已建立的通话都需要
+// 保留单出口模式，直到失败或 finalize 归还。与切换共用账号锁。
+func (a *Account) HoldFixedLiveCall() func() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.MultiProxyEnabled() {
+		return nil
+	}
+	a.fixedLiveCalls++
+	return func() {
+		a.mu.Lock()
+		a.fixedLiveCalls--
+		a.mu.Unlock()
+	}
 }
+
+type egressConflict string
+
+func (e egressConflict) Error() string { return string(e) }
+func (e egressConflict) Unwrap() error { return database.ErrEgressConflict }
+
+const (
+	liveConflict    = egressConflict("账号仍有 Live 通话，请在通话结束后切换出口")
+	busyConflict    = egressConflict("原出口仍有在途请求或预留槽位，请保留原出口扩容，或等待排空后重试")
+	bindingConflict = egressConflict("原出口仍有会话或 WebSocket 续链绑定，请保留原出口或等待绑定失效")
+)
 
 func (s *Store) cachedEgressBindings(ctx context.Context, id int64, fresh bool) (cache.EgressBindings, error) {
 	if s.tokenCache == nil {
@@ -52,13 +72,32 @@ func (a *Account) matchesEgressLocked(row *database.AccountRow, cfg MultiProxyCo
 		strings.TrimSpace(a.ProxyURL) == strings.TrimSpace(row.ProxyURL)
 }
 
+func (a *Account) removalConflict(id int64, bindings cache.EgressBindings) egressConflict {
+	url := a.multiProxyURLLocked(id)
+	switch {
+	case bindings.Live[id] || bindings.Live[0]:
+		return liveConflict
+	case a.multiProxy.used(id, url) > 0 || (url == "" && len(a.multiProxy.fixed) > 0):
+		return busyConflict
+	case bindings.Sessions[url] || (url == "" && len(bindings.Sessions) > 0):
+		return bindingConflict
+	}
+	return ""
+}
+
 func (s *Store) egressRuntimeLocked(a *Account, row *database.AccountRow, cfg MultiProxyConfig, bindings cache.EgressBindings, retained string) EgressRuntime {
 	r := emptyEgressRuntime(row, cfg)
 	var occupied map[int64]int64
+	var fixed map[string]int64
 	if a.multiProxy != nil {
 		occupied = a.multiProxy.occupied
+		fixed = a.multiProxy.fixed
 	}
-	r.CanSwitch = accountOccupiedRequests(a) == 0 && a.singleProxyWorkers.Load() == 0 && len(occupied) == 0 && len(bindings.Live) == 0
+	// 只有保留原固定线路的扩容能继续承载旧请求。已选号但尚未取租约的
+	// 请求在 AcquireFixedProxy 中复核模式，切换之后按新配置准入。
+	promoting := !cfg.Enabled && retained != "" && len(fixed) == 1 && fixed[retained] > 0
+	idle := accountOccupiedRequests(a) == 0 && len(fixed) == 0
+	r.CanSwitch = (idle || promoting) && a.fixedLiveCalls == 0 && len(occupied) == 0 && len(bindings.Live) == 0
 	now := time.Now()
 	s.sessionMu.RLock()
 	for _, b := range s.sessionBindings {
@@ -80,8 +119,7 @@ func (s *Store) egressRuntimeLocked(a *Account, row *database.AccountRow, cfg Mu
 	}
 	for _, i := range r.DrainingIndexes {
 		id := cfg.Proxies[i].RouteID()
-		url := a.multiProxyURLLocked(id)
-		if occupied[id] == 0 && !bindings.Live[id] && !bindings.Live[0] && !bindings.Sessions[url] && (url != "" || len(bindings.Sessions) == 0) {
+		if a.removalConflict(id, bindings) == "" {
 			r.RemovableIndexes = append(r.RemovableIndexes, i)
 			if id > 0 {
 				r.RemovableIDs = append(r.RemovableIDs, id)
@@ -112,7 +150,7 @@ func emptyEgressRuntime(row *database.AccountRow, cfg MultiProxyConfig) EgressRu
 func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountRow) EgressRuntime {
 	cfg := ParseMultiProxyConfig(row.GetCredential(MultiProxyCredentialKey))
 	a := s.FindByID(row.ID)
-	if a == nil || (len(cfg.DrainingIDs) == 0 && accountOccupiedRequests(a) > 0) {
+	if a == nil || (cfg.Enabled && len(cfg.DrainingIDs) == 0 && accountOccupiedRequests(a) > 0) {
 		return emptyEgressRuntime(row, cfg)
 	}
 	fixed := strings.TrimSpace(row.ProxyURL)
@@ -173,17 +211,17 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 			removedIndexes = append(removedIndexes, i)
 		}
 	}
-	// A legacy form must not bypass an already active drain. Read remote
-	// bindings before taking the publication lock; recheck local state and
-	// the database revision before committing.
-	guarded = guarded || len(old.DrainingIDs) > 0
-	check := guarded && (switching || len(removedIndexes) > 0)
+	// 快速设置也要核对在途请求和续链。显式版本或已开始排空的客户端
+	// 还需先声明待移除线路，旧表单可直接移除已空闲且无绑定的线路。
+	requireDrain := guarded || len(old.DrainingIDs) > 0
+	check := switching || len(removedIndexes) > 0
+	guarded = requireDrain || check
 	var bindings cache.EgressBindings
 	if check {
 		var err error
 		bindings, err = s.cachedEgressBindings(ctx, row.ID, true)
 		if err != nil {
-			return database.ErrEgressConflict
+			return egressConflict("暂时无法核对共享会话和 Live 绑定，请稍后重试")
 		}
 	}
 	s.egressConfigMu.Lock()
@@ -191,43 +229,46 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 	a := s.FindByID(row.ID)
 	if a == nil {
 		if guarded {
-			return database.ErrEgressConflict
+			return egressConflict("账号尚未加载到调度器，请刷新账号状态后重试")
 		}
 		return save()
 	}
 	a.mu.Lock()
 	if (guarded && !a.matchesEgressLocked(row, old)) || (next.Enabled && !a.isNativeCodexBearerLocked()) {
 		a.mu.Unlock()
-		return database.ErrEgressConflict
+		return egressConflict("账号出口配置与调度器尚未同步，请刷新后重试")
 	}
-	// Legacy patches can also promote a busy fixed route. Its old requests
-	// have no multi-proxy leases, so wait for them before reusing capacity.
-	reusingFixed := !old.Enabled && next.Enabled && s.retainedEgress(old, next, fixed, target) != ""
-	if (check && switching) || reusingFixed {
+	if switching {
 		a.egressSwitching.Store(true)
 	}
 	unlock := func() {
 		a.egressSwitching.Store(false)
 		a.mu.Unlock()
 	}
-	if reusingFixed && (accountOccupiedRequests(a) > 0 || a.singleProxyWorkers.Load() > 0) {
-		unlock()
-		return database.ErrEgressConflict
-	}
 	if check {
 		retained := s.retainedEgress(old, next, fixed, target)
 		r := s.egressRuntimeLocked(a, row, old, bindings, retained)
 		if switching && !r.CanSwitch {
+			reason := busyConflict
+			if a.fixedLiveCalls > 0 || len(bindings.Live) > 0 {
+				reason = liveConflict
+			} else if len(bindings.Sessions) > 0 && (retained == "" || len(bindings.Sessions) > 1 || !bindings.Sessions[retained]) {
+				reason = bindingConflict
+			}
 			unlock()
-			return database.ErrEgressConflict
+			return reason
 		}
 		for _, i := range removedIndexes {
 			if !next.Enabled && target != "" && a.multiProxyURLLocked(old.Proxies[i].RouteID()) == target {
 				continue
 			}
-			if !slices.Contains(r.RemovableIndexes, i) {
+			if requireDrain && !old.IsDraining(old.Proxies[i]) {
 				unlock()
-				return database.ErrEgressConflict
+				return egressConflict("请先在代理出口监控中排空要移除的出口")
+			}
+			if reason := a.removalConflict(old.Proxies[i].RouteID(), bindings); reason != "" {
+				unlock()
+				return reason
 			}
 		}
 	}

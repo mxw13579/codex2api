@@ -875,6 +875,8 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 `GET /api/admin/accounts/:id` 的 `egress_runtime` 包含出口配置版本 `revision`、退出中的 `draining_ids`、当前可移除的 `removable_ids`、切换条件 `can_switch` 和固定线路仍有绑定的标记 `fixed_pinned`。客户端应把版本视为不透明字符串。缺少运行状态时，自动接管应等待服务端升级。
 
+从固定出口 A 扩容到 A+B 时，在 `multi_proxy.proxies` 中保留 A 的完整地址或对应的代理池 ID。已有普通请求、后台收尾和会话预留继续占用 A，结束后逐一归还，B 可立即承接新流量。例如 A 已占用 74 个槽位，保留 A 并配置 A、B 各 84 后，A 还可新增 10 个，B 可新增 84 个。此时 `can_switch` 表示允许保留 A 的扩容。删除或替换原出口仍需检查在途请求和续链绑定，单出口 Live 通话需等到结束。409 响应的 `error` 会说明冲突原因。
+
 例如从双出口收缩到代理 101，先让 102 退出。`expected_revision` 和 `draining_ids` 位于请求顶层。
 
 ```json

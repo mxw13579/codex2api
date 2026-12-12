@@ -3006,7 +3006,8 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		err = h.store.CommitAccountEgress(ctx, egressRow, next, target, guarded, save)
 		update.ProxyURL = database.OptionalString{}
 	} else if guarded {
-		err = database.ErrEgressConflict
+		writeError(c, http.StatusConflict, "调度器尚未就绪，请稍后重试")
+		return
 	} else {
 		err = save()
 	}
