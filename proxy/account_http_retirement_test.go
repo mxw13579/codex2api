@@ -10,6 +10,20 @@ import (
 	"github.com/codex2api/auth"
 )
 
+func TestMultiProxyRetireHTTPRoute(t *testing.T) {
+	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
+	account := &auth.Account{DBID: 910876}
+	defer RetireAccountHTTPClients(account.ID())
+	const healthy = "http://healthy.invalid"
+	const removed = "http://removed.invalid"
+	keep := getPooledClient(account, healthy)
+	old := getPooledClient(account, removed)
+	RetireAccountHTTPClients(account.ID(), removed)
+	if keep != getPooledClient(account, healthy) || old == getPooledClient(account, removed) {
+		t.Fatal("retirement should replace only the removed HTTP route")
+	}
+}
+
 func TestRetireAccountHTTPClients(t *testing.T) {
 	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
 	a := &auth.Account{DBID: 910874}

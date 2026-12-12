@@ -1,14 +1,16 @@
 package wsrelay
 
+import "slices"
+
 const closeAccountRetired = "account_retired"
 
 // RetireAccountConnections 在账号移除、禁用或换代理后退役该账号的现有连接。
 // 已开始的拨号和在途请求可正常结束，之后新建的连接不受影响。
-func RetireAccountConnections(accountID int64) {
-	GetManager().retireAccountConnections(accountID)
+func RetireAccountConnections(accountID int64, removed ...string) {
+	GetManager().retireAccountConnections(accountID, removed...)
 }
 
-func (m *Manager) retireAccountConnections(accountID int64) {
+func (m *Manager) retireAccountConnections(accountID int64, removed ...string) {
 	// 复用的最终复验和新拨号占位都持有账号锁。这里不等 pool-key 锁，
 	// 它可能正由网络拨号或探活持有。
 	lock, release := m.accountLock(accountID)
@@ -16,6 +18,9 @@ func (m *Manager) retireAccountConnections(accountID int64) {
 	var connections []*WsConnection
 	m.capacityMu.Lock()
 	for slot, wc := range m.connectionSlots[accountID] {
+		if len(removed) > 0 && !slices.Contains(removed, slot.proxyURL) {
+			continue
+		}
 		slot.retired.Store(true)
 		// 拨号方建立首个 pending 后负责摘池，不能把入池与占位间的窗口当成空闲。
 		if !slot.dialing {

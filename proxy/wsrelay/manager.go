@@ -54,6 +54,9 @@ type WsConnection struct {
 	// 连接 URL
 	URL string
 
+	// 拨号时选定的普通代理，连接创建后只读。可能含凭据，禁止记录。
+	dialProxyURL string
+
 	// 连接池键
 	PoolKey string
 
@@ -608,7 +611,8 @@ func (m *Manager) AcquireConnection(
 	proxyOverride string,
 ) (*WsConnection, *PendingRequest, error) {
 	kind := requestConnectionCapacityKind(ctx)
-	key := m.poolKey(account.ID(), wsURL, sessionKey, requestProxyKey(ctx, account, proxyOverride))
+	proxyURL := requestProxyKey(ctx, account, proxyOverride)
+	key := m.poolKey(account.ID(), wsURL, sessionKey, proxyURL)
 	lock, releaseKeyLock := m.keyLock(key)
 	defer releaseKeyLock()
 	accountLock, releaseAccountLock := m.accountLock(account.ID())
@@ -698,7 +702,7 @@ func (m *Manager) AcquireConnection(
 			m.DiscardConnection(wc)
 		}
 		accountLock.Lock()
-		capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), limit: connectionLimit(kind), protectedKey: key, kind: kind})
+		capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), proxyURL: proxyURL, limit: connectionLimit(kind), protectedKey: key, kind: kind})
 		if capacity == nil {
 			accountLock.Unlock()
 			lock.Unlock()
@@ -839,7 +843,7 @@ func (m *Manager) tryAcquireBusyOverflow(
 				lock.Unlock()
 				continue
 			}
-			capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), limit: accountLimit, protectedKey: key, kind: kind})
+			capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), proxyURL: proxyURL, limit: accountLimit, protectedKey: key, kind: kind})
 			if capacity == nil {
 				// 账号连接容量已满：不为 overflow 挤占更多连接，放弃降级回到等待
 				accountLock.Unlock()
@@ -997,7 +1001,7 @@ func (m *Manager) AcquireReusableConnection(
 			lock.Unlock()
 			continue
 		}
-		capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), limit: accountLimit, protectedKey: key, kind: kind})
+		capacity := m.reserveAccountConnectionCapacity(connectionCapacityRequest{accountID: account.ID(), proxyURL: proxyURL, limit: accountLimit, protectedKey: key, kind: kind})
 		if capacity == nil {
 			accountLock.Unlock()
 			lock.Unlock()
@@ -1400,6 +1404,15 @@ func (m *Manager) lookupResponseConn(responseID string, accountID int64, apiKey 
 		return nil, ""
 	}
 	return binding.conn, binding.sessionKey
+}
+
+// ContinuationProxy 仅供续链选路，执行器取连接时仍须复检客户端身份、模型和池键。
+func (m *Manager) ContinuationProxy(responseID string, accountID int64, apiKey string) string {
+	wc, _ := m.lookupResponseConn(responseID, accountID, apiKey)
+	if wc == nil {
+		return ""
+	}
+	return wc.dialProxyURL
 }
 
 // AcquirePreferredConnection 尝试独占 response_id 绑定的原连接（续链亲和）。

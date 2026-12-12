@@ -29,7 +29,7 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 			input.capacity.release()
 		}
 	}()
-	dialer, err := m.connectionDialer(ctx, input)
+	dialer, dialProxy, err := m.connectionDialer(ctx, input)
 	if err != nil {
 		return nil, err
 	}
@@ -51,6 +51,7 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 		resp.Request = resp.Request.WithContext(context.Background())
 	}
 	wc = m.wrapDialedConnection(dialedConnection{conn: conn, response: resp, session: session, request: input})
+	wc.dialProxyURL = dialProxy
 	wc.cookieTrace = cookieTrace
 	input.capacity.attach(wc)
 	select {
@@ -64,7 +65,7 @@ func (m *Manager) createConnection(ctx context.Context, input connectionDialRequ
 	}
 }
 
-func (m *Manager) connectionDialer(ctx context.Context, input connectionDialRequest) (*websocket.Dialer, error) {
+func (m *Manager) connectionDialer(ctx context.Context, input connectionDialRequest) (*websocket.Dialer, string, error) {
 	dialer := *m.dialer
 	proxyURL := effectiveProxyURL(input.account, input.proxyOverride)
 	dialProxy := proxy.CodexDialProxyURL(input.account, proxyURL)
@@ -74,10 +75,10 @@ func (m *Manager) connectionDialer(ctx context.Context, input connectionDialRequ
 	}
 	if dialProxy != "" {
 		if err := configureWebsocketDialerProxy(&dialer, dialProxy); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return &dialer, nil
+	return &dialer, dialProxy, nil
 }
 
 // 使用取连时已经加锁的键，避免换代理期间重新计算出另一个会话键。

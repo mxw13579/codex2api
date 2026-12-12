@@ -146,6 +146,62 @@ func TestContinuationBusyTimeoutPreservesOriginal(t *testing.T) {
 	}
 }
 
+func TestContinuationProxyUsesDialedRoute(t *testing.T) {
+	previous := proxy.GetResinConfig()
+	proxy.SetResinConfig(nil)
+	t.Cleanup(func() { proxy.SetResinConfig(previous) })
+	wsURL, _ := newCountingWSServer(t)
+	route, tunnels := startAuthConnectProxyForTest(t)
+	manager := NewManager()
+	t.Cleanup(manager.Stop)
+	account := &auth.Account{DBID: 7, ProxyURL: "http://127.0.0.1:1"}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wc, pending, err := manager.AcquireConnection(ctx, account, wsURL, "session|slot", nil, route)
+	if err != nil || tunnels.Load() != 1 {
+		t.Fatal("local WebSocket did not connect through the selected proxy")
+	}
+	finishStatelessRequest(t, manager, wc, pending, wc.session.ID, "previous", "key")
+	if manager.ContinuationProxy("previous", 7, "other") != "" {
+		t.Fatal("proxy disclosed across API keys")
+	}
+	if manager.ContinuationProxy("previous", 8, "key") != "" {
+		t.Fatal("proxy disclosed across accounts")
+	}
+	if manager.ContinuationProxy("previous", 7, "key") != route {
+		t.Fatal("matching continuation lost the original dial proxy")
+	}
+}
+
+func TestContinuationProxyRejectsStaleBindings(t *testing.T) {
+	for _, reason := range []string{"retired", "expired", "disconnected"} {
+		t.Run(reason, func(t *testing.T) {
+			executor, wc := continuationFixture(t)
+			manager := executor.manager
+			wc.dialProxyURL = "http://proxy.test:8080"
+			if manager.ContinuationProxy("previous", 7, "key") != wc.dialProxyURL {
+				t.Fatal("live binding should return the proxy independently of the pool key")
+			}
+			switch reason {
+			case "retired":
+				manager.adoptConnectionCapacity(wc)
+				wc.capacitySlot.Load().retired.Store(true)
+			case "expired":
+				manager.respConnMu.Lock()
+				binding := manager.respConnBindings["previous"]
+				binding.expiresAt = time.Now().Add(-time.Second)
+				manager.respConnBindings["previous"] = binding
+				manager.respConnMu.Unlock()
+			case "disconnected":
+				wc.SetState(StateDisconnected)
+			}
+			if manager.ContinuationProxy("previous", 7, "key") != "" {
+				t.Fatal("stale binding returned a proxy")
+			}
+		})
+	}
+}
+
 func TestContinuationChecksModelAndEgress(t *testing.T) {
 	executor, original := continuationFixture(t)
 	executor.manager.bindResponseConn("previous", responseConnBinding{conn: original, sessionKey: original.session.ID,

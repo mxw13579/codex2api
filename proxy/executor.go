@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,7 @@ func enableCodexHTTP2KeepAlive(transport *http.Transport) *http2.Transport {
 // poolEntry 包装 http.Client，追踪最后使用时间用于 TTL 淘汰
 type poolEntry struct {
 	accountID int64
+	proxyURL  string
 	client    *http.Client
 	lastUsed  atomic.Int64 // UnixNano 时间戳
 	createdAt int64        // UnixNano，用于最大寿命轮转
@@ -234,10 +236,13 @@ func recyclePooledClientForRoute(account *auth.Account, proxyURL string, account
 }
 
 // RetireAccountHTTPClients 摘除该账号各出口和用途的客户端，复用淘汰流程排空在途请求。
-func RetireAccountHTTPClients(accountID int64) {
+func RetireAccountHTTPClients(accountID int64, removed ...string) {
 	clientPool.Range(func(key, value any) bool {
 		entry := value.(*poolEntry)
-		if entry.accountID == accountID && clientPool.CompareAndDelete(key, entry) {
+		if entry.accountID != accountID || (len(removed) > 0 && !slices.Contains(removed, entry.proxyURL)) {
+			return true
+		}
+		if clientPool.CompareAndDelete(key, entry) {
 			releaseEvictedClient(entry.client)
 		}
 		return true
@@ -378,6 +383,7 @@ func getPooledClientForRoute(account *auth.Account, proxyURL string, accountBoun
 
 	entry := &poolEntry{
 		accountID: account.ID(),
+		proxyURL:  proxyURL,
 		createdAt: time.Now().UnixNano(),
 		rotatable: transportMode == codexTransportModeStandard,
 		client: &http.Client{

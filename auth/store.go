@@ -182,6 +182,8 @@ type Account struct {
 	Email                string
 	PlanType             string
 	ProxyURL             string
+	multiProxyEnabled    atomic.Bool
+	multiProxy           *multiProxyState
 	CustomHeaders        map[string]string
 	UpstreamType         string
 	AntigravityProjectID string
@@ -1081,6 +1083,9 @@ const KeepConcurrencyOnDegradeCredentialKey = "keep_concurrency_on_degrade"
 // tierConcurrencyLimitLocked 按健康层级折算并发上限;账号开启
 // KeepConcurrencyOnDegrade 时 warm/risky 沿用基础并发,只有 banned 归零。
 func (a *Account) tierConcurrencyLimitLocked(baseLimit int64, tier AccountHealthTier) int64 {
+	if a.MultiProxyEnabled() && baseLimit == 0 {
+		return 0
+	}
 	if a.KeepConcurrencyOnDegrade && (tier == HealthTierWarm || tier == HealthTierRisky) {
 		tier = HealthTierHealthy
 	}
@@ -1326,6 +1331,9 @@ func (a *Account) premium7dUsageUrgencyBonusLocked(now time.Time) float64 {
 }
 
 func (a *Account) effectiveBaseConcurrencyLocked(storeBaseLimit int64) int64 {
+	if a.MultiProxyEnabled() {
+		return a.multiProxy.capacity
+	}
 	if a.BaseConcurrencyOverride != nil && *a.BaseConcurrencyOverride > 0 {
 		return *a.BaseConcurrencyOverride
 	}
@@ -1536,6 +1544,9 @@ func antigravityAccountQuotaBlocked(acc *Account) bool {
 }
 
 func (a *Account) isAvailableLocked(now time.Time) bool {
+	if a.MultiProxyEnabled() && (a.multiProxy.capacity == 0 || ResinEgressEnabled()) {
+		return false
+	}
 	// 配额硬门禁先于 Antigravity 的鉴权豁免分支求值：401 窄恢复（unauthorized
 	// cooldown）只豁免鉴权类围栏，绝不豁免配额事实（Spec §3.3 优先级）。
 	if a.antigravityQuotaBlockReasonLocked(now) != "" {
@@ -4019,7 +4030,7 @@ func (a *Account) GetLastUsedAt() time.Time {
 
 // Store 多账号管理器（数据库 + Token 缓存）
 type Store struct {
-	retireConnections                  func(int64) // 在启动前注册，账号退出调度或换代理后调用
+	retireConnections                  func(int64, ...string) // 在启动前注册，账号退出调度或换代理后调用
 	proxyAuditLabels                   map[string]ProxyAuditLabel
 	mu                                 sync.RWMutex
 	accountMutationMu                  sync.Mutex // serializes account-set and scheduler mutations without nesting their locks
@@ -4108,6 +4119,7 @@ type Store struct {
 	proxyInventoryLoader func(context.Context) ([]*database.ProxyRow, error)
 	proxyPool            []string // 已启用且测试未失败的代理 URL 列表
 	proxyPoolSet         map[string]struct{}
+	enabledProxies       atomic.Pointer[enabledProxyIndex]
 	managedProxySet      map[string]struct{} // proxies 表中的全部 URL（含禁用/测挂）
 	proxyPoolEnabled     bool                // 代理池是否开启
 	proxyRoundRobin      atomic.Uint64       // 轮询计数器
@@ -4207,6 +4219,7 @@ type Store struct {
 	sessionSlotBufferNS           atomic.Int64
 	sessionSlotSequence           uint64
 	sessionSlotReservations       map[int64]map[string][]uint64
+	proxyReservations             map[uint64]func()
 
 	globalAutoPause5hThreshold    float64  // protected by mu
 	globalAutoPause7dThreshold    float64  // protected by mu
@@ -4249,6 +4262,7 @@ type sessionAffinity struct {
 // opaque decision back to Store when binding the selected account.
 type SessionAffinityGuard struct {
 	preserveAccountID int64
+	proxyLease        *MultiProxyLease
 }
 
 // PreservesExisting reports whether this selection is a temporary capacity
@@ -5096,9 +5110,8 @@ func (s *Store) recomputeAllAccountSchedulerState() {
 		return
 	}
 	baseLimit := s.maxConcurrency.Load()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, acc := range s.accounts {
+	// Outbox projection reads Store settings while holding the account lock.
+	for _, acc := range s.accountSnapshotAccounts() {
 		if acc == nil {
 			continue
 		}
@@ -5584,7 +5597,7 @@ func (s *Store) NextProxy() string {
 // A pin to a managed proxy that is disabled, test-failed, or deleted does not
 // fall through and does not go direct while the proxy pool is enabled (issue #517).
 func (s *Store) ResolveProxyForAccount(acc *Account) string {
-	proxyURL, _ := s.resolveProxyForAccountSnapshot(acc)
+	proxyURL, _ := s.resolveProxyForAccountSnapshot(acc, false)
 	return proxyURL
 }
 
@@ -5592,7 +5605,7 @@ func (s *Store) ResolveProxyForAccount(acc *Account) string {
 // direct egress is permitted from one proxy-policy snapshot. Holding the store
 // read lock across selection prevents an account pin from being rejected under
 // one pool configuration and then authorized as direct under another.
-func (s *Store) resolveProxyForAccountSnapshot(acc *Account) (string, bool) {
+func (s *Store) resolveProxyForAccountSnapshot(acc *Account, dispatch bool) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -5607,6 +5620,15 @@ func (s *Store) resolveProxyForAccountSnapshot(acc *Account) (string, bool) {
 	resinCarriesEgress := false
 	if acc != nil {
 		acc.mu.RLock()
+		// Legacy attempts and maintenance keep their original proxy policy. A
+		// multi-proxy business route is only used with an explicit lease.
+		if dispatch && acc.MultiProxyEnabled() {
+			defer acc.mu.RUnlock()
+			if len(acc.multiProxy.routes) == 0 || ResinEgressEnabled() {
+				return "", false
+			}
+			return acc.multiProxy.routes[0].url, true
+		}
 		accountID = acc.DBID
 		accountProxy = strings.TrimSpace(acc.ProxyURL)
 		groupIDs = cloneInt64Slice(acc.GroupIDs)
@@ -5785,7 +5807,7 @@ func (s *Store) ResolveUsableProxyForAccount(acc *Account) (string, bool) {
 	if s == nil || acc == nil {
 		return "", false
 	}
-	return s.resolveProxyForAccountSnapshot(acc)
+	return s.resolveProxyForAccountSnapshot(acc, true)
 }
 
 func (s *Store) withUsableEgressFilter(filter AccountFilter) AccountFilter {
@@ -5840,7 +5862,9 @@ func (s *Store) ReloadProxyPool() error {
 		managedURLs = collectProxyURLs(allProxies)
 		auditRows = allProxies
 	}
+	enabledIndex := indexEnabledProxies(proxies)
 	s.mu.Lock()
+	s.enabledProxies.Store(&enabledIndex)
 	s.proxyPool = enabledURLs
 	s.proxyPoolSet = buildProxyPoolSet(enabledURLs)
 	s.managedProxySet = buildProxyPoolSet(managedURLs)
@@ -5855,6 +5879,7 @@ func (s *Store) ReloadProxyPool() error {
 		}
 	}
 	s.mu.Unlock()
+	s.refreshMultiProxyAccounts()
 	log.Printf("代理池已重新加载: %d 个活跃代理", len(enabledURLs))
 	return nil
 }
@@ -5912,12 +5937,24 @@ func (s *Store) RemoveProxyURLs(proxyURLs []string) {
 	}
 	s.proxyPool = filtered
 	s.proxyPoolSet = buildProxyPoolSet(filtered)
+	if old := s.enabledProxies.Load(); old != nil {
+		updated := make(enabledProxyIndex, len(*old))
+		for id, url := range *old {
+			if _, removed := removeSet[url]; !removed {
+				updated[id] = url
+			}
+		}
+		s.enabledProxies.Store(&updated)
+	}
 	s.mu.Unlock()
+	s.refreshMultiProxyAccounts()
 	s.proxyPoolReloadMu.Unlock()
 
 	s.sessionMu.Lock()
 	for key, binding := range s.sessionBindings {
-		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove {
+		// Strict continuations need the original route even while it is
+		// unavailable. Fresh requests discard invalid bindings at selection.
+		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove && !s.FindByID(binding.accountID).MultiProxyEnabled() {
 			delete(s.sessionBindings, key)
 		}
 	}
@@ -6172,10 +6209,24 @@ func (s *Store) loadFromDB(ctx context.Context) error {
 		log.Printf("清理过期模型冷却状态失败: %v", err)
 	}
 
+	proxyPoolRefreshed := false
 	for _, row := range rows {
 		account := s.buildAccountFromRow(ctx, row, modelCooldowns)
 		if account == nil {
 			continue
+		}
+		if !proxyPoolRefreshed && account.MultiProxyEnabled() {
+			// NewStore 的代理快照早于 outbox 水位。首次遇到多代理账号时刷新，
+			// 失败也不能继续使用旧索引。后续账号构建时直接读取新索引。
+			proxyPoolRefreshed = true
+			s.enabledProxies.Store(nil)
+			if err := s.ReloadProxyPool(); err != nil {
+				log.Print("启动时刷新代理池失败，暂停多代理账号出站")
+			}
+			account.mu.Lock()
+			s.setMultiProxyLocked(account, account.multiProxy.config)
+			account.recomputeSchedulerLocked(s.maxConcurrency.Load())
+			account.mu.Unlock()
 		}
 		account.grokRuntimeSink = s
 		s.accounts = append(s.accounts, account)
@@ -6643,6 +6694,9 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		account.RestoreModelCooldown(cooldown.Model, cooldown.Reason, cooldown.ResetAt, cooldown.UpdatedAt)
 	}
 	account.mu.Lock()
+	if raw := row.GetCredential(MultiProxyCredentialKey); raw != "" && account.isNativeCodexBearerLocked() {
+		s.setMultiProxyLocked(account, ParseMultiProxyConfig(raw))
+	}
 	account.recomputeSchedulerLocked(s.maxConcurrency.Load())
 	account.mu.Unlock()
 	if s.db != nil {
@@ -6798,6 +6852,12 @@ func (s *Store) reconcileDispatchState(ctx context.Context) (bool, error) {
 				changed = true
 			}
 
+			if raw := row.GetCredential(MultiProxyCredentialKey); raw != "" || acc.MultiProxyEnabled() {
+				cfg := ParseMultiProxyConfig(raw)
+				if s.updateMultiProxy(acc, &cfg) {
+					changed = true
+				}
+			}
 			groupIDs := normalizeAllowedGroupIDs(memberships[row.ID])
 			allowedAPIKeyIDs := normalizeAllowedAPIKeyIDs(row.GetCredentialInt64Slice("allowed_api_key_ids"))
 			acc.mu.Lock()
@@ -7791,23 +7851,22 @@ func (s *Store) bindSessionAffinity(key string, account *Account, proxyURL strin
 // 续链请求用它判断"绑定账号是不是已经被本次请求排除掉了"——是的话再等它空出来
 // 没有意义，调用方可以直接降级换号，省掉一轮 30s 空等。
 func (s *Store) SessionAffinityAccountID(key string) (int64, bool) {
-	if s == nil {
-		return 0, false
-	}
+	binding, ok := s.lookupSessionAffinity(key)
+	return binding.accountID, ok
+}
+
+func (s *Store) lookupSessionAffinity(key string) (sessionAffinity, bool) {
 	key = strings.TrimSpace(key)
-	if key == "" {
-		return 0, false
+	if s == nil || key == "" {
+		return sessionAffinity{}, false
 	}
 	s.sessionMu.RLock()
 	binding, ok := s.sessionBindings[key]
 	s.sessionMu.RUnlock()
 	if ok {
-		return binding.accountID, true
+		return binding, true
 	}
-	if cached, cachedOK := s.getCachedSessionAffinity(key); cachedOK {
-		return cached.accountID, true
-	}
-	return 0, false
+	return s.getCachedSessionAffinity(key)
 }
 
 // UnbindSessionAffinity removes a session binding when it still points to the failed account.
@@ -7926,7 +7985,7 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	if ok {
 		if !s.affinityProxyStillValid(binding.accountID, binding.proxyURL) {
 			if preserveBinding {
-				return s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
+				return s.takeContinuationAfterProxyChange(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
 			}
 			s.UnbindSessionAffinity(key, binding.accountID)
 			ok = false
@@ -7979,7 +8038,7 @@ func (s *Store) nextForSessionWithFilter(key string, apiKeyID int64, exclude map
 	if binding, ok := s.getCachedSessionAffinity(key); ok {
 		if !s.affinityProxyStillValid(binding.accountID, binding.proxyURL) {
 			if preserveBinding {
-				return s.takeByIDForContinuation(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
+				return s.takeContinuationAfterProxyChange(binding.accountID, apiKeyID, exclude, filter, key, policy), "", SessionAffinityGuard{}
 			}
 			s.UnbindSessionAffinity(key, binding.accountID)
 			return s.nextAccountForFreshAffinityWithDispatch(key, apiKeyID, exclude, filter, opts), "", SessionAffinityGuard{}
@@ -8205,6 +8264,16 @@ func (s *Store) affinityProxyStillValid(accountID int64, proxyURL string) bool {
 		return false
 	}
 
+	if account.MultiProxyEnabled() {
+		account.mu.RLock()
+		defer account.mu.RUnlock()
+		for _, route := range account.multiProxy.routes {
+			if route.url == proxyURL {
+				return true
+			}
+		}
+		return false
+	}
 	if accountProxy := account.GetProxyURL(); accountProxy != "" {
 		if s.managedProxyUnavailable(accountProxy) {
 			return false
@@ -8298,7 +8367,11 @@ func (s *Store) TakePreferredAccountWithDispatch(id int64, apiKeyID int64, exclu
 	return s.takeByIDMode(id, apiKeyID, exclude, filter, false, "", policy)
 }
 
-func (s *Store) takeByIDForContinuation(id int64, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, sessionKey string, policy DispatchPolicy) *Account {
+func (s *Store) takeContinuationAfterProxyChange(id int64, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, sessionKey string, policy DispatchPolicy) *Account {
+	// An empty preference would let a strict lease select a different route.
+	if s.FindByID(id).MultiProxyEnabled() {
+		return nil
+	}
 	return s.takeByIDMode(id, apiKeyID, exclude, filter, true, sessionKey, policy)
 }
 
@@ -8590,15 +8663,17 @@ func (s *Store) hasContinuationCandidateWithFilter(key string, apiKeyID int64, e
 }
 
 func (s *Store) hasContinuationCandidateWithDispatch(key string, apiKeyID int64, exclude map[int64]bool, filter AccountFilter, policy DispatchPolicy) bool {
-	accountID, ok := s.SessionAffinityAccountID(key)
+	binding, ok := s.lookupSessionAffinity(key)
+	accountID := binding.accountID
 	if !ok || accountID == 0 || (exclude != nil && exclude[accountID]) {
 		return false
 	}
 
-	s.mu.RLock()
-	acc := s.lookupByIDLocked(accountID)
-	s.mu.RUnlock()
+	acc := s.FindByID(accountID)
 	if acc == nil || !s.accountAllowedForAPIKey(acc, apiKeyID) {
+		return false
+	}
+	if acc.MultiProxyEnabled() && !s.affinityProxyStillValid(accountID, binding.proxyURL) {
 		return false
 	}
 	filter = s.withUsableEgressFilter(filter)
@@ -8884,7 +8959,12 @@ func (s *Store) SetSessionSlotBufferEnabled(enabled bool) {
 		}
 	}
 	s.sessionSlotReservations = make(map[int64]map[string][]uint64)
+	proxyReservations := s.proxyReservations
+	s.proxyReservations = nil
 	s.sessionMu.Unlock()
+	for _, release := range proxyReservations {
+		release()
+	}
 
 	for _, acc := range s.accountSnapshotAccounts() {
 		if acc == nil {
@@ -8903,6 +8983,10 @@ func (s *Store) SetSessionSlotBufferEnabled(enabled bool) {
 // sessionKey. ActiveRequests drops immediately while OccupiedRequests stays
 // unchanged until the owner reclaims the slot or the reservation expires.
 func (s *Store) ReleaseForSession(acc *Account, sessionKey string) {
+	s.releaseForSession(acc, sessionKey, nil)
+}
+
+func (s *Store) releaseForSession(acc *Account, sessionKey string, lease *MultiProxyLease) {
 	if s == nil || acc == nil {
 		return
 	}
@@ -8924,6 +9008,14 @@ func (s *Store) ReleaseForSession(acc *Account, sessionKey string) {
 	}
 	s.sessionSlotSequence++
 	reservationID := s.sessionSlotSequence
+	if lease != nil {
+		if s.proxyReservations == nil {
+			s.proxyReservations = make(map[uint64]func())
+		}
+		if release := lease.Hold(); release != nil {
+			s.proxyReservations[reservationID] = release
+		}
+	}
 	bySession := s.sessionSlotReservations[acc.DBID]
 	if bySession == nil {
 		bySession = make(map[string][]uint64)
@@ -8947,7 +9039,7 @@ func (s *Store) ReleaseForSessionWithGuard(acc *Account, sessionKey string, guar
 		s.Release(acc)
 		return
 	}
-	s.ReleaseForSession(acc, sessionKey)
+	s.releaseForSession(acc, sessionKey, guard.proxyLease)
 }
 
 func (s *Store) expireSessionSlot(acc *Account, sessionKey string, reservationID uint64) {
@@ -8975,7 +9067,12 @@ func (s *Store) expireSessionSlot(acc *Account, sessionKey string, reservationID
 			delete(s.sessionSlotReservations, acc.DBID)
 		}
 	}
+	releaseProxy := s.proxyReservations[reservationID]
+	delete(s.proxyReservations, reservationID)
 	s.sessionMu.Unlock()
+	if releaseProxy != nil {
+		releaseProxy()
+	}
 	if released {
 		atomicDecrementIfPositive(&acc.OccupiedRequests)
 		s.notifySchedulerAccountAvailability(acc, false)
@@ -8989,10 +9086,13 @@ func (s *Store) tryReclaimSessionSlot(acc *Account, sessionKey string, updateSch
 	sessionKey = strings.TrimSpace(sessionKey)
 
 	reclaimed := false
+	var releaseProxy func()
 	s.sessionMu.Lock()
 	if bySession := s.sessionSlotReservations[acc.DBID]; bySession != nil {
 		reservations := bySession[sessionKey]
 		if len(reservations) > 0 {
+			releaseProxy = s.proxyReservations[reservations[0]]
+			delete(s.proxyReservations, reservations[0])
 			reservations = reservations[1:]
 			if len(reservations) == 0 {
 				delete(bySession, sessionKey)
@@ -9007,6 +9107,9 @@ func (s *Store) tryReclaimSessionSlot(acc *Account, sessionKey string, updateSch
 		}
 	}
 	s.sessionMu.Unlock()
+	if releaseProxy != nil {
+		releaseProxy()
+	}
 	if !reclaimed {
 		return false
 	}
@@ -10038,6 +10141,9 @@ func (s *Store) AddAccounts(accounts []*Account) {
 		}
 		acc.mu.Lock()
 		acc.grokRuntimeSink = s
+		if acc.MultiProxyEnabled() {
+			s.setMultiProxyLocked(acc, acc.multiProxy.config)
+		}
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
 		acc.recomputeSchedulerLocked(maxConcurrency)
@@ -10067,14 +10173,14 @@ func (s *Store) AddAccounts(accounts []*Account) {
 	s.notifySchedulerAvailability()
 }
 
-// SetAccountConnectionRetirer 在 Store.Init 前注册，回调只退役账号已有的连接。
-func (s *Store) SetAccountConnectionRetirer(retire func(int64)) {
+// SetAccountConnectionRetirer 在 Store.Init 前注册。未指定出口时退役整个账号。
+func (s *Store) SetAccountConnectionRetirer(retire func(int64, ...string)) {
 	s.retireConnections = retire
 }
 
-func (s *Store) retireAccountConnections(id int64) {
+func (s *Store) retireAccountConnections(id int64, removed ...string) {
 	if s.retireConnections != nil {
-		s.retireConnections(id)
+		s.retireConnections(id, removed...)
 	}
 }
 

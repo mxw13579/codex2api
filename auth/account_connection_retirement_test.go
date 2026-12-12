@@ -10,7 +10,7 @@ import (
 func TestAccountConnectionRetirement(t *testing.T) {
 	s := NewStore(nil, nil, nil)
 	var retired []int64
-	s.SetAccountConnectionRetirer(func(id int64) {
+	s.SetAccountConnectionRetirer(func(id int64, _ ...string) {
 		if acc := s.FindByID(id); acc != nil {
 			// 清理可能读账号快照，调用方必须先释放账号锁。
 			_ = acc.GetProxyURL()
@@ -41,7 +41,7 @@ func TestAccountConnectionRetirement(t *testing.T) {
 func TestAccountConnectionRetirementConfigUpdates(t *testing.T) {
 	s := NewStore(nil, nil, nil)
 	var retired []int64
-	s.SetAccountConnectionRetirer(func(id int64) { retired = append(retired, id) })
+	s.SetAccountConnectionRetirer(func(id int64, _ ...string) { retired = append(retired, id) })
 	s.AddAccounts([]*Account{
 		{DBID: 1, UpstreamType: UpstreamOpenAIResponses},
 		{DBID: 2, UpstreamType: UpstreamGrok},
@@ -61,7 +61,7 @@ func TestAccountConnectionRetirementConfigUpdates(t *testing.T) {
 func TestAccountConnectionRetirementOutbox(t *testing.T) {
 	s := NewStore(nil, nil, nil)
 	var retired []int64
-	s.SetAccountConnectionRetirer(func(id int64) { retired = append(retired, id) })
+	s.SetAccountConnectionRetirer(func(id int64, _ ...string) { retired = append(retired, id) })
 	current := &Account{DBID: 3}
 	s.AddAccount(current)
 	fresh := &Account{DBID: 3, ProxyURL: "http://new.invalid"}

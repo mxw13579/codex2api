@@ -71,6 +71,7 @@ func getMaintenanceClient(account *auth.Account, proxyURL, purpose string, force
 	}
 
 	entry := &poolEntry{
+		proxyURL: proxyURL,
 		client: &http.Client{
 			Transport: transport,
 			// 不设整体超时：各调用方都用 context 控制超时（wham 25s、清单 15s、

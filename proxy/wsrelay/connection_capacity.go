@@ -54,6 +54,7 @@ func (m *Manager) hasLiveResponseBindingLocked(wc *WsConnection) bool {
 type connectionCapacitySlot struct {
 	manager   *Manager
 	accountID int64
+	proxyURL  string
 	kind      atomic.Int32
 	released  atomic.Bool
 	retired   atomic.Bool
@@ -107,6 +108,7 @@ func (m *Manager) adoptConnectionCapacity(wc *WsConnection) {
 		return
 	}
 	slot := m.newCapacitySlotLocked(wc.session.AccountID)
+	slot.proxyURL = wc.dialProxyURL
 	slot.kind.Store(int32(kind))
 	wc.capacitySlot.Store(slot)
 	m.connectionSlots[slot.accountID][slot] = wc
@@ -124,6 +126,7 @@ func (m *Manager) accountConnectionCount(accountID int64) int {
 
 type connectionCapacityRequest struct {
 	accountID    int64
+	proxyURL     string
 	limit        int
 	protectedKey string
 	extraPending int
@@ -223,6 +226,7 @@ func (m *Manager) reserveAccountConnectionCapacity(input connectionCapacityReque
 		return nil
 	default:
 		slot := m.newCapacitySlotLocked(input.accountID)
+		slot.proxyURL = input.proxyURL
 		slot.dialing = true
 		slot.kind.Store(int32(input.kind))
 		return slot

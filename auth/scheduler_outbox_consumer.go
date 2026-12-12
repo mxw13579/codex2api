@@ -498,6 +498,8 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.PlanType = src.PlanType
 	dst.AntigravityPlanKey = src.AntigravityPlanKey
 	proxyChanged := dst.setProxyURLLocked(src.ProxyURL)
+	modeChanged := dst.MultiProxyEnabled() != src.MultiProxyEnabled()
+	_, removed := s.setMultiProxyLocked(dst, src.multiProxyConfigLocked())
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
 	dst.BaseURL = src.BaseURL
@@ -562,10 +564,14 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	if src.usageObservedAt.After(dst.usageObservedAt) {
 		dst.usageObservedAt = src.usageObservedAt
 	}
-	dst.UsagePercentSpark = src.UsagePercentSpark
-	dst.UsagePercentSparkValid = src.UsagePercentSparkValid
-	dst.ResetSparkAt = src.ResetSparkAt
-	dst.UsageUpdatedAtSpark = src.UsageUpdatedAtSpark
+	// A multi-proxy configuration replay can lag the live Spark observation.
+	// Respect credential replacement and explicit window resets.
+	if !dst.MultiProxyEnabled() || identityChanged || !src.UsagePercentSparkValid || !src.UsageUpdatedAtSpark.Before(dst.UsageUpdatedAtSpark) {
+		dst.UsagePercentSpark = src.UsagePercentSpark
+		dst.UsagePercentSparkValid = src.UsagePercentSparkValid
+		dst.ResetSparkAt = src.ResetSparkAt
+		dst.UsageUpdatedAtSpark = src.UsageUpdatedAtSpark
+	}
 	dst.AutoPause5hThreshold = src.AutoPause5hThreshold
 	dst.AutoPause7dThreshold = src.AutoPause7dThreshold
 	dst.AutoPause5hDisabled = src.AutoPause5hDisabled
@@ -616,8 +622,10 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 		paused = 1
 	}
 	dispatchChanged := atomic.SwapInt32(&dst.DispatchPaused, paused) != paused
-	if proxyChanged || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
+	if proxyChanged || modeChanged || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
 		s.retireAccountConnections(dst.DBID)
+	} else if len(removed) > 0 {
+		s.retireAccountConnections(dst.DBID, removed...)
 	}
 	if routingChanged {
 		s.invalidateRoutingSchedulers()

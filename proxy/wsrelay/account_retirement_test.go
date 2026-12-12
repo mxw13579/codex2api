@@ -11,6 +11,24 @@ import (
 	"github.com/codex2api/proxy"
 )
 
+func TestMultiProxyRetireWebsocketRoute(t *testing.T) {
+	m := GetManager()
+	const id int64 = 790109
+	defer m.retireAccountConnections(id)
+	healthy := drainTestConn(t, m, id, "healthy")
+	healthy.dialProxyURL = "http://healthy.invalid"
+	m.adoptConnectionCapacity(healthy)
+	bindDownstream(m, "keep-response", healthy, make(chan struct{}))
+	removed := drainTestConn(t, m, id, "removed")
+	removed.dialProxyURL = "http://removed.invalid"
+	m.adoptConnectionCapacity(removed)
+	m.retireAccountConnections(id, removed.dialProxyURL)
+	bound, _ := m.lookupResponseConn("keep-response", id, "key-1")
+	if removed.IsConnected() || !healthy.IsConnected() || bound != healthy {
+		t.Fatal("retirement should keep healthy WebSocket routes and their response bindings")
+	}
+}
+
 func TestRetireAccountConnectionsScopeAndRelease(t *testing.T) {
 	m := GetManager()
 	const id int64 = 790101

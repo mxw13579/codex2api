@@ -443,9 +443,9 @@ func main() {
 	// 5. 初始化账号管理器
 	auth.CodexOAuthIdentityHeaders = proxy.CodexOAuthIdentityHeaders
 	store := auth.NewStore(db, tc, settings)
-	store.SetAccountConnectionRetirer(func(accountID int64) {
-		proxy.RetireAccountHTTPClients(accountID)
-		wsrelay.RetireAccountConnections(accountID)
+	store.SetAccountConnectionRetirer(func(accountID int64, removed ...string) {
+		proxy.RetireAccountHTTPClients(accountID, removed...)
+		wsrelay.RetireAccountConnections(accountID, removed...)
 	})
 	store.SetSchedulerWaitLimits(cfg.SchedulerMaxWaiters, cfg.SchedulerMaxWaitersPerKey)
 
@@ -556,6 +556,9 @@ func main() {
 
 	// 注册 WebSocket 执行函数（避免 proxy ↔ wsrelay 循环依赖）
 	proxy.WebsocketExecuteFunc = wsrelay.ExecuteRequestWebsocket
+	if proxy.WebsocketContinuationProxy == nil {
+		proxy.WebsocketContinuationProxy = wsrelay.GetManager().ContinuationProxy
+	}
 	// 连接级（终态后补发）的用量帧也交给 proxy 更新内存快照；observer 必须非阻塞。
 	configureCodexIdleUsageObserver(store)
 	// WS 逐帧用量落库节流；大号池可按数据库承压情况调大，0/非法值保持默认 30s。
