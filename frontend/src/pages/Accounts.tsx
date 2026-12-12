@@ -38,6 +38,7 @@ import {
   type MultiProxyDraft,
 } from "../lib/accountMultiProxy";
 import AccountProxyBadge from "../components/AccountProxyBadge";
+import { AccountProxyMonitor, ProxyMonitorCell } from "../components/AccountProxyMonitor";
 import AccountProxyQuickEditor from "../components/AccountProxyQuickEditor";
 import AccountHrefQuickEditor, {
   openAccountHref,
@@ -68,6 +69,7 @@ import ClaudeAccounts from "./ClaudeAccounts";
 import KiroAccounts from "./KiroAccounts";
 import OpenCodeAccounts from "./OpenCodeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
+import { isProxyMonitorAccount, useProxyMonitor } from "../hooks/useProxyMonitor";
 import PageHeader from "../components/PageHeader";
 import {
   HeaderActionMenu,
@@ -113,6 +115,7 @@ import type {
   AccountOperationSelector,
   AccountPageStatsItem,
   AccountLiveStateResponse,
+  ProxyMonitorSnapshot,
   UpstreamChannel,
   OpenAIResponsesBalanceResponse,
   ChannelMonitorBillingSnapshot,
@@ -1131,6 +1134,7 @@ interface AccountRowActions {
   openChannelMonitor: (account: AccountRow) => void;
   openQuickGroupEditor: (account: AccountRow) => void;
   openQuickProxyEditor: (account: AccountRow) => void;
+  openProxyMonitor: (account: AccountRow) => void;
   openHrefEditor: (account: AccountRow) => void;
   openHref: (account: AccountRow) => void;
   openUsage: (account: AccountRow) => void;
@@ -1149,6 +1153,27 @@ interface AccountRowActions {
   usageRefreshed: () => void;
 }
 
+function renderAccountProxy(
+  account: AccountRow,
+  ctx: ProxyBindingContext,
+  snapshot: ProxyMonitorSnapshot | undefined,
+  actions: AccountRowActions,
+) {
+  const onEdit = () => actions.openQuickProxyEditor(account);
+  if (!isProxyMonitorAccount(account)) {
+    return <AccountProxyBadge account={account} ctx={ctx} onClick={onEdit} />;
+  }
+  return (
+    <ProxyMonitorCell
+      account={account}
+      ctx={ctx}
+      snapshot={snapshot}
+      onOpen={() => actions.openProxyMonitor(account)}
+      onEdit={onEdit}
+    />
+  );
+}
+
 // memo 边界:宿主 Accounts 组件有上百个 state,任何弹窗/表单/进度条状态变化都会
 // 整树重渲染;行数据没变时这里直接跳过,交互卡顿的大头就在这。
 const AccountTableRow = memo(function AccountTableRow({
@@ -1161,6 +1186,7 @@ const AccountTableRow = memo(function AccountTableRow({
   showEmailDomainTags,
   allGroups,
   proxyCtx,
+  proxySnapshot,
   healthBuckets,
   intelligenceBar,
   intelligenceError,
@@ -1179,6 +1205,7 @@ const AccountTableRow = memo(function AccountTableRow({
   showEmailDomainTags: boolean;
   allGroups: AccountGroup[];
   proxyCtx: ProxyBindingContext;
+  proxySnapshot?: ProxyMonitorSnapshot;
   healthBuckets: AccountHealthBucket[] | undefined;
   intelligenceBar?: IntelligenceBar;
   intelligenceError?: boolean;
@@ -1465,13 +1492,7 @@ const AccountTableRow = memo(function AccountTableRow({
                             )}
                             {visibleColumns.proxy && (
                               <TableCell className="min-w-[120px] max-w-[180px]">
-                                <AccountProxyBadge
-                                  account={account}
-                                  ctx={proxyCtx}
-                                  onClick={() =>
-                                    actions.openQuickProxyEditor(account)
-                                  }
-                                />
+                                {renderAccountProxy(account, proxyCtx, proxySnapshot, actions)}
                               </TableCell>
                             )}
                             {visibleColumns.priority && (
@@ -1706,6 +1727,7 @@ const AccountCardItem = memo(function AccountCardItem({
   detailOpen,
   allGroups,
   proxyCtx,
+  proxySnapshot,
   lazyMode,
   showEmailDomainTags,
   healthBuckets,
@@ -1725,6 +1747,7 @@ const AccountCardItem = memo(function AccountCardItem({
   detailOpen: boolean;
   allGroups: AccountGroup[];
   proxyCtx: ProxyBindingContext;
+  proxySnapshot?: ProxyMonitorSnapshot;
   lazyMode: boolean;
   showEmailDomainTags: boolean;
   healthBuckets: AccountHealthBucket[] | undefined;
@@ -1745,7 +1768,7 @@ const AccountCardItem = memo(function AccountCardItem({
       selected={selected}
       detailOpen={detailOpen}
       allGroups={allGroups}
-      proxyCtx={proxyCtx}
+      proxy={renderAccountProxy(account, proxyCtx, proxySnapshot, actions)}
       lazyMode={lazyMode}
       showEmailDomainTags={showEmailDomainTags}
       healthBuckets={healthBuckets}
@@ -1762,7 +1785,6 @@ const AccountCardItem = memo(function AccountCardItem({
       onOpenHrefEditor={() => actions.openHrefEditor(account)}
       onEdit={() => actions.openSchedulerEditor(account)}
       onEditGroups={() => actions.openQuickGroupEditor(account)}
-      onEditProxy={() => actions.openQuickProxyEditor(account)}
       onUsage={() => actions.openUsage(account)}
       onOpenOfficialUsage={() => actions.openOfficialUsage(account)}
       onChannelMonitor={() => actions.openChannelMonitor(account)}
@@ -3546,6 +3568,12 @@ export default function Accounts() {
     isPersonalMode || viewMode === "grid" || !isDesktopLayout;
   const shouldRenderDesktopTable =
     !isPersonalMode && viewMode !== "grid" && isDesktopLayout;
+  const proxyMonitor = useProxyMonitor(
+    pagedAccounts,
+    providerView === "codex" && !showRecycleBin && !showInvite &&
+      (isPersonalMode || viewMode === "grid" || visibleColumns.proxy),
+  );
+  const monitoredAccount = proxyMonitor.account;
   const pageSelectedCount = useMemo(
     () =>
       pagedAccountIds.reduce(
@@ -6406,7 +6434,11 @@ export default function Accounts() {
     openQuickConfig: (account) => setQuickConfigAccount(account),
     openChannelMonitor: (account) => setChannelMonitorAccount(account),
     openQuickGroupEditor,
-    openQuickProxyEditor: (account) => setQuickProxyAccount(account),
+    openQuickProxyEditor: (account) => {
+      proxyMonitor.close();
+      setQuickProxyAccount(account);
+    },
+    openProxyMonitor: proxyMonitor.open,
     openHrefEditor: (account) => setHrefAccount(account),
     openHref: (account) => {
       if (!openAccountHref(account)) {
@@ -6442,6 +6474,7 @@ export default function Accounts() {
       openChannelMonitor: (a) => rowActionsImplRef.current?.openChannelMonitor(a),
       openQuickGroupEditor: (a) => rowActionsImplRef.current?.openQuickGroupEditor(a),
       openQuickProxyEditor: (a) => rowActionsImplRef.current?.openQuickProxyEditor(a),
+      openProxyMonitor: (a) => rowActionsImplRef.current?.openProxyMonitor(a),
       openHrefEditor: (a) => rowActionsImplRef.current?.openHrefEditor(a),
       openHref: (a) => rowActionsImplRef.current?.openHref(a),
       openUsage: (a) => rowActionsImplRef.current?.openUsage(a),
@@ -7844,6 +7877,7 @@ export default function Accounts() {
                         detailOpen={detailAccountId === account.id}
                         allGroups={allGroups}
                         proxyCtx={proxyBindingCtx}
+                        proxySnapshot={proxyMonitor.snapshots?.[account.id]}
                         lazyMode={lazyMode}
                         showEmailDomainTags={showEmailDomainTags}
                         healthBuckets={healthBars[String(account.id)]}
@@ -8130,6 +8164,7 @@ export default function Accounts() {
                           showEmailDomainTags={showEmailDomainTags}
                           allGroups={allGroups}
                           proxyCtx={proxyBindingCtx}
+                          proxySnapshot={proxyMonitor.snapshots?.[account.id]}
                           healthBuckets={healthBars[String(account.id)]}
                           intelligenceBar={intelligenceBars[String(account.id)]}
                           intelligenceError={intelligenceBarsError}
@@ -10538,6 +10573,21 @@ export default function Accounts() {
               </div>
             ) : null}
           </Modal>
+
+          {monitoredAccount && (
+            <AccountProxyMonitor
+              account={monitoredAccount}
+              ctx={proxyBindingCtx}
+              snapshot={proxyMonitor.snapshots?.[monitoredAccount.id]}
+              paused={proxyMonitor.paused}
+              loading={proxyMonitor.loading}
+              failed={proxyMonitor.failed}
+              onPause={proxyMonitor.togglePause}
+              onRefresh={proxyMonitor.refresh}
+              onClose={proxyMonitor.close}
+              onEdit={() => rowActions.openQuickProxyEditor(monitoredAccount)}
+            />
+          )}
 
           <AccountProxyQuickEditor
             allowMultiProxy
@@ -13809,7 +13859,7 @@ function AccountMobileCard({
   selected,
   detailOpen = false,
   allGroups,
-  proxyCtx,
+  proxy,
   lazyMode,
   showEmailDomainTags,
   healthBuckets,
@@ -13826,7 +13876,6 @@ function AccountMobileCard({
   onOpenHrefEditor,
   onEdit,
   onEditGroups,
-  onEditProxy,
   onUsage,
   onTest,
   onDetect,
@@ -13848,7 +13897,7 @@ function AccountMobileCard({
   selected: boolean;
   detailOpen?: boolean;
   allGroups: AccountGroup[];
-  proxyCtx: ProxyBindingContext;
+  proxy: ReactNode;
   lazyMode: boolean;
   showEmailDomainTags: boolean;
   healthBuckets: AccountHealthBucket[] | undefined;
@@ -13865,7 +13914,6 @@ function AccountMobileCard({
   onOpenHrefEditor: () => void;
   onEdit: () => void;
   onEditGroups: () => void;
-  onEditProxy: () => void;
   onUsage: () => void;
   onTest: () => void;
   onDetect?: () => void;
@@ -14168,7 +14216,14 @@ function AccountMobileCard({
             </div>
           )}
           {(showColumn("groups") || showColumn("proxy")) && (
-            <div className="codex-account-card__routing">
+            <div
+              className={cn(
+                "codex-account-card__routing",
+                // Keep the quick edit target beside the chart on touch screens.
+                "[&>span]:w-52 [&>span>button:first-child]:flex-1",
+                "[&>span>button.absolute]:static [&>span>button.absolute]:size-11 [&>span>button.absolute]:self-center",
+              )}
+            >
               {showColumn("groups") && (
                 <GroupChipList
                   groups={groups}
@@ -14176,9 +14231,7 @@ function AccountMobileCard({
                   emptyLabel={t("accounts.groupQuickEdit")}
                 />
               )}
-              {showColumn("proxy") && (
-                <AccountProxyBadge account={account} ctx={proxyCtx} onClick={onEditProxy} />
-              )}
+              {showColumn("proxy") && proxy}
             </div>
           )}
         </div>

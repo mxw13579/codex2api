@@ -465,6 +465,38 @@ export interface SubscriptionRefreshResponse {
   subscription_expires_at?: ISODateString
 }
 
+export interface ProxyMonitorExit {
+  index: number
+  proxy_id?: number
+  endpoint: string
+  available: boolean
+  concurrency: number
+  occupied: number
+  sticky_sessions: number
+  dispatches_60s: number
+  success_60s: number
+  success_10s: number
+  total_dispatches: number
+  total_success: number
+  total_429: number
+  total_5xx: number
+  total_transport_errors: number
+  total_dial_timeouts: number
+  errors_60s: number
+  last_success_at?: string
+  last_error_at?: string
+  last_error?: 'dial_timeout' | 'dial_failed' | 'transport' | 'rate_limit' | 'server' | 'upstream'
+  buckets_5s: number[]
+  ws_busy: number
+  ws_idle: number
+  ws_dialing: number
+}
+
+export interface ProxyMonitorSnapshot {
+  sampled_at: string
+  exits: ProxyMonitorExit[]
+}
+
 export interface AccountMultiProxy {
   enabled: boolean
   proxies: Array<{ proxy_id?: number; proxy_url?: string; concurrency: number }>

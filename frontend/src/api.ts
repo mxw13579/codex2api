@@ -59,6 +59,7 @@ import type {
   AccountsPageResponse,
   AccountPageStatsResponse,
   AccountLiveStateResponse,
+  ProxyMonitorSnapshot,
   ChartAggregation,
   ChannelMonitorConfig,
   ChannelMonitorBillingRatesResponse,
@@ -747,6 +748,8 @@ export const api = {
     const query = new URLSearchParams({ ids: ids.join(',') })
     return request<AccountLiveStateResponse>(`/accounts/live?${query}`, { signal })
   },
+  getAccountProxyMonitor: (ids: number[], signal?: AbortSignal) =>
+    request<{ accounts: Record<string, ProxyMonitorSnapshot> }>(`/accounts/proxy-monitor?ids=${ids.join(',')}`, { signal }),
   addAccount: (data: AddAccountRequest) =>
     request<CreateAccountResponse>('/accounts', { method: 'POST', body: JSON.stringify(data) }),
   addATAccount: (data: AddATAccountRequest) =>
