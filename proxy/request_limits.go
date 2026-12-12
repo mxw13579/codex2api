@@ -18,8 +18,7 @@ import (
 //
 // Validity comes from the request's body snapshot (the same scan its lookups
 // use, or the entry's seeded result); without one it is jsondepth.ValidBytes.
-// Not ValidObject: a nil snapshot cache reports false there, and direct
-// callers (ResponsesCompact) have none.
+// Valid also supports callers without a snapshot cache.
 func rejectDuplicateJSONField(c *gin.Context, rawBody []byte, field string) bool {
 	if c == nil || len(rawBody) == 0 || !requestBodyFieldsFromGin(c).Valid(rawBody) {
 		return false

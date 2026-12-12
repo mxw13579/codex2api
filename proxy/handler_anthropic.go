@@ -13,7 +13,6 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
-	"github.com/codex2api/internal/jsondepth"
 	"github.com/codex2api/security"
 	"github.com/codex2api/security/outputguard"
 	"github.com/gin-gonic/gin"
@@ -582,7 +581,8 @@ func (h *Handler) Messages(c *gin.Context) {
 	}
 
 	// 验证 JSON
-	if !jsondepth.ValidBytes(rawBody) {
+	fields := installRequestBodyFields(c)
+	if !fields.Valid(rawBody) {
 		rejectAnthropicMessagesRequest(c, http.StatusBadRequest, "invalid_request_error", "Invalid JSON in request body")
 		return
 	}
@@ -592,6 +592,7 @@ func (h *Handler) Messages(c *gin.Context) {
 		rejectAnthropicMessagesRequest(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "Request body too large")
 		return
 	}
+	attachAgentProfile(c, AgentMessages, ingressRequestBody(c, rawBody))
 	// Keep the ingress body immutable for NewAPI signature verification, but
 	// canonicalize the Claude payload before model routing and Prompt Filter so
 	// the reviewed user-controlled bytes are the same bytes sent upstream. The
@@ -605,7 +606,8 @@ func (h *Handler) Messages(c *gin.Context) {
 	// priority/fast 档位会被静默删掉，连带用量归因一起丢。没有 Claude 账号的部署
 	// 因此拿到的是与改动前逐字节一致的入站体。
 	var tierErr *Error
-	rawBody, tierErr = prepareUltrafastRequest(c, rawBody)
+	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, fields)
+	fields.Release()
 	if tierErr != nil {
 		sendServiceTierError(c, tierErr)
 		return
