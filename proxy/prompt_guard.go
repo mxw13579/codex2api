@@ -704,7 +704,8 @@ func promptGuardShouldInspectWithEnvelope(decision promptfilter.Decision, envelo
 	}
 	if cfg.Advanced.Sidecar.Enabled {
 		if (envelope.Structure.HasAssistantPrefill && strings.TrimSpace(envelope.PrefillInspectText()) != "") ||
-			strings.TrimSpace(envelope.SystemRubricText()) != "" {
+			strings.TrimSpace(envelope.SystemRubricText()) != "" ||
+			sidecarRequiresImageReview(cfg.Advanced.Sidecar, &envelope.Structure) {
 			return true
 		}
 		if (decision.Score > 0 || decision.AuditScore > 0) && max(decision.Score, decision.AuditScore) >= cfg.Advanced.Sidecar.MinScore {
