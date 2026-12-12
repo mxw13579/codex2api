@@ -748,8 +748,10 @@ export const api = {
     const query = new URLSearchParams({ ids: ids.join(',') })
     return request<AccountLiveStateResponse>(`/accounts/live?${query}`, { signal })
   },
-  getAccountProxyMonitor: (ids: number[], signal?: AbortSignal) =>
-    request<{ accounts: Record<string, ProxyMonitorSnapshot> }>(`/accounts/proxy-monitor?ids=${ids.join(',')}`, { signal }),
+  getAccountProxyMonitor: (ids: number[], signal?: AbortSignal, detailId?: number) => {
+    const detail = detailId === undefined ? '' : `&detail_id=${detailId}`
+    return request<{ accounts: Record<string, ProxyMonitorSnapshot> }>(`/accounts/proxy-monitor?ids=${ids.join(',')}&observations=1${detail}`, { signal })
+  },
   addAccount: (data: AddAccountRequest) =>
     request<CreateAccountResponse>('/accounts', { method: 'POST', body: JSON.stringify(data) }),
   addATAccount: (data: AddATAccountRequest) =>

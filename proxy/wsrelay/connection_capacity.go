@@ -129,6 +129,14 @@ func (m *Manager) FillProxyConnections(accountID int64, exits []auth.MultiProxyE
 			byURL[exits[i].RouteURL] = &exits[i]
 		}
 	}
+	// 单出口没有固定代理时，唯一可用的空路由汇总本账号的所有连接。
+	aggregate := len(exits) == 1 && exits[0].RouteURL == "" && exits[0].Available
+	exitFor := func(route string) *auth.MultiProxyExitSnapshot {
+		if aggregate {
+			return &exits[0]
+		}
+		return byURL[route]
+	}
 	m.capacityMu.Lock()
 	defer m.capacityMu.Unlock()
 	for slot, wc := range m.connectionSlots[accountID] {
@@ -136,12 +144,12 @@ func (m *Manager) FillProxyConnections(accountID int64, exits []auth.MultiProxyE
 			continue
 		}
 		if wc == nil {
-			if exit := byURL[slot.proxyURL]; slot.dialing && exit != nil {
+			if exit := exitFor(slot.proxyURL); slot.dialing && exit != nil {
 				exit.WSDialing++
 			}
 			continue
 		}
-		exit := byURL[wc.dialProxyURL]
+		exit := exitFor(wc.dialProxyURL)
 		if exit == nil || !wc.IsConnected() {
 			continue
 		}

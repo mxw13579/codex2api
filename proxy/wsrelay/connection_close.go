@@ -27,10 +27,11 @@ const (
 )
 
 type connectionCloseCause struct {
-	source string
-	reason string
-	code   int
-	bound  bool
+	source          string
+	reason          string
+	code            int
+	bound           bool
+	idleFailedFrame bool
 }
 
 func (wc *WsConnection) recordCloseCause(cause connectionCloseCause) {
@@ -159,7 +160,11 @@ func connectionExpiryReason(wc *WsConnection) string {
 }
 
 func (wc *WsConnection) recordReadClose(err error) {
-	cause := connectionCloseCause{source: "network", reason: "read_failure"}
+	cause := connectionCloseCause{
+		source:          "network",
+		reason:          "read_failure",
+		idleFailedFrame: errors.Is(err, errReadPumpIdleFailedFrame),
+	}
 	var peer *websocket.CloseError
 	if errors.As(err, &peer) {
 		cause.code = peer.Code
@@ -177,6 +182,14 @@ func (wc *WsConnection) logClose() {
 	cause := wc.closeCause.Load()
 	if cause == nil {
 		cause = &connectionCloseCause{source: "local", reason: "explicit_close"}
+	}
+	if wc.wsObserver != nil {
+		switch cause.reason {
+		case "read_failure":
+			wc.wsObserver.RecordReadClose(false, cause.idleFailedFrame)
+		case "peer_close":
+			wc.wsObserver.RecordReadClose(true, false)
+		}
 	}
 	accountID, pending, remaining := int64(0), 0, 0
 	if wc.session != nil {

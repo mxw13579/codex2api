@@ -487,7 +487,41 @@ export interface ProxyMonitorExit {
   errors_60s: number
   last_success_at?: string
   last_error_at?: string
-  last_error?: 'dial_timeout' | 'dial_failed' | 'transport' | 'rate_limit' | 'server' | 'upstream'
+  last_error?: 'dial_timeout' | 'dial_failed' | 'transport' | 'rate_limit' | 'server' | 'upstream' | 'overloaded'
+  peak_occupied_60s?: number
+  sent_1s?: number
+  sent_10s?: number
+  sent_60s?: number
+  accepted_60s?: number
+  retries_60s?: number
+  overloaded_60s?: number
+  overloaded_10s?: number
+  before_content_overloaded_60s?: number
+  committed_overloaded_60s?: number
+  retry_overloaded_60s?: number
+  history?: ProxyMonitorSnapshot['history']
+  total_overloaded?: number
+  input_tokens_60s?: number
+  output_tokens_60s?: number
+  cached_tokens_60s?: number
+  usage_samples_60s?: number
+  ws_sent_60s?: number
+  http_sent_60s?: number
+  ws_overloaded_60s?: number
+  http_overloaded_60s?: number
+  ws_new_60s?: number
+  ws_reused_60s?: number
+  ws_handshakes_60s?: number
+  ws_handshake_failures_60s?: number
+  ws_read_failures_60s?: number
+  ws_idle_failed_frames_60s?: number
+  ws_peer_closes_60s?: number
+  http_new_60s?: number
+  http_reused_60s?: number
+  ws_success_60s?: number
+  http_success_60s?: number
+  rate_limited_60s?: number
+  transport_errors_60s?: number
   buckets_5s: number[]
   ws_busy: number
   ws_idle: number
@@ -497,6 +531,28 @@ export interface ProxyMonitorExit {
 export interface ProxyMonitorSnapshot {
   sampled_at: string
   exits: ProxyMonitorExit[]
+  single?: boolean
+  history?: Array<{
+    minute: number
+    sent: number
+    success: number
+    errors: number
+    overloaded: number
+    retries?: number
+    retry_overloaded?: number
+    input_tokens: number
+    output_tokens: number
+    cached_tokens?: number
+    peak_occupied: number
+    ws_sent: number
+    ws_reused?: number
+    ws_handshakes?: number
+    ws_handshake_failures?: number
+    ws_read_failures?: number
+    ws_idle_failed_frames?: number
+    ws_peer_closes?: number
+    http_sent: number
+  }>
 }
 
 export interface AccountMultiProxy {

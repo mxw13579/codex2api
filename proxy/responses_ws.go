@@ -847,8 +847,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			lastUpstreamCancel()
 		}
 		resetResponsesWSAttemptProjection(c.Request.Context())
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(c.Request.Context(), upstreamDrainTimeout)
-		upstreamCtx = proxyAttempt.withLease(upstreamCtx)
+		readCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(readCtx, attempt > 0)
+		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(readCtx, upstreamDrainTimeout)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
 		attemptIdentity := ruleIdentity.WithSelectedAccount(account, h.store)
 		upstreamCtx = WithPayloadRuleIdentity(upstreamCtx, attemptIdentity)
@@ -952,7 +953,6 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			return executeCodexResponsesRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 		})
 		durationMs := int(time.Since(start).Milliseconds())
-		readCtx := proxyAttempt.withLease(c.Request.Context())
 		recordMultiProxyDispatch(readCtx, resp, reqErr, ttftGuard)
 		if reqErr != nil || c.Request.Context().Err() != nil {
 			ttftGuard.Stop()
@@ -1081,6 +1081,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
 			errBody, readErr := readUpstreamErrorBody(readCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(readCtx, resp.StatusCode, errBody)
+			}
 			var badRequestDecision badRequestRetryDecision
 			if badRequestRetryHTTPResponse(resp, useWebsocket) && pinnedAccountDispatchForRequest(c) == nil && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 				// No turn output has been committed on this HTTP-error path. Do not
@@ -1403,6 +1406,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	outputCollector := newResponseOutputCollector()
 	emptyIncomplete := &emptyIncompleteTracker{}
 	terminalFailureEventType := ""
+	committedBeforeFailure := false
 	wroteAnyBody := false
 	multiAgentV2State := codexMultiAgentV2StateFromContext(c.Request.Context())
 	var wsReplay *continuousRetryWSReplay
@@ -1529,6 +1533,9 @@ func (h *Handler) streamResponsesWSUpstream(
 			}
 			gotTerminal = true
 			preContentErrorCandidate = nil
+		}
+		if eventType == "error" || eventType == "response.failed" {
+			committedBeforeFailure = wsReplay == nil && wroteAnyBody
 		}
 		if eventType == "response.failed" {
 			terminalFailurePayload = append([]byte(nil), data...)
@@ -1669,6 +1676,9 @@ func (h *Handler) streamResponsesWSUpstream(
 
 	// 续链 id 失效且首包前拦下：账号无过错，不记失败也不解绑，交回外层降级重试。
 	if continuationNotFound && !contentTokenSeen && writeErr == nil && c.Request.Context().Err() == nil {
+		if reported := gjson.GetBytes(terminalFailurePayload, "response.usage"); reported.IsObject() && !account.IsRelayStyle() {
+			recordProxyUsage(readCtx, extractUsageFromResult(reported))
+		}
 		recordMultiProxyStatus(readCtx, http.StatusBadRequest)
 		_ = wsReplay.Close()
 		ttftGuard.Stop()
@@ -1724,7 +1734,10 @@ func (h *Handler) streamResponsesWSUpstream(
 	}
 	outcome = OverlayGuardOutcome(outcome, reqGuard)
 	outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
-	recordMultiProxyStream(readCtx, outcome)
+	if usage != nil && !account.IsRelayStyle() {
+		recordProxyUsage(readCtx, usage)
+	}
+	recordProxyStreamOutcome(readCtx, outcome, contentTokenSeen, committedBeforeFailure)
 	if fallbackLog != nil {
 		fallbackLog.LogHTTPAttemptCompletion("/v1/responses", account.ID(), fallbackAttempt, totalDuration, firstTokenMs, outcome.logStatusCode)
 	}

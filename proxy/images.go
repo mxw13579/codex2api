@@ -1958,6 +1958,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		ordinaryAttempt := attempt - badRequestAttempts // zero-based; logs retain the total attempt
 		downstreamHeaders := c.Request.Header.Clone()
 		upstreamCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(upstreamCtx, attempt > 0)
 		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 			// OpenAI Responses 中转账号走自己的 /responses 出站（issue #820）；
 			// 生图请求体由执行器强制保持 HTTP，不受账号 WebSocket 出站设置影响。
@@ -2034,6 +2035,9 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 
 		if resp.StatusCode != http.StatusOK {
 			errBody, readErr := readUpstreamErrorBody(bodyCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(upstreamCtx, resp.StatusCode, errBody)
+			}
 			badRequestDecision := badRequestRetry.decide(c.Request.Context(), resp.StatusCode, errBody, readErr, account, proxyURL,
 				pinnedAccountDispatchForRequest(c) == nil && !c.Writer.Written())
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
@@ -2149,6 +2153,9 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			downstreamFlusher, _ := c.Writer.(http.Flusher)
 			streamAttempt = h.newContinuousRetryStreamAttempt(continuousRetryBuffersAttempts(continuousRetryPolicy), c.Writer, downstreamFlusher)
 			usage, imageCount, firstTokenMs, imageLogInfo, wroteImageOutput, readErr = h.streamImagesResponse(bodyCtx, c, resp.Body, responseFormat, streamPrefix, requestModel, start, upscalePlan, streamAttempt)
+			if usage != nil && !account.IsRelayStyle() {
+				recordProxyUsage(upstreamCtx, usage)
+			}
 			if payload := imageResponseFailedPayload(readErr); len(payload) > 0 {
 				promptPolicyIncidentID = acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, inboundEndpoint, logModel, responseFailedErrorBody(payload), upstreamCyberPolicyAttempt{
 					Transport: "sse", StatusCode: http.StatusBadGateway, AccountID: account.ID(), AttemptIndex: attempt + 1,
@@ -2157,6 +2164,9 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		} else {
 			var out []byte
 			out, usage, imageCount, imageLogInfo, readErr = collectImagesResponse(bodyCtx, resp.Body, responseFormat, requestModel, urlFor, upscalePlan, continuousRetryBuffersAttempts(continuousRetryPolicy))
+			if usage != nil && !account.IsRelayStyle() {
+				recordProxyUsage(upstreamCtx, usage)
+			}
 			if payload := imageResponseFailedPayload(readErr); len(payload) > 0 {
 				promptPolicyIncidentID = acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, inboundEndpoint, logModel, responseFailedErrorBody(payload), upstreamCyberPolicyAttempt{
 					Transport: "http", StatusCode: http.StatusBadGateway, AccountID: account.ID(), AttemptIndex: attempt + 1,

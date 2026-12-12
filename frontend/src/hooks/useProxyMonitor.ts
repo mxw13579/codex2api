@@ -28,7 +28,6 @@ export function proxyMonitorSaveError(error: unknown): MonitorNotice {
 
 export function isProxyMonitorAccount(account: AccountRow) {
   return (
-    account.multi_proxy?.enabled === true &&
     !account.openai_responses_api &&
     !account.grok_api &&
     !account.claude_api &&

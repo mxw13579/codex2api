@@ -5,7 +5,8 @@ import { api } from "../api.ts";
 import { proxyMonitorSaveError } from "../hooks/useProxyMonitor.ts";
 import { buildProxyBindingContext } from "./accountProxyBinding.ts";
 import {
-  compactProxyRows, createProxyMonitorReader, proxyExitControls, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets,
+  compactProxyRows, createProxyMonitorReader, overloadRate, proxyExitControls, proxyMinuteScale, proxyMinuteTrend,
+  proxyMonitorLoad, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets, proxyTrendExits, retryShare,
 } from "./accountProxyMonitor.ts";
 
 function exit(index, overrides = {}) {
@@ -69,9 +70,156 @@ test("manual exits use config indices and never expose the proxy URI, credential
   ] });
   assert.deepEqual(rows.map((row) => row.country), ["FR", "JP", ""]);
   assert.deepEqual(rows.map((row) => row.endpoint), ["pool.example:8080", "manual.example:1080", "—"]);
+  assert.equal(rows[0].manual, false);
+  assert.equal(rows[1].manual, true);
   assert.equal(rows[1].proxy_id, undefined);
   assert.equal(rows[1].displayId, 22);
   assert.doesNotMatch(JSON.stringify(rows), /fixture|synthetic|:\/\/|@/);
+});
+
+test("single exits match the configured host, mask URLs and ignore stale multi-exit configuration", () => {
+  const { detail, snapshot } = mix([1], [1]);
+  snapshot.single = true;
+  assert.equal(proxyExitControls(detail, snapshot), null);
+  const url = "http://fixture:synthetic@single.example:80/path?token=synthetic";
+  detail.proxy_url = url;
+  detail.proxy_country_code = "JP";
+  const ctx = buildProxyBindingContext({ proxies: [
+    { id: 12, url, enabled: true, label: url, test_status: "success", test_location: "US", test_ip: url },
+  ] });
+  for (const endpoint of ["single.example:80", "", url]) {
+    snapshot.exits = [exit(0, { endpoint, last_error: "overloaded", country_code: "FR" })];
+    const [row] = proxyMonitorRows(detail, ctx, snapshot);
+    assert.equal(row.country, "JP");
+    assert.equal(row.manual, false);
+    assert.equal(row.displayId, 12);
+    assert.equal(row.last_error, "overloaded");
+    assert.match(row.endpoint, /^single\.example(:80)?$/);
+    assert.doesNotMatch(JSON.stringify(row), /fixture|synthetic|:\/\/|@|path/);
+  }
+  snapshot.exits = [exit(0, { endpoint: "old.example:80", country_code: "FR" })];
+  const [stale] = proxyMonitorRows(detail, ctx, snapshot);
+  assert.equal(stale.manual, false);
+  assert.equal(stale.displayId, undefined);
+  assert.equal(stale.country, "FR");
+});
+
+test("compact rows prioritize recent overloads even after a later success", () => {
+  const rows = rowsFor([
+    exit(0, { total_overloaded: 200 }), exit(1), exit(2), exit(3, { draining: true }),
+    exit(4, { overloaded_60s: 1, errors_60s: 1 }),
+    exit(5, { overloaded_60s: 3, errors_60s: 4, success_60s: 9, last_success_at: "2026-01-01T00:00:30Z" }),
+  ]);
+  assert.deepEqual(compactProxyRows(rows).map(row => row.index), [5, 4, 3, 0]);
+  assert.equal(rows[5].index, 5);
+});
+
+test("account overload rate uses completed attempts, with missing counters distinct from zero", () => {
+  const rows = rowsFor([
+    exit(0, { success_60s: 1, errors_60s: 1, overloaded_60s: 1, sent_60s: 12, ws_new_60s: 3,
+      peak_occupied_60s: 4, input_tokens_60s: 50, cached_tokens_60s: 30, retries_60s: 1 }),
+    exit(1, { success_60s: 95, errors_60s: 3, overloaded_60s: 1, sent_60s: 100, ws_new_60s: 5,
+      peak_occupied_60s: 7, input_tokens_60s: 250, cached_tokens_60s: 120, draining: true }),
+  ]);
+  const load = proxyMonitorLoad(rows);
+  const totals = proxyMonitorTotals(rows);
+  assert.deepEqual(load, { overloaded_60s: 2, sent_60s: 112, ws_new_60s: 8, input_tokens_60s: 300, cached_tokens_60s: 150 });
+  assert.equal(overloadRate(load.overloaded_60s, totals.success, totals.errors), 2);
+  assert.equal(overloadRate(0, 0, 0), undefined);
+  assert.equal(overloadRate(0, 0, 5), 0);
+  assert.equal(overloadRate(undefined, 4, 1), undefined);
+  assert.deepEqual(proxyMonitorLoad(rowsFor([exit(0)])), {});
+});
+
+test("overload counters stay independent and retry share uses total sends across exits", () => {
+  const rows = rowsFor([
+    exit(0, { sent_60s: 5, retries_60s: 2, before_content_overloaded_60s: 3,
+      committed_overloaded_60s: 1, retry_overloaded_60s: 2 }),
+    exit(1, { sent_60s: 15, retries_60s: 0, before_content_overloaded_60s: 2,
+      committed_overloaded_60s: 2, retry_overloaded_60s: 0 }),
+  ]);
+  const load = proxyMonitorLoad(rows);
+  assert.deepEqual(load, {
+    sent_60s: 20, retries_60s: 2, before_content_overloaded_60s: 5,
+    committed_overloaded_60s: 3, retry_overloaded_60s: 2,
+  });
+  assert.equal(retryShare(load), 10);
+  assert.equal(retryShare(proxyMonitorLoad([rows[1]])), 0);
+  assert.equal(retryShare({ retries_60s: 0, sent_60s: 0 }), undefined);
+  assert.equal(retryShare({ retries_60s: 2 }), undefined);
+  const legacy = proxyMonitorLoad([rows[0], exit(1, { sent_60s: 3 })]);
+  assert.deepEqual(legacy, { sent_60s: 8 });
+  assert.equal(retryShare(legacy), undefined);
+});
+
+test("WS counters sum across exits without adding idle failed frames to read failures again", () => {
+  const first = {
+    ws_handshakes_60s: 8, ws_handshake_failures_60s: 1, ws_read_failures_60s: 5,
+    ws_idle_failed_frames_60s: 2, ws_peer_closes_60s: 0,
+  };
+  const second = {
+    ws_handshakes_60s: 4, ws_handshake_failures_60s: 2, ws_read_failures_60s: 3,
+    ws_idle_failed_frames_60s: 1, ws_peer_closes_60s: 6,
+  };
+  const rows = rowsFor([exit(0, first), exit(1, second)]);
+  assert.deepEqual(proxyMonitorLoad([rows[0]]), first);
+  assert.deepEqual(proxyMonitorLoad(rows), {
+    ws_handshakes_60s: 12, ws_handshake_failures_60s: 3, ws_read_failures_60s: 8,
+    ws_idle_failed_frames_60s: 3, ws_peer_closes_60s: 6,
+  });
+  const partial = exit(1, { ws_read_failures_60s: 0, ws_peer_closes_60s: 0 });
+  assert.deepEqual(proxyMonitorLoad([rows[0], partial]), { ws_read_failures_60s: 5, ws_peer_closes_60s: 0 });
+  assert.deepEqual(proxyMonitorLoad([rows[0], exit(1)]), {});
+});
+
+test("trend options use only exit numbers and available history, preserving configuration order", () => {
+  const first = [{ minute: 60, overloaded: 2 }];
+  const last = [{ minute: 60, overloaded: 7 }];
+  const rows = rowsFor([
+    exit(3, { history: last, proxy_id: 42 }), exit(1), exit(2, { history: [] }), exit(0, { history: first }),
+  ]);
+  assert.deepEqual(proxyTrendExits(rows), [{ id: "E1", history: first }, { id: "E4", history: last }]);
+  assert.deepEqual(proxyTrendExits([rows[0]]), []);
+  assert.deepEqual(proxyTrendExits(rows.slice(1, 3)), []);
+});
+
+test("minute trends keep the latest 15 timestamps and include the partial minute", () => {
+  assert.deepEqual(proxyMinuteTrend(undefined), []);
+  const history = Array.from({ length: 16 }, (_, i) => ({
+    minute: 1767225600 + 60 * i, sent: 12, success: 3, errors: 2, overloaded: 1,
+    input_tokens: 150, output_tokens: 40, peak_occupied: 3, ws_sent: 8, http_sent: 4,
+  }));
+  Object.assign(history[15], { success: 0, errors: 0, overloaded: 0 });
+  const trend = proxyMinuteTrend(history);
+  assert.deepEqual(trend.map(point => point.minute), history.slice(1).map(point => point.minute));
+  assert.deepEqual(trend[0], { ...history[1], tokens: 190, rate: 20 });
+  assert.equal(trend[14].rate, undefined);
+});
+
+test("minute charts scale each reported series independently and preserve unknown and zero values", () => {
+  const base = {
+    sent: 40, success: 15, errors: 5, overloaded: 2, input_tokens: 200, output_tokens: 15,
+    ws_sent: 30, http_sent: 10, peak_occupied: 4,
+  };
+  const counters = {
+    retries: 7, retry_overloaded: 1, ws_reused: 24, cached_tokens: 150,
+    ws_handshakes: 6, ws_handshake_failures: 2, ws_read_failures: 5,
+    ws_idle_failed_frames: 3, ws_peer_closes: 0,
+  };
+  const history = [
+    { minute: 60, ...base },
+    { minute: 120, ...base, ...counters },
+    { minute: 180, ...base, ws_handshakes: 0, ws_read_failures: 9 },
+  ];
+  const trend = proxyMinuteTrend(history);
+  assert.deepEqual(trend[1], { ...history[1], rate: 10, tokens: 215 });
+  assert.equal(trend[0].ws_handshakes, undefined);
+  assert.equal(trend[2].ws_handshakes, 0);
+  assert.equal(proxyMinuteScale(trend, "rate"), 100);
+  for (const [key, peak] of Object.entries({ ...counters, ws_read_failures: 9, ws_peer_closes: 1 })) {
+    assert.equal(proxyMinuteScale(trend, key), peak, key);
+    assert.equal(proxyMinuteScale([trend[0]], key), undefined, key);
+  }
 });
 
 test("12 five-second buckets sum only successes in oldest-to-newest order", () => {
@@ -339,7 +487,13 @@ test("monitor translations have the same keys and interpolation variables", () =
   }
   const [zh, tw, en] = ["zh", "zh-TW", "en"].map((language) => {
     const file = new URL(`../locales/${language}.json`, import.meta.url);
-    return shape(JSON.parse(readFileSync(file, "utf8")).accounts.proxyMonitor);
+    const labels = JSON.parse(readFileSync(file, "utf8")).accounts.proxyMonitor;
+    for (const key of ["wsHandshakes", "wsHandshakeFailures", "wsReadFailures", "wsIdleFailedFrames",
+      "wsPeerCloses", "wsReused", "retryOverloadTrend", "cached", "retries"]) {
+      assert.ok(labels[key]?.trim(), `${language} ${key}`);
+    }
+    assert.match(labels.wsIdleFailedNote, /response\.failed/);
+    return shape(labels);
   });
   assert.deepEqual(tw, zh);
   assert.deepEqual(en, zh);

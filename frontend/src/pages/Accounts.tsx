@@ -1159,10 +1159,27 @@ function renderAccountProxy(
   ctx: ProxyBindingContext,
   snapshot: ProxyMonitorSnapshot | undefined,
   actions: AccountRowActions,
+  t: ReturnType<typeof useTranslation>["t"],
 ) {
   const onEdit = () => actions.openQuickProxyEditor(account);
-  if (!isProxyMonitorAccount(account)) {
-    return <AccountProxyBadge account={account} ctx={ctx} onClick={onEdit} />;
+  if (!account.multi_proxy?.enabled || !isProxyMonitorAccount(account)) {
+    const badge = <AccountProxyBadge account={account} ctx={ctx} onClick={onEdit} />;
+    if (!snapshot?.single) return badge;
+    const overloaded = snapshot.exits[0]?.overloaded_60s ?? 0;
+    const title = t("accounts.proxyMonitor.title");
+    return (
+      <span className="inline-flex max-w-full items-center gap-1">
+        {badge}
+        <button
+          type="button" title={title} aria-label={title} aria-haspopup="dialog"
+          className={cn("inline-flex shrink-0 items-center gap-0.5 rounded p-1 text-xs hover:bg-muted", overloaded ? "text-rose-600 dark:text-rose-400" : "text-muted-foreground")}
+          onClick={(event) => { event.stopPropagation(); actions.openProxyMonitor(account); }}
+        >
+          <Activity className="size-3.5" />
+          {overloaded > 0 && `${t("accounts.proxyMonitor.overload")} ${overloaded}`}
+        </button>
+      </span>
+    );
   }
   return (
     <ProxyMonitorCell
@@ -1493,7 +1510,7 @@ const AccountTableRow = memo(function AccountTableRow({
                             )}
                             {visibleColumns.proxy && (
                               <TableCell className="min-w-[120px] max-w-[180px]">
-                                {renderAccountProxy(account, proxyCtx, proxySnapshot, actions)}
+                                {renderAccountProxy(account, proxyCtx, proxySnapshot, actions, t)}
                               </TableCell>
                             )}
                             {visibleColumns.priority && (
@@ -1769,7 +1786,7 @@ const AccountCardItem = memo(function AccountCardItem({
       selected={selected}
       detailOpen={detailOpen}
       allGroups={allGroups}
-      proxy={renderAccountProxy(account, proxyCtx, proxySnapshot, actions)}
+      proxy={renderAccountProxy(account, proxyCtx, proxySnapshot, actions, t)}
       lazyMode={lazyMode}
       showEmailDomainTags={showEmailDomainTags}
       healthBuckets={healthBuckets}

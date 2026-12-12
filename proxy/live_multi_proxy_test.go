@@ -66,6 +66,40 @@ func createLiveViaProxy(t *testing.T, h *Handler, target string) int {
 	return rec.Code
 }
 
+func TestLiveFixedProxyObservationLifetime(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/v1/live/rtc_fixed")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("v=0"))
+	}))
+	t.Cleanup(server.Close)
+	h, account, _, _ := liveMultiProxyFixture(t, server.URL)
+	h.store.ApplyAccountMultiProxy(account.ID(), auth.MultiProxyConfig{})
+	h.store.SetProxyURL(server.URL)
+	if code := createLiveViaProxy(t, h, "http://127.0.0.1:1"); code != http.StatusOK {
+		t.Fatalf("create status=%d", code)
+	}
+	calls := h.liveCalls()
+	record, ok, err := calls.load(t.Context(), hashLiveCallID("rtc_fixed"))
+	if err != nil || !ok || record.MultiProxy || record.UpstreamProxyID != 0 {
+		t.Fatal("expected a persisted fixed-route call")
+	}
+	check := func(occupied int64) {
+		t.Helper()
+		snapshot := h.store.ProxyObservationSnapshots([]int64{account.ID()}, time.Now(), 0)[account.ID()]
+		if !snapshot.Single || len(snapshot.Exits) != 1 {
+			t.Fatal("missing fixed exit")
+		}
+		exit := snapshot.Exits[0]
+		if exit.Occupied != occupied || exit.HTTPSent60s != 1 || exit.Accepted60s != 1 || exit.HTTPSuccess60s != 1 {
+			t.Errorf("occupied=%d want %d, sent/accepted/success=%d/%d/%d", exit.Occupied, occupied, exit.HTTPSent60s, exit.Accepted60s, exit.HTTPSuccess60s)
+		}
+	}
+	check(1)
+	calls.finalize(record)
+	check(0)
+}
+
 func TestLiveMultiProxyCallLifetime(t *testing.T) {
 	var unexpected, creates, handshakes atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

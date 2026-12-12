@@ -8,7 +8,7 @@ import {
 
 // Keep each exit's color stable across samples, including when it becomes idle.
 const exitColors = ["#0ea5e9", "#8b5cf6", "#14b8a6", "#f59e0b", "#ec4899", "#6366f1", "#84cc16", "#06b6d4"];
-const errorCodes = new Set(["dial_timeout", "dial_failed", "transport", "rate_limit", "server", "upstream"]);
+const errorCodes = new Set(["dial_timeout", "dial_failed", "transport", "rate_limit", "server", "upstream", "overloaded"]);
 
 function displayEndpoint(endpoint: string) {
   if (!endpoint) return "—";
@@ -40,7 +40,7 @@ export function createProxyMonitorReader(
   return async (signal: AbortSignal, force = false) => {
     const readNow = detailId !== undefined && (force || refreshDetail);
     const [batch, initial] = await Promise.allSettled([
-      source.getAccountProxyMonitor(ids, signal),
+      source.getAccountProxyMonitor(ids, signal, detailId),
       readNow ? source.getAccount(detailId, signal) : undefined,
     ]);
     signal.throwIfAborted();
@@ -74,6 +74,7 @@ function validIndexes(indexes: number[], count: number) {
 // Only a detail response can supply the revision and the ordered configuration.
 // A manual URL may also have a pool display ID, which is never a write target.
 export function proxyExitControls(detail?: AccountRow, snapshot?: ProxyMonitorSnapshot) {
+  if (snapshot?.single) return null;
   const runtime = detail?.egress_runtime;
   const config = detail?.multi_proxy;
   if (!runtime || typeof runtime.revision !== "string" || !runtime.revision.trim() ||
@@ -146,8 +147,11 @@ export function proxyMonitorRows(
   ctx: ProxyBindingContext,
   snapshot: ProxyMonitorSnapshot,
 ) {
-  const entries = account.multi_proxy?.proxies;
+  const entries = snapshot.single ? undefined : account.multi_proxy?.proxies;
+  const singleUrl = snapshot.single ? account.proxy_url?.trim() : undefined;
   return (snapshot.exits ?? []).map(({ country_code, ...exit }) => {
+    const endpoint = exit.endpoint || (singleUrl ? formatProxyEndpoint(singleUrl) : "");
+    const singleMatch = singleUrl && matchesManualEndpoint(singleUrl, endpoint);
     const config = entries?.[exit.index];
     // A sampled index can refer to a different exit after a reorder.
     const matches = config && config.proxy_id === exit.proxy_id &&
@@ -156,21 +160,24 @@ export function proxyMonitorRows(
     // server. In that case only the sample itself identifies its country.
     const ambiguous = matches && !exit.proxy_id && entries?.some(other =>
       other !== config && matchesManualEndpoint(other.proxy_url, exit.endpoint));
-    const manualUrl = matches && !ambiguous && config.proxy_url?.trim();
+    const manualUrl = singleMatch ? singleUrl : matches && !ambiguous && config.proxy_url?.trim();
     const proxy = exit.proxy_id !== undefined
       ? ctx.byId.get(exit.proxy_id)
       : manualUrl ? ctx.managed.get(manualUrl) : undefined;
-    const code = ambiguous || !entries ? country_code : matches ? config.country_code ?? country_code : undefined;
+    const code = singleMatch ? account.proxy_country_code ?? country_code
+      : ambiguous || !entries ? country_code : matches ? config.country_code ?? country_code : undefined;
+    const ip = proxy?.test_status === "success" ? proxy.test_ip?.trim() : undefined;
     // A sticky session or an idle socket alone does not indicate recent traffic.
     const active = exit.dispatches_60s > 0 || exit.success_60s > 0 || exit.occupied > 0 ||
       exit.ws_busy > 0 || exit.ws_dialing > 0;
     return {
       ...exit,
-      endpoint: displayEndpoint(exit.endpoint),
+      endpoint: displayEndpoint(endpoint),
       last_error: exit.last_error && errorCodes.has(exit.last_error) ? exit.last_error : undefined,
       country: proxyCountryCode(code, proxy),
+      manual: !snapshot.single && exit.proxy_id === undefined,
       displayId: exit.proxy_id ?? proxy?.id,
-      ip: proxy?.test_status === "success" ? proxy.test_ip?.trim() : undefined,
+      ip: ip && /^[\da-f:.]+$/i.test(ip) ? ip : undefined,
       color: exitColors[exit.index % exitColors.length],
       active,
       status: exitStatus(exit, active),
@@ -194,9 +201,79 @@ export function proxyMonitorTotals(rows: MonitorRow[]) {
   return totals;
 }
 
+// A missing counter on a legacy exit makes that account-wide measurement unknown.
+// Occupancy peaks are not additive because exits can peak at different times.
+const loadCounters = [
+  "sent_1s", "sent_10s", "sent_60s", "accepted_60s", "retries_60s", "overloaded_10s", "overloaded_60s",
+  "before_content_overloaded_60s", "committed_overloaded_60s", "retry_overloaded_60s",
+  "input_tokens_60s", "output_tokens_60s", "cached_tokens_60s", "usage_samples_60s",
+  "ws_sent_60s", "http_sent_60s", "ws_overloaded_60s", "http_overloaded_60s",
+  "ws_new_60s", "http_new_60s", "ws_reused_60s", "http_reused_60s", "ws_success_60s", "http_success_60s",
+  "ws_handshakes_60s", "ws_handshake_failures_60s", "ws_read_failures_60s",
+  "ws_idle_failed_frames_60s", "ws_peer_closes_60s",
+  "rate_limited_60s", "transport_errors_60s",
+] as const;
+
+export type ProxyLoad = Pick<ProxyMonitorExit, typeof loadCounters[number]>;
+
+export function proxyMonitorLoad(rows: MonitorRow[]): ProxyLoad {
+  const load: ProxyLoad = {};
+  if (!rows.length) return load;
+  for (const key of loadCounters) {
+    let total: number | undefined = 0;
+    for (const row of rows) {
+      const value = row[key];
+      if (value == null) {
+        total = undefined;
+        break;
+      }
+      total += value;
+    }
+    if (total !== undefined) load[key] = total;
+  }
+  return load;
+}
+
+export function overloadRate(overloaded: number | undefined, success: number, errors: number) {
+  const completed = success + errors;
+  return overloaded !== undefined && completed > 0 ? 100 * overloaded / completed : undefined;
+}
+
+export function retryShare({ retries_60s, sent_60s }: ProxyLoad) {
+  return retries_60s !== undefined && sent_60s !== undefined && sent_60s > 0
+    ? 100 * retries_60s / sent_60s : undefined;
+}
+
+export function proxyTrendExits(rows: MonitorRow[]) {
+  if (rows.length < 2) return [];
+  return rows.flatMap(({ index, history }) => history?.length ? [{ id: `E${index + 1}`, history }] : []);
+}
+
+export function proxyMinuteTrend(history: ProxyMonitorSnapshot["history"]) {
+  return (history ?? []).slice(-15).map(point => ({
+    ...point,
+    rate: overloadRate(point.overloaded, point.success, point.errors),
+    tokens: point.input_tokens + point.output_tokens,
+  }));
+}
+
+type MinutePoint = ReturnType<typeof proxyMinuteTrend>[number];
+
+// Keep a zero baseline for reported counters and omit rows missing from the entire window.
+export function proxyMinuteScale(points: MinutePoint[], key: keyof MinutePoint) {
+  if (key === "rate") return 100;
+  let max: number | undefined;
+  for (const point of points) {
+    const value = point[key];
+    if (value != null) max = Math.max(max ?? 1, value);
+  }
+  return max;
+}
+
 export function compactProxyRows(rows: MonitorRow[]) {
   if (rows.length <= 4) return rows;
-  return [...rows].sort((a, b) => Number(!!b.draining) - Number(!!a.draining) ||
+  return [...rows].sort((a, b) => (b.overloaded_60s ?? 0) - (a.overloaded_60s ?? 0) ||
+    Number(!!b.draining) - Number(!!a.draining) ||
     statusPriority[a.status] - statusPriority[b.status]).slice(0, 4);
 }
 

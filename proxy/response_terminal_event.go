@@ -68,6 +68,26 @@ func invalidResponsesTerminalEvent() []byte {
 	return []byte(`{"type":"response.failed","response":{"status":"failed","status_code":502,"error":{"code":"upstream_invalid_response","message":"Upstream returned an invalid Responses terminal event"}}}`)
 }
 
+// IsResponsesBusinessEvent checks the first candidate frame for WS response
+// accounting. Use the same explicit error evidence as terminal normalization.
+func IsResponsesBusinessEvent(eventType string, payload []byte) bool {
+	switch eventType {
+	case "response.completed":
+		// The WS adapter already normalized and validated this terminal.
+		return true
+	case "response.created", "response.queued", "response.in_progress":
+	default:
+		if !strings.HasPrefix(eventType, "response.") || !strings.HasSuffix(eventType, ".delta") {
+			return false
+		}
+	}
+	if !jsondepth.ValidBytes(payload) {
+		return false
+	}
+	event := gjson.ParseBytes(payload)
+	return !responsesTerminalHasFailure(event, event.Get("response"))
+}
+
 func responsesTerminalHasFailure(event, response gjson.Result) bool {
 	for _, container := range []gjson.Result{response, event} {
 		status := container.Get("status")

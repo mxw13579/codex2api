@@ -53,11 +53,14 @@ func (h *Handler) createUpstreamLiveCall(ctx context.Context, input liveCreateIn
 		return liveCreateResult{err: errors.New("failed to protect the Live attestation"), local: true}
 	}
 	created := &liveCallCreated{attestationCiphertext: ciphertext, identity: liveIdentityFromHeaders(req.Header)}
-	resp, err := getCodexMaintenanceClient(input.Account, input.ProxyURL).Do(req)
+	resp, err := getCodexMaintenanceClient(input.Account, input.ProxyURL).Do(observeAuxiliaryHTTP(req))
 	if err != nil {
 		return liveCreateResult{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		ProxyObservationLease(ctx).RecordAccepted()
+	}
 	return decodeLiveCreateResponse(resp, created)
 }
 

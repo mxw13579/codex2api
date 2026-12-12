@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,62 @@ func TestCodexAlphaSearchHandler_PassesThroughRequestAndResponse(t *testing.T) {
 	}
 	if rec.Body.String() != upstreamResult {
 		t.Errorf("response body = %s, want verbatim upstream result", rec.Body.String())
+	}
+}
+
+func TestCodexAlphaSearchObservation(t *testing.T) {
+	withResin(t, nil)
+	t.Setenv("CODEX_TRANSPORT_MODE", "standard")
+	previous := codexAlphaSearchURLForTest
+	codexAlphaSearchURLForTest = "http://127.0.0.1:1/alpha/search"
+	t.Cleanup(func() { codexAlphaSearchURLForTest = previous })
+	for _, tc := range []struct {
+		name, source     string
+		status           int
+		truncated        bool
+		sent, accepted   int64
+		success, limited int64
+		transport        int64
+	}{
+		{name: "created", source: codexSearchSourceDirect, status: http.StatusCreated, sent: 1, accepted: 1, success: 1},
+		{name: "broken success", source: codexSearchSourceDirect, status: http.StatusOK, truncated: true, sent: 1, accepted: 1, transport: 1},
+		{name: "broken error", source: codexSearchSourceDirect, status: http.StatusTooManyRequests, truncated: true, sent: 1, limited: 1},
+		{name: "bridge", source: codexSearchSourceBridge, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.truncated {
+					w.Header().Set("Content-Length", "8")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "{}")
+			}))
+			defer server.Close()
+			store := auth.NewStore(nil, nil, nil)
+			defer store.Stop()
+			account := &auth.Account{DBID: 940003, AccessToken: "synthetic", ProxyURL: server.URL}
+			store.AddAccount(account)
+			defer RetireAccountHTTPClients(account.ID())
+			var attempt multiProxyAttempt
+			attempt.single, _ = account.AcquireFixedProxy(server.URL, nil)
+			defer attempt.release()
+			_, err := forwardCodexAlphaSearch(attempt.withLease(t.Context()), tc.source, account, server.URL, []byte(`{}`), nil, nil, "")
+			if tc.truncated {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatal("expected truncated response")
+				}
+			} else if err != nil {
+				t.Fatal("unexpected search failure")
+			}
+			snapshot := store.ProxyObservationSnapshots([]int64{account.ID()}, time.Now(), 0)[account.ID()]
+			if len(snapshot.Exits) != 1 {
+				t.Fatal("missing fixed exit")
+			}
+			exit := snapshot.Exits[0]
+			if exit.HTTPSent60s != tc.sent || exit.Accepted60s != tc.accepted || exit.HTTPSuccess60s != tc.success || exit.Total429 != tc.limited || exit.TotalTransportErrors != tc.transport {
+				t.Errorf("sent/accepted/success/429/transport=%d/%d/%d/%d/%d", exit.HTTPSent60s, exit.Accepted60s, exit.HTTPSuccess60s, exit.Total429, exit.TotalTransportErrors)
+			}
+		})
 	}
 }
 

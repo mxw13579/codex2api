@@ -78,6 +78,7 @@ type continueRoundStat struct {
 	Usage      *UsageInfo
 	StatusCode int
 	DurationMs int
+	Overloaded bool // 原始终态中的过载，折叠成 incomplete 时仍用于出口观测。
 	ErrMessage string
 }
 
@@ -536,6 +537,7 @@ func runContinueThinkingFold(firstResp *http.Response, f *continueFold) continue
 		stat := continueRoundStat{
 			Usage:      outcome.usage,
 			StatusCode: statusCode,
+			Overloaded: statusCode == 0 && proxyOverloaded(outcome.terminal),
 		}
 		stat.Trace = f.snapshotTrace(stat.StatusCode)
 		stat.DurationMs = int(time.Since(roundStart).Milliseconds())
@@ -623,6 +625,7 @@ func runContinueThinkingFold(firstResp *http.Response, f *continueFold) continue
 			result.FailedContinuation = &continueRoundStat{
 				Trace:      f.snapshotTrace(nextResp.StatusCode),
 				StatusCode: nextResp.StatusCode,
+				Overloaded: proxyOverloaded(errBody),
 				ErrMessage: fmt.Sprintf("continuation round rejected: %s", upstreamErrorConsoleBody(errBody)),
 			}
 			f.forward(st.syntheticIncompleteEvent("upstream_error", outcome.usage))

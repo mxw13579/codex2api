@@ -483,7 +483,7 @@ func TestSendRequestWritesResponseCreatePayloadDirectly(t *testing.T) {
 	exec := NewExecutor()
 	wc := NewWsConnection(conn, NewSession(1, nil), wsURL)
 	body := []byte(`{"type":"response.create","model":"gpt-5.4","input":"hi","stream":true}`)
-	if err := exec.sendRequest(wc, body, "request-1"); err != nil {
+	if err := exec.sendRequest(wc, body, "request-1", nil); err != nil {
 		t.Fatalf("sendRequest: %v", err)
 	}
 
