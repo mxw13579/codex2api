@@ -3941,6 +3941,17 @@ type ProxyRow struct {
 	RiskScore  *ProxyRiskScoreSnapshot `json:"risk_score,omitempty"`
 }
 
+// 只换绑代理时，在同一条 UPDATE 中清除旧出口的国家标注。同址重存保留标注。
+func proxyBindingSQL(sqlite bool, target string) string {
+	cleared := `credentials - 'proxy_country_code'`
+	if sqlite {
+		cleared = `CASE WHEN instr(credentials, '"proxy_country_code"') > 0 AND json_valid(credentials)
+			THEN json_remove(credentials, '$.proxy_country_code') ELSE credentials END`
+	}
+	return `proxy_url = ` + target + `, credentials = CASE WHEN TRIM(COALESCE(proxy_url, '')) = ` + target +
+		` THEN credentials ELSE ` + cleared + ` END`
+}
+
 // SetAccountProxyURLs 在单事务里批量更新账号的 proxy_url(代理均衡绑定)。
 // 调用方负责同步运行时 store(ApplyAccountProxyURL)。
 func (db *DB) SetAccountProxyURLs(ctx context.Context, assignments map[int64]string) error {
@@ -3953,10 +3964,7 @@ func (db *DB) SetAccountProxyURLs(ctx context.Context, assignments map[int64]str
 	}
 	defer tx.Rollback()
 
-	query := `UPDATE accounts SET proxy_url = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`
-	if db.isSQLite() {
-		query = `UPDATE accounts SET proxy_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
-	}
+	query := `UPDATE accounts SET ` + proxyBindingSQL(db.isSQLite(), "$1") + `, updated_at = CURRENT_TIMESTAMP WHERE id = $2`
 	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return err
@@ -4385,32 +4393,8 @@ func (db *DB) CleanErrorProxies(ctx context.Context) (ProxyErrorCleanupResult, e
 			return tx.Commit()
 		}
 
-		unbindArgs := make([]interface{}, len(proxyURLs))
-		for i, proxyURL := range proxyURLs {
-			unbindArgs[i] = proxyURL
-		}
-		unbindQuery := fmt.Sprintf(`
-			UPDATE accounts
-			SET proxy_url = '', updated_at = CURRENT_TIMESTAMP
-			WHERE TRIM(COALESCE(proxy_url, '')) IN (%s)
-			RETURNING id
-		`, strings.Join(dbPlaceholders(db.isSQLite(), 1, len(proxyURLs)), ","))
-		rows, err = tx.QueryContext(ctx, unbindQuery, unbindArgs...)
+		result.UnboundAccountIDs, err = unbindAccountsFromProxyURLsTx(ctx, tx, db.isSQLite(), proxyURLs)
 		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var accountID int64
-			if err := rows.Scan(&accountID); err != nil {
-				rows.Close()
-				return err
-			}
-			result.UnboundAccountIDs = append(result.UnboundAccountIDs, accountID)
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if err := rows.Err(); err != nil {
 			return err
 		}
 		result.Unbound = len(result.UnboundAccountIDs)
@@ -4473,7 +4457,7 @@ func unbindAccountsFromProxyURLsTx(ctx context.Context, tx *sql.Tx, sqlite bool,
 	}
 	query := fmt.Sprintf(`
 		UPDATE accounts
-		SET proxy_url = '', updated_at = CURRENT_TIMESTAMP
+		SET `+proxyBindingSQL(sqlite, "''")+`, updated_at = CURRENT_TIMESTAMP
 		WHERE TRIM(COALESCE(proxy_url, '')) IN (%s)
 		RETURNING id
 	`, strings.Join(dbPlaceholders(sqlite, 1, len(proxyURLs)), ","))
@@ -4586,7 +4570,7 @@ func (db *DB) RebindAccountProxyURLs(ctx context.Context, oldURL, newURL string)
 	err := db.withSQLiteWriteLock(ctx, func() error {
 		rows, err := db.conn.QueryContext(ctx, `
 			UPDATE accounts
-			SET proxy_url = $1, updated_at = CURRENT_TIMESTAMP
+			SET `+proxyBindingSQL(db.isSQLite(), "$1")+`, updated_at = CURRENT_TIMESTAMP
 			WHERE TRIM(COALESCE(proxy_url, '')) = $2
 			RETURNING id
 		`, newURL, oldURL)
@@ -7916,7 +7900,7 @@ var ErrEgressConflict = errors.New("出口配置版本已变化，请刷新账�
 
 // EgressRevision covers only settings a guarded scheduler update can replace.
 func (a *AccountRow) EgressRevision() string {
-	data, _ := json.Marshal([]any{a.ID, strings.TrimSpace(a.ProxyURL), a.BaseConcurrencyOverride, a.GetCredential("multi_proxy")})
+	data, _ := json.Marshal([]any{a.ID, strings.TrimSpace(a.ProxyURL), a.BaseConcurrencyOverride, a.GetCredential("multi_proxy"), a.GetCredential("proxy_country_code")})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
@@ -7947,7 +7931,8 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 		if err := tx.QueryRowContext(ctx, query, id).Scan(&currentRaw, &row.ProxyURL, &row.BaseConcurrencyOverride); err != nil {
 			return err
 		}
-		if len(credentialUpdates) > 0 || allowedAPIKeyIDs.Set || len(expectedRevision) > 0 {
+		proxyChanged := proxyURL.Set && strings.TrimSpace(proxyURL.Value) != strings.TrimSpace(row.ProxyURL)
+		if proxyChanged || len(credentialUpdates) > 0 || allowedAPIKeyIDs.Set || len(expectedRevision) > 0 {
 			row.Credentials = decodeCredentials(currentRaw)
 		}
 		if len(expectedRevision) > 0 && expectedRevision[0] != row.EgressRevision() {
@@ -7990,9 +7975,12 @@ func (db *DB) UpdateAccountSchedulerMetadata(ctx context.Context, id int64, scor
 			}
 			credentialUpdates["allowed_api_key_ids"] = normalizePositiveInt64Slice(allowedAPIKeyIDs.Values)
 		}
-		if len(credentialUpdates) > 0 {
+		if len(credentialUpdates) > 0 || (proxyChanged && row.GetCredential("proxy_country_code") != "") {
 			current := row.Credentials
 			merged := mergeCredentialMaps(cloneCredentialUpdates(current), credentialUpdates)
+			if code, set := credentialUpdates["proxy_country_code"]; code == "" || (proxyChanged && !set) {
+				delete(merged, "proxy_country_code")
+			}
 			identityChanged := grokIdentityCredentialChanged(current, merged) || codexIdentityCredentialChanged(current, merged)
 			credJSON, err := json.Marshal(encryptSensitiveCredentials(merged))
 			if err != nil {
@@ -8080,13 +8068,14 @@ func (db *DB) BatchUpdateAccountMetadata(ctx context.Context, ids []int64, updat
 			return tx.Commit()
 		}
 
-		if updateErr := db.batchUpdateAccountColumns(ctx, tx, active.ids, update); updateErr != nil {
-			return updateErr
-		}
+		// 先合并凭据，再换绑，避免读取到的旧国家标注被整份写回。
 		if len(credentialUpdates) > 0 {
 			if updateErr := db.batchUpdateAccountCredentials(ctx, tx, active.credentials, credentialUpdates); updateErr != nil {
 				return updateErr
 			}
+		}
+		if updateErr := db.batchUpdateAccountColumns(ctx, tx, active.ids, update); updateErr != nil {
+			return updateErr
 		}
 		if update.GroupIDs.Set {
 			if updateErr := db.batchReplaceAccountGroups(ctx, tx, active.ids, update.GroupIDs.Values); updateErr != nil {
@@ -8192,7 +8181,9 @@ func (db *DB) batchUpdateAccountColumns(ctx context.Context, tx *sql.Tx, ids []i
 		}
 	}
 	if update.ProxyURL.Set {
-		add("proxy_url", strings.TrimSpace(update.ProxyURL.Value), true)
+		args = append(args, strings.TrimSpace(update.ProxyURL.Value))
+		sets = append(sets, proxyBindingSQL(db.isSQLite(), fmt.Sprintf("$%d", len(args))))
+		touchUpdatedAt = true
 	}
 	if len(sets) == 0 {
 		return nil
@@ -8651,7 +8642,7 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 	}
 	defer tx.Rollback()
 
-	selectQuery := `SELECT credentials FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
+	selectQuery := `SELECT credentials, COALESCE(proxy_url, '') FROM accounts WHERE id = $1 AND status <> 'deleted' AND COALESCE(error_message, '') <> 'deleted'`
 	args := []interface{}{id}
 	if expected != nil {
 		selectQuery += ` AND platform = $2 AND type = $3 AND COALESCE(proxy_url,'') = $4 AND credential_generation = $5`
@@ -8662,11 +8653,15 @@ func (db *DB) updateOAuthAccountCredentials(ctx context.Context, id int64, crede
 	}
 
 	var currentRaw interface{}
-	if err := tx.QueryRowContext(ctx, selectQuery, args...).Scan(&currentRaw); err != nil {
+	var currentProxyURL string
+	if err := tx.QueryRowContext(ctx, selectQuery, args...).Scan(&currentRaw, &currentProxyURL); err != nil {
 		return err
 	}
 
 	current := decodeCredentials(currentRaw)
+	if strings.TrimSpace(currentProxyURL) != strings.TrimSpace(proxyURL) {
+		delete(current, "proxy_country_code")
+	}
 	if expected != nil {
 		// Fence grant replacement and scoped authorization/routing changes, not
 		// expiry updates or usage probes. A rotation of the actual tokens is

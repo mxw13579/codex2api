@@ -871,6 +871,24 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 更新账号调度配置。
 
+**原生 Codex 出口的国家和地区标注**
+
+新增 RT、ST、AT 账号和文件导入支持可选的 `proxy_country_code`，对应表单填写的固定代理。多出口在 `multi_proxy.proxies[]` 的每个条目上填写 `country_code`，手填地址与代理池 ID 均可使用。采用 ISO 3166-1 两位代码，保存时去除首尾空白并转为大写。
+
+```json
+{
+  "multi_proxy": {
+    "enabled": true,
+    "proxies": [
+      {"proxy_url": "socks5h://a.example:1080", "concurrency": 84, "country_code": "JP"},
+      {"proxy_id": 101, "concurrency": 84, "country_code": "SG"}
+    ]
+  }
+}
+```
+
+在单账号调度接口中，固定代理可单独提交 `{"proxy_country_code":"JP"}`，多出口提交完整配置。相同地址或代理池 ID 省略国家字段时保留原标注，显式传空字符串可清除。替换固定地址时如未指定新国家，旧标注自动清除。账号列表和详情返回标注，`GET /api/admin/accounts/proxy-monitor?ids=1,2` 的 `exits[]` 通过 `country_code` 返回各出口标注。控制台依次使用人工标注、代理池已有的成功探测结果、未知国家。国家只用于展示，编辑时保留在途占用、会话绑定、排空状态和统计。
+
 **原生 Codex 账号的出口切换**
 
 `GET /api/admin/accounts/:id` 的 `egress_runtime` 包含出口配置版本 `revision`、退出中的 `draining_ids`、当前可移除的 `removable_ids`、切换条件 `can_switch` 和固定线路仍有绑定的标记 `fixed_pinned`。客户端应把版本视为不透明字符串。缺少运行状态时，自动接管应等待服务端升级。

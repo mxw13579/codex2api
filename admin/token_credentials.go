@@ -38,8 +38,9 @@ type tokenCredentialSeed struct {
 	codexUsageUpdatedAt   string
 	customHeaders         map[string]string
 	// 仅新建账号时绑定。重新导入或轮换凭证时保留已有账号的设置。
-	newAccountTimezone   string
-	newAccountMultiProxy *multiProxySetting
+	newAccountTimezone         string
+	newAccountMultiProxy       *multiProxySetting
+	newAccountProxyCountryCode string
 }
 
 func normalizeTokenCredentialSeed(seed tokenCredentialSeed) tokenCredentialSeed {
@@ -310,6 +311,9 @@ func (h *Handler) newCodexAccountCredentials(seed tokenCredentialSeed) map[strin
 	credentials := tokenCredentialMap(seed)
 	if seed.newAccountMultiProxy != nil {
 		credentials[auth.MultiProxyCredentialKey] = seed.newAccountMultiProxy.credential
+	}
+	if seed.newAccountProxyCountryCode != "" {
+		credentials["proxy_country_code"] = seed.newAccountProxyCountryCode
 	}
 	if tz := strings.TrimSpace(seed.newAccountTimezone); tz != "" {
 		credentials[auth.AccountTimezoneCredentialKey] = tz

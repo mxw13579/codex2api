@@ -20,6 +20,7 @@ type MultiProxyEntry struct {
 	ProxyID     int64  `json:"proxy_id,omitempty"`
 	ProxyURL    string `json:"proxy_url,omitempty"`
 	Concurrency int64  `json:"concurrency"`
+	CountryCode string `json:"country_code,omitempty"`
 }
 
 type MultiProxyConfig struct {
@@ -187,6 +188,8 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 			if _, err := security.ParseProxyURL(url); err != nil {
 				continue
 			}
+			// 国家标注只保存在配置和监控快照中，不参与运行时线路比较。
+			entry.CountryCode = ""
 			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: cfg.IsDraining(entry)})
 			capacity += entry.Concurrency
 		}

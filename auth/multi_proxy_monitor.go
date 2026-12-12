@@ -16,6 +16,7 @@ type MultiProxySnapshot struct {
 type MultiProxyExitSnapshot struct {
 	Index                int        `json:"index"`
 	ProxyID              int64      `json:"proxy_id,omitempty"`
+	CountryCode          string     `json:"country_code,omitempty"`
 	Endpoint             string     `json:"endpoint"`
 	Draining             bool       `json:"draining"`
 	Available            bool       `json:"available"`
@@ -188,6 +189,7 @@ func (a *Account) multiProxySnapshot(now time.Time) (MultiProxySnapshot, bool) {
 	for i, entry := range m.config.Proxies {
 		exit := &exits[i]
 		exit.Index, exit.Concurrency = i, entry.Concurrency
+		exit.CountryCode = entry.CountryCode
 		id := entry.RouteID()
 		exit.Draining = m.config.IsDraining(entry)
 		if id > 0 {

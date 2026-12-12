@@ -1890,6 +1890,7 @@ type accountResponse struct {
 	MultiProxy                    *accountMultiProxyResponse  `json:"multi_proxy,omitempty"`
 	EgressRuntime                 *auth.EgressRuntime         `json:"egress_runtime,omitempty"`
 	ProxyURL                      string                      `json:"proxy_url"`
+	ProxyCountryCode              string                      `json:"proxy_country_code,omitempty"`
 	CreatedAt                     string                      `json:"created_at"`
 	UpdatedAt                     string                      `json:"updated_at"`
 	CodexUsageUpdatedAt           string                      `json:"codex_usage_updated_at,omitempty"`
@@ -2284,6 +2285,7 @@ type accountLiteResponse struct {
 	Status             string `json:"status"`
 	Enabled            bool   `json:"enabled"`
 	ProxyURL           string `json:"proxy_url"`
+	ProxyCountryCode   string `json:"proxy_country_code,omitempty"`
 	ATOnly             bool   `json:"at_only"`
 	OpenAIResponsesAPI bool   `json:"openai_responses_api"`
 	GrokAPI            bool   `json:"grok_api"`
@@ -2342,6 +2344,7 @@ func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
 			Status:             status,
 			Enabled:            row.Enabled,
 			ProxyURL:           row.ProxyURL,
+			ProxyCountryCode:   row.GetCredential("proxy_country_code"),
 			MultiProxy:         accountMultiProxy(row),
 			ATOnly:             !isOpenAIResponsesAccount && !isGrokAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 			OpenAIResponsesAPI: isOpenAIResponsesAccount,
@@ -2777,9 +2780,10 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 
-	// 仅单账号请求接受 multi_proxy。批量更新共用的结构体仍由严格解码器拒绝该字段。
+	// 出口配置仅允许单账号提交，批量更新由严格解码器拒绝这些字段。
 	var req struct {
 		updateAccountSchedulerReq
+		ProxyCountryCode *string         `json:"proxy_country_code"`
 		MultiProxy       json.RawMessage `json:"multi_proxy"`
 		DrainingIDs      json.RawMessage `json:"draining_ids"`
 		DrainingIndexes  json.RawMessage `json:"draining_indexes"`
@@ -2798,6 +2802,14 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 
+	var countryCode string
+	if req.ProxyCountryCode != nil {
+		code, ok := parseProxyCountryCode(c, "proxy_country_code", *req.ProxyCountryCode)
+		if !ok {
+			return
+		}
+		countryCode = code
+	}
 	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
 	if !ok {
 		return
@@ -2820,7 +2832,8 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "draining_indexes 需提供 expected_revision，且不能与 draining_ids 或 multi_proxy 同时提交")
 		return
 	}
-	if multiProxy != nil || len(req.DrainingIDs) != 0 || guarded {
+	commitEgress := multiProxy != nil || len(req.DrainingIDs) != 0 || guarded
+	if commitEgress || req.ProxyCountryCode != nil {
 		row, err := h.db.GetAccountByID(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusNotFound, "账号不存在")
@@ -2831,10 +2844,12 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 			return
 		}
 		if !supportsMultiProxy(row) {
-			writeError(c, http.StatusBadRequest, "仅原生 Codex 账号支持 multi_proxy")
+			writeError(c, http.StatusBadRequest, "仅原生 Codex 账号支持 multi_proxy 和 proxy_country_code")
 			return
 		}
-		egressRow = row
+		if commitEgress {
+			egressRow = row
+		}
 		if len(expected) > 0 && expected[0] != row.EgressRevision() {
 			writeError(c, http.StatusConflict, database.ErrEgressConflict.Error())
 			return
@@ -2843,18 +2858,20 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		if !guarded {
 			expected = []string{row.EgressRevision()}
 		}
+		if update.CredentialUpdates == nil {
+			update.CredentialUpdates = make(map[string]interface{})
+		}
 		if multiProxy != nil && multiProxy.config.Enabled {
 			// 表单可能同时回传空代理和自动汇总值，保留关闭后要恢复的手动设置。
 			update.ProxyURL = database.OptionalString{}
 			update.BaseConcurrencyOverride = database.OptionalNullInt64{}
+		} else if req.ProxyCountryCode != nil {
+			update.CredentialUpdates["proxy_country_code"] = countryCode
 		}
 		if multiProxy != nil || len(req.DrainingIDs) > 0 || len(req.DrainingIndexes) > 0 {
 			multiProxy, ok = prepareProxyDrains(c, row, multiProxy, req.DrainingIDs, req.DrainingIndexes)
 			if !ok {
 				return
-			}
-			if update.CredentialUpdates == nil {
-				update.CredentialUpdates = make(map[string]interface{})
 			}
 			update.CredentialUpdates[auth.MultiProxyCredentialKey] = multiProxy.credential
 		}
@@ -3781,14 +3798,15 @@ func (h *Handler) getAccountUsageWindows(ctx context.Context) (map[int64]*databa
 }
 
 type addAccountReq struct {
-	Name           string            `json:"name"`
-	RefreshToken   string            `json:"refresh_token"`
-	SessionToken   string            `json:"session_token"`
-	ProxyURL       string            `json:"proxy_url"`
-	MultiProxy     json.RawMessage   `json:"multi_proxy"`
-	Timezone       string            `json:"timezone"`
-	CustomHeaders  map[string]string `json:"custom_headers"`
-	AllowDuplicate bool              `json:"allow_duplicate"`
+	Name             string            `json:"name"`
+	RefreshToken     string            `json:"refresh_token"`
+	SessionToken     string            `json:"session_token"`
+	ProxyURL         string            `json:"proxy_url"`
+	ProxyCountryCode string            `json:"proxy_country_code"`
+	MultiProxy       json.RawMessage   `json:"multi_proxy"`
+	Timezone         string            `json:"timezone"`
+	CustomHeaders    map[string]string `json:"custom_headers"`
+	AllowDuplicate   bool              `json:"allow_duplicate"`
 	// SkipRefresh 只入库、不换 AT、不打用量探测。大批量脚本导入时应打开，
 	// 避免每批 50 个裸 RT 立刻拉起无上限的上游刷新把网关打卡。
 	SkipRefresh bool `json:"skip_refresh"`
@@ -3920,6 +3938,10 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		return
 	}
 
+	countryCode, ok := parseProxyCountryCode(c, "proxy_country_code", req.ProxyCountryCode)
+	if !ok {
+		return
+	}
 	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
 	if !ok {
 		return
@@ -3927,10 +3949,11 @@ func (h *Handler) AddAccount(c *gin.Context) {
 	var seeds []tokenCredentialSeed
 	for i := 0; i < total; i++ {
 		seed := tokenCredentialSeed{
-			allowDuplicate:       req.AllowDuplicate,
-			customHeaders:        customHeaders,
-			newAccountTimezone:   req.Timezone,
-			newAccountMultiProxy: multiProxy,
+			allowDuplicate:             req.AllowDuplicate,
+			customHeaders:              customHeaders,
+			newAccountTimezone:         req.Timezone,
+			newAccountProxyCountryCode: countryCode,
+			newAccountMultiProxy:       multiProxy,
 		}
 		if len(refreshTokens) > 0 {
 			seed.refreshToken = refreshTokens[i]
@@ -4141,13 +4164,14 @@ func (h *Handler) streamAddAccounts(c *gin.Context, req addAccountReq, seeds []t
 
 // addATAccountReq AT 模式添加账号请求
 type addATAccountReq struct {
-	Name           string            `json:"name"`
-	AccessToken    string            `json:"access_token"`
-	ProxyURL       string            `json:"proxy_url"`
-	MultiProxy     json.RawMessage   `json:"multi_proxy"`
-	Timezone       string            `json:"timezone"`
-	CustomHeaders  map[string]string `json:"custom_headers"`
-	AllowDuplicate bool              `json:"allow_duplicate"`
+	Name             string            `json:"name"`
+	AccessToken      string            `json:"access_token"`
+	ProxyURL         string            `json:"proxy_url"`
+	ProxyCountryCode string            `json:"proxy_country_code"`
+	MultiProxy       json.RawMessage   `json:"multi_proxy"`
+	Timezone         string            `json:"timezone"`
+	CustomHeaders    map[string]string `json:"custom_headers"`
+	AllowDuplicate   bool              `json:"allow_duplicate"`
 	// GroupIDs 让添加时就把新账号绑进指定分组；重复跳过与命中已有身份被更新的账号不受影响。
 	GroupIDs json.RawMessage `json:"group_ids"`
 }
@@ -4221,6 +4245,11 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 		return
 	}
 
+	countryCode, ok := parseProxyCountryCode(c, "proxy_country_code", req.ProxyCountryCode)
+	if !ok {
+		return
+	}
+	req.ProxyCountryCode = countryCode
 	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
 	if !ok {
 		return
@@ -4354,11 +4383,12 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 
 func (req addATAccountReq) credentialSeed(at string, multiProxy *multiProxySetting) tokenCredentialSeed {
 	return normalizeTokenCredentialSeed(tokenCredentialSeed{
-		accessToken:          at,
-		newAccountTimezone:   req.Timezone,
-		newAccountMultiProxy: multiProxy,
-		allowDuplicate:       req.AllowDuplicate,
-		customHeaders:        req.CustomHeaders,
+		accessToken:                at,
+		newAccountTimezone:         req.Timezone,
+		newAccountProxyCountryCode: req.ProxyCountryCode,
+		newAccountMultiProxy:       multiProxy,
+		allowDuplicate:             req.AllowDuplicate,
+		customHeaders:              req.CustomHeaders,
 	})
 }
 
@@ -5124,8 +5154,9 @@ type importToken struct {
 // importSettings 汇总一次导入请求的表单开关。这些开关要穿过"入口 → 4 个格式
 // 解析函数 → importAccountsCommon"三层，继续用位置参数堆叠会越加越长。
 type importSettings struct {
-	timezone   string
-	multiProxy *multiProxySetting
+	timezone         string
+	proxyCountryCode string
+	multiProxy       *multiProxySetting
 	// defaultProxyURL 是表单里填的代理：文件没带代理、或没开 importProxies 时的兜底。
 	defaultProxyURL string
 	// importProxies 打开后采用文件内携带的代理，并把它们注册进代理池。
@@ -5807,14 +5838,19 @@ func (h *Handler) accountImportOptions(c *gin.Context) (string, importSettings, 
 		writeError(c, http.StatusBadRequest, err.Error())
 		return "", importSettings{}, false
 	}
+	countryCode, ok := parseProxyCountryCode(c, "proxy_country_code", c.PostForm("proxy_country_code"))
+	if !ok {
+		return "", importSettings{}, false
+	}
 	multiProxy, ok := h.prepareMultiProxy(c, json.RawMessage(c.PostForm("multi_proxy")))
 	if !ok {
 		return "", importSettings{}, false
 	}
 	settings := importSettings{
-		defaultProxyURL: c.PostForm("proxy_url"),
-		multiProxy:      multiProxy,
-		timezone:        timezone,
+		defaultProxyURL:  c.PostForm("proxy_url"),
+		proxyCountryCode: countryCode,
+		multiProxy:       multiProxy,
+		timezone:         timezone,
 		// TXT 系格式一行一个 token，物理上不可能携带代理。这里忽略开关而不是
 		// 报错，免得前端还要跟着格式切换清理该状态。
 		importProxies:  parseBoolForm(c.PostForm("import_proxy")) && (format == "json" || format == "json_at"),
@@ -6437,6 +6473,9 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 
 			seed := importTokenSeed(tok, conflictingChatGPTIDs)
 			seed.newAccountTimezone = settings.timezone
+			if proxyURL == strings.TrimSpace(settings.defaultProxyURL) {
+				seed.newAccountProxyCountryCode = settings.proxyCountryCode
+			}
 			seed.newAccountMultiProxy = settings.multiProxy
 			seed.allowDuplicate = allowDuplicate
 			seed.customHeaders = cloneCustomHeaders(importCustomHeaders)

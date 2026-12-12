@@ -65,7 +65,7 @@ func TestMultiProxyAddAccounts(t *testing.T) {
 					h.store = newAdminProxyTestStore(t, db)
 				}
 				path += "?stream=" + strconv.FormatBool(stream)
-				body := fmt.Sprintf(`{"%s":"%s","skip_refresh":true,"proxy_url":"http://127.0.0.1:18080","multi_proxy":%s}`, field, tokens, cfg)
+				body := fmt.Sprintf(`{"%s":"%s","skip_refresh":true,"proxy_url":"http://127.0.0.1:18080","proxy_country_code":" sg ","multi_proxy":%s}`, field, tokens, cfg)
 				rec := postMultiProxyRequest(add, path, body)
 				if rec.Code != http.StatusOK {
 					t.Fatalf("add status = %d", rec.Code)
@@ -78,6 +78,9 @@ func TestMultiProxyAddAccounts(t *testing.T) {
 					t.Fatalf("active rows = %d, err = %v", len(rows), err)
 				}
 				for _, row := range rows {
+					if row.GetCredential("proxy_country_code") != "SG" {
+						t.Fatalf("account %d lost its fixed country", row.ID)
+					}
 					if row.GetCredential(auth.MultiProxyCredentialKey) != cfg || row.ProxyURL != "http://127.0.0.1:18080" {
 						t.Fatalf("account %d lost proxy settings", row.ID)
 					}

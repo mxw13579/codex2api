@@ -16,7 +16,24 @@ import (
 	"github.com/codex2api/proxy/wsrelay"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
+
+func parseProxyCountryCode(c *gin.Context, field, raw string) (string, bool) {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if code == "" {
+		return "", true
+	}
+	// Gin 的国家表另含用户自定义代码 XK，控制台只列正式分配的 ISO 代码。
+	country := struct {
+		Code string `binding:"iso3166_1_alpha2"`
+	}{code}
+	if code != "XK" && binding.Validator.ValidateStruct(country) == nil {
+		return code, true
+	}
+	writeError(c, http.StatusBadRequest, field+" 必须是有效的 ISO 3166-1 两字母国家或地区代码")
+	return "", false
+}
 
 func (h *Handler) GetAccountProxyMonitor(c *gin.Context) {
 	ids, err := parseAccountListIDs(c.Query("ids"))
@@ -106,6 +123,8 @@ func (h *Handler) fillMultiProxyCapacity(ctx context.Context, accounts ...*accou
 type multiProxySetting struct {
 	config     auth.MultiProxyConfig
 	credential string
+	// 旧版编辑器不传国家字段，只有显式空串才清除已有标注。
+	countrySet map[int64]bool
 }
 
 func (h *Handler) prepareMultiProxy(c *gin.Context, raw json.RawMessage) (*multiProxySetting, bool) {
@@ -113,8 +132,11 @@ func (h *Handler) prepareMultiProxy(c *gin.Context, raw json.RawMessage) (*multi
 		return nil, true
 	}
 	var input struct {
-		Enabled *bool                  `json:"enabled"`
-		Proxies []auth.MultiProxyEntry `json:"proxies"`
+		Enabled *bool `json:"enabled"`
+		Proxies []struct {
+			auth.MultiProxyEntry
+			CountryCode *string `json:"country_code"`
+		} `json:"proxies"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -124,18 +146,31 @@ func (h *Handler) prepareMultiProxy(c *gin.Context, raw json.RawMessage) (*multi
 	}
 	// 关闭时即使代理已删除或 Resin 已接管，也应能恢复单代理配置。
 	cfg := auth.MultiProxyConfig{Enabled: *input.Enabled, Proxies: []auth.MultiProxyEntry{}}
+	var countrySet map[int64]bool
 	if cfg.Enabled {
-		if !h.validateMultiProxyEntries(c, input.Proxies) {
+		countrySet = make(map[int64]bool)
+		for _, inputEntry := range input.Proxies {
+			entry := inputEntry.MultiProxyEntry
+			if inputEntry.CountryCode != nil {
+				code, ok := parseProxyCountryCode(c, "multi_proxy.proxies.country_code", *inputEntry.CountryCode)
+				if !ok {
+					return nil, false
+				}
+				entry.CountryCode = code
+				countrySet[entry.RouteID()] = true
+			}
+			cfg.Proxies = append(cfg.Proxies, entry)
+		}
+		if !h.validateMultiProxyEntries(c, cfg.Proxies) {
 			return nil, false
 		}
-		cfg.Proxies = input.Proxies
 	}
 	encoded, err := json.Marshal(cfg)
 	if err != nil {
 		writeError(c, http.StatusInternalServerError, "多代理配置编码失败")
 		return nil, false
 	}
-	return &multiProxySetting{config: cfg, credential: string(encoded)}, true
+	return &multiProxySetting{config: cfg, credential: string(encoded), countrySet: countrySet}, true
 }
 
 // An omitted drain list preserves retained routes. An explicit [] cancels it.
@@ -143,6 +178,16 @@ func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multi
 	current := auth.ParseMultiProxyConfig(row.GetCredential(auth.MultiProxyCredentialKey))
 	if setting == nil {
 		setting = &multiProxySetting{config: current}
+	} else if len(setting.countrySet) < len(setting.config.Proxies) {
+		previous := make(map[int64]string)
+		for _, entry := range current.Proxies {
+			previous[entry.RouteID()] = entry.CountryCode
+		}
+		for i, entry := range setting.config.Proxies {
+			if id := entry.RouteID(); !setting.countrySet[id] {
+				setting.config.Proxies[i].CountryCode = previous[id]
+			}
+		}
 	}
 	cfg := &setting.config
 	ids := make(map[int64]bool, len(cfg.Proxies))
