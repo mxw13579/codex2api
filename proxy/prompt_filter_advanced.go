@@ -169,6 +169,13 @@ func sidecarEffectiveFailClosed(sc promptfilter.SidecarConfig, cleanRequest bool
 	return structure != nil && (structure.HasImage || structure.HasAssistantPrefill)
 }
 
+// sidecarRequiresImageReview 标记旁路启用时必须送审的请求：非编程、当前轮带图。
+// 本地规则看不到图片内容，本地分数为 0 不能说明这类请求干净，因此它不受
+// scan_clean_enabled / sample_percent / min_score 影响，当前用户文本为空时也照常送审。
+func sidecarRequiresImageReview(sc promptfilter.SidecarConfig, structure *promptfilter.EnvelopeStructure) bool {
+	return sc.Enabled && structure != nil && structure.CurrentHasImage && !structure.HasCodingTools
+}
+
 func sidecarCacheKeyFor(baseURL string, policyDigest string, text string, systemText string, localScore int, structure *promptfilter.EnvelopeStructure) string {
 	hasImage := false
 	currentHasImage := false
@@ -288,7 +295,8 @@ func (h *Handler) applyPromptSemanticProtectionWithEnvelope(c *gin.Context, text
 		shouldCallSidecar = deterministicPromptSample(sampleSeed, cfg.Advanced.Sidecar.SamplePercent)
 	}
 	if !shouldCallSidecar && cfg.Advanced.Sidecar.Enabled {
-		if (envelope != nil && envelope.Structure.HasAssistantPrefill && strings.TrimSpace(text) != "") || strings.TrimSpace(systemText) != "" {
+		if (envelope != nil && envelope.Structure.HasAssistantPrefill && strings.TrimSpace(text) != "") || strings.TrimSpace(systemText) != "" ||
+			(envelope != nil && sidecarRequiresImageReview(cfg.Advanced.Sidecar, &envelope.Structure)) {
 			shouldCallSidecar = true
 		}
 	}
@@ -433,7 +441,7 @@ func (h *Handler) applyPromptSidecarWithStructure(ctx context.Context, text stri
 		maxSystemLen = sc.MaxTextLength
 	}
 	systemText = boundedPromptText(systemText, maxSystemLen)
-	if text == "" && systemText == "" {
+	if text == "" && systemText == "" && !sidecarRequiresImageReview(sc, structure) {
 		return verdict
 	}
 	sidecarStatTotalChecks.Add(1)
