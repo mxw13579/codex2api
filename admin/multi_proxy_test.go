@@ -254,6 +254,41 @@ func TestMultiProxyCapacityAndBindingsAfterProxyChanges(t *testing.T) {
 	}
 }
 
+func TestMultiProxyMonitorEndpoint(t *testing.T) {
+	store := auth.NewStore(nil, nil, nil)
+	t.Cleanup(store.Stop)
+	const address = "socks5h://synthetic:secret@example.invalid:9090"
+	account := &auth.Account{DBID: 9001, AccessToken: "synthetic"}
+	account.SetMultiProxyConfig(auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
+		{ProxyURL: address, Concurrency: 3},
+	}})
+	store.AddAccount(account)
+	store.AddAccount(&auth.Account{DBID: 9002, AccessToken: "other"})
+	h := &Handler{store: store}
+	lease := account.AcquireMultiProxy(t.Context(), "key", "", 0, false, nil)
+	if lease == nil {
+		t.Fatal("manual route unavailable")
+	}
+	defer lease.Release()
+	lease.RecordResult(0, "dial_timeout")
+	for ids, want := range map[string]int{"9001,9002,9003": 200, "": 400, "x": 400, "0": 400} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/accounts/proxy-monitor?ids="+ids, nil)
+		h.GetAccountProxyMonitor(c)
+		if w.Code != want || strings.Contains(w.Body.String(), "secret") {
+			t.Fatalf("unexpected status %d or leaked credential", w.Code)
+		}
+		if want == 200 {
+			items := gjson.Get(w.Body.String(), "accounts")
+			exit := items.Get("9001.exits.0")
+			if len(items.Map()) != 1 || exit.Get("total_dial_timeouts").Int() != 1 || exit.Get("occupied").Int() != 1 || exit.Get("endpoint").String() != "socks5h://example.invalid:9090" {
+				t.Fatal("incorrect per-account snapshot")
+			}
+		}
+	}
+}
+
 func TestMultiProxyManualExits(t *testing.T) {
 	ctx := t.Context()
 	db := newTestAdminDB(t)

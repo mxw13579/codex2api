@@ -13,9 +13,24 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/wsrelay"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 )
+
+func (h *Handler) GetAccountProxyMonitor(c *gin.Context) {
+	ids, err := parseAccountListIDs(c.Query("ids"))
+	if err != nil || len(ids) == 0 || len(ids) > accountListPageMax {
+		writeError(c, http.StatusBadRequest, "请选择 1 至 500 个账号")
+		return
+	}
+	snapshots := h.store.MultiProxySnapshots(ids, time.Now())
+	for id, snapshot := range snapshots {
+		wsrelay.GetManager().FillProxyConnections(id, snapshot.Exits)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"accounts": snapshots})
+}
 
 func supportsMultiProxy(row *database.AccountRow) bool {
 	upstream := strings.TrimSpace(row.GetCredential("upstream_type"))
