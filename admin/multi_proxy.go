@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,7 +42,22 @@ func (h *Handler) GetAccountProxyMonitor(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, "请选择 1 至 500 个账号")
 		return
 	}
-	snapshots := h.store.MultiProxySnapshots(ids, time.Now())
+	var snapshots map[int64]auth.MultiProxySnapshot
+	now := time.Now()
+	if c.Query("observations") == "1" {
+		var detailID int64
+		if raw := c.Query("detail_id"); raw != "" {
+			var err error
+			detailID, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || detailID <= 0 || !slices.Contains(ids, detailID) {
+				writeError(c, http.StatusBadRequest, "detail_id 必须是所选账号之一")
+				return
+			}
+		}
+		snapshots = h.store.ProxyObservationSnapshots(ids, now, detailID)
+	} else {
+		snapshots = h.store.MultiProxySnapshots(ids, now)
+	}
 	for id, snapshot := range snapshots {
 		wsrelay.GetManager().FillProxyConnections(id, snapshot.Exits)
 	}

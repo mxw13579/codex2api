@@ -67,13 +67,16 @@ type multiProxyRoute struct {
 // All mutable state belongs to the account mutex. Counts survive a config
 // change, even when a busy proxy is removed and immediately re-added.
 type multiProxyState struct {
-	config   MultiProxyConfig
-	routes   []multiProxyRoute
-	capacity int64
-	occupied map[int64]int64
-	fixed    map[string]int64 // 切换前的请求以实际地址归还，兼容池 ID 与手填地址
-	stats    map[int64]*multiProxyStats
-	wake     chan struct{}
+	config    MultiProxyConfig
+	routes    []multiProxyRoute
+	capacity  int64
+	occupied  map[int64]int64
+	fixed     map[string]int64 // 切换前的请求以实际地址归还，兼容池 ID 与手填地址
+	stats     map[int64]*multiProxyStats
+	history   *proxyObservationHistory
+	single    *multiProxyStats
+	singleKey uint64 // Fingerprint of the configured URL, independent of pool selections.
+	wake      chan struct{}
 }
 
 func (m *multiProxyState) notify() {
@@ -197,6 +200,10 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 	if wasEnabled == cfg.Enabled && slices.Equal(m.routes, routes) {
 		return false, nil, false
 	}
+	now := time.Now()
+	if len(m.fixed) != 0 {
+		m.trackFixed(m.routes, now, -1)
+	}
 	fixed := strings.TrimSpace(a.ProxyURL)
 	if !wasEnabled {
 		retireAll = !slices.ContainsFunc(routes, func(r multiProxyRoute) bool { return r.url == fixed })
@@ -213,6 +220,9 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 				}
 			}
 		}
+	}
+	if len(m.fixed) != 0 {
+		m.trackFixed(routes, now, 1)
 	}
 	m.routes, m.capacity = routes, capacity
 	a.multiProxyEnabled.Store(cfg.Enabled)
@@ -283,7 +293,13 @@ func (a *Account) AcquireFixedProxy(url string, guard *SessionAffinityGuard) (*M
 		m.fixed = make(map[string]int64)
 	}
 	m.fixed[url]++
-	lease := &MultiProxyLease{account: a, URL: url}
+	key := affinityKeyHash(strings.TrimSpace(a.ProxyURL))
+	if m.single == nil || m.singleKey != key {
+		m.singleKey = key
+		m.single = &multiProxyStats{history: &proxyObservationHistory{}}
+	}
+	m.single.dispatch(time.Now())
+	lease := &MultiProxyLease{account: a, URL: url, stats: m.single}
 	lease.refs.Store(1)
 	if guard != nil {
 		guard.proxyLease = lease
@@ -298,13 +314,19 @@ func (m *multiProxyState) used(id int64, url string) int64 {
 // A lease counts a business attempt, including any worker that is still
 // finishing an abandoned response. HTTP/2 streams count separately.
 type MultiProxyLease struct {
-	URL      string
-	ProxyID  int64
-	account  *Account
-	refs     atomic.Int64
-	released atomic.Bool
-	stats    *multiProxyStats
-	recorded atomic.Bool
+	URL        string
+	ProxyID    int64
+	account    *Account
+	refs       atomic.Int64
+	released   atomic.Bool
+	stats      *multiProxyStats
+	recorded   atomic.Bool
+	overloaded atomic.Bool
+
+	// Protected by account.mu, including callbacks from background workers.
+	accepted, usageRecorded, retry bool
+	sent, ws                       bool
+	beforeContent, committed       bool
 }
 
 func (l *MultiProxyLease) Hold() func() {
@@ -329,6 +351,9 @@ func (l *MultiProxyLease) drop() {
 	a := l.account
 	a.mu.Lock()
 	m := a.multiProxy
+	if l.stats != nil {
+		l.recordRelease(m, time.Now())
+	}
 	if l.ProxyID == 0 {
 		m.fixed[l.URL]--
 		if m.fixed[l.URL] == 0 {
