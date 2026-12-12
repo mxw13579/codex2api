@@ -38,6 +38,9 @@ type AdvancedConfig struct {
 	Guard           GuardConfig           `json:"guard"`
 	ReviewAdapter   ReviewAdapterConfig   `json:"review_adapter"`
 	AdaptiveReview  AdaptiveReviewConfig  `json:"adaptive_review"`
+	// TemplateBlockEnabled is independent of Sidecar. Omit false from the
+	// runtime JSON to preserve the default rule version digest.
+	TemplateBlockEnabled bool `json:"template_block_enabled,omitempty"`
 }
 
 const (
@@ -644,6 +647,10 @@ func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg Advanced
 	if err := mergeAdvancedConfigObjects(root, known, ""); err != nil {
 		return "", err
 	}
+	// Expose an explicit switch to the settings editor even when a backend
+	// update clears a previously enabled value omitted by the known overlay.
+	deleteAdvancedConfigKeysFold(root, "template_block_enabled")
+	root["template_block_enabled"] = json.RawMessage(strconv.FormatBool(normalized.TemplateBlockEnabled))
 	reconcileGuardOverrideKeys(root, normalized.Guard)
 	formatted, err := json.Marshal(root)
 	if err != nil {

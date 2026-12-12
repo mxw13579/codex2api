@@ -80,6 +80,70 @@ func TestParseAdvancedConfigDocumentRemovesCaseVariantNewAPISecrets(t *testing.T
 	}
 }
 
+func TestAdvancedConfigTemplateBlockDefaults(t *testing.T) {
+	for _, cfg := range []AdvancedConfig{DefaultAdvancedConfig(), RecommendedAdvancedConfig()} {
+		if cfg.TemplateBlockEnabled || strings.Contains(MarshalAdvancedConfig(cfg), `"template_block_enabled"`) {
+			t.Fatal("default runtime config must keep template blocking off and omit the switch")
+		}
+	}
+	for _, raw := range []string{"", "null", `{}`, `{"sidecar":{"enabled":true}}`} {
+		document, err := ParseAdvancedConfigDocument(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if document.Effective.TemplateBlockEnabled || string(decodeDocumentObject(t, document.Raw)["template_block_enabled"]) != "false" {
+			t.Fatalf("expected an explicit disabled switch in settings for %q", raw)
+		}
+	}
+}
+
+func TestAdvancedConfigTemplateBlockDocumentRoundTrip(t *testing.T) {
+	base := `{"future_root":9007199254740993,"sidecar":{"enabled":false,"future_option":"keep"}}`
+	enabled, err := MergeAdvancedConfigDocument(base, `{"template_block_enabled":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !enabled.Effective.TemplateBlockEnabled || enabled.Effective.Sidecar.Enabled {
+		t.Fatal("expected template blocking with sidecar disabled")
+	}
+	if got := decodeDocumentObject(t, MarshalAdvancedConfig(enabled.Effective))["template_block_enabled"]; string(got) != "true" {
+		t.Fatal("enabled switch missing from runtime config")
+	}
+
+	// An older editor only updates sidecar and omits the top-level switch.
+	edited, err := MergeAdvancedConfigDocument(enabled.Raw, `{"sidecar":{"enabled":true}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !edited.Effective.TemplateBlockEnabled || !edited.Effective.Sidecar.Enabled {
+		t.Fatal("sidecar edit failed to retain both switches")
+	}
+	for _, patch := range []string{`{"template_block_enabled":false}`, `{"template_block_enabled":null}`} {
+		cleared, err := MergeAdvancedConfigDocument(edited.Raw, patch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cleared.Effective.TemplateBlockEnabled || !cleared.Effective.Sidecar.Enabled {
+			t.Fatalf("expected only template blocking to be cleared by %s", patch)
+		}
+	}
+
+	// Backend edits overlay the effective config on the previous raw document.
+	edited.Effective.TemplateBlockEnabled = false
+	saved, err := MarshalAdvancedConfigDocument(edited.Raw, edited.Effective)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := decodeDocumentObject(t, saved)
+	if string(root["template_block_enabled"]) != "false" {
+		t.Fatal("saved settings retained a stale enabled switch")
+	}
+	sidecar := decodeDocumentObject(t, string(root["sidecar"]))
+	if string(root["future_root"]) != "9007199254740993" || string(sidecar["future_option"]) != `"keep"` {
+		t.Fatal("unknown fields changed during settings round trip")
+	}
+}
+
 func TestAdvancedConfigDocumentRoundTripsLocalBlockMessage(t *testing.T) {
 	document, err := ParseAdvancedConfigDocument(`{"enforcement":{"local_block_message":"Custom block"}}`)
 	if err != nil {

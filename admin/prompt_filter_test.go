@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,113 @@ import (
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
+
+func TestImageStudioPromptTemplateCheck(t *testing.T) {
+	t.Setenv("PROMPT_FILTER_SIDECAR_API_KEY", "")
+	// 3348 bytes of synthetic text exercise the candidate-length check.
+	text := strings.Repeat("sunset", 558)
+	digests := promptfilter.TemplateTextDigests(text)
+	if len(digests) == 0 {
+		t.Fatal("synthetic image prompt must produce a template digest")
+	}
+	for _, tc := range []struct {
+		name            string
+		disableFilter   bool
+		disableTemplate bool
+		failClosed      bool
+		action          string
+		wantStatus      int
+	}{
+		{name: "filter off", disableFilter: true, failClosed: true},
+		{name: "template off", disableTemplate: true, failClosed: true},
+		{name: "allow", action: "allow", failClosed: true},
+		{name: "block", action: "block", wantStatus: http.StatusBadRequest},
+		{name: "fail open"},
+		{name: "fail closed", failClosed: true, wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var body struct {
+					Digests []string `json:"digests"`
+				}
+				decoder := json.NewDecoder(r.Body)
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&body) != nil || !slices.Equal(body.Digests, digests) {
+					t.Error("expected only the image prompt digests")
+				}
+				if tc.action == "" {
+					http.Error(w, "synthetic internal detail", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(gin.H{"action": tc.action, "tier": "TEMPLATE"})
+			}))
+			defer server.Close()
+
+			cfg := promptfilter.DefaultConfig()
+			cfg.Enabled = !tc.disableFilter
+			cfg.Advanced.TemplateBlockEnabled = !tc.disableTemplate
+			cfg.Advanced.Sidecar.Enabled = false
+			cfg.Advanced.Sidecar.BaseURL = server.URL
+			cfg.Advanced.Sidecar.FailClosed = tc.failClosed
+			cfg.Advanced.Enforcement.LocalBlockMessage = "synthetic rejection"
+			store := auth.NewStore(nil, nil, nil)
+			t.Cleanup(store.Stop)
+			store.SetPromptFilterConfig(cfg)
+			db, err := database.New("sqlite", filepath.Join(t.TempDir(), "template.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			h := &Handler{store: store, db: db}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/admin/images/jobs", nil)
+			stopped := h.inspectImageStudioPromptFilter(c, text, "image-model", 1, "", "")
+			if (calls.Load() > 0) != (cfg.Enabled && cfg.Advanced.TemplateBlockEnabled) {
+				t.Fatal("unexpected template check activation")
+			}
+			if stopped != (tc.wantStatus != 0) || c.Writer.Written() != stopped {
+				t.Fatalf("stopped=%t, written=%t", stopped, c.Writer.Written())
+			}
+			if stopped && recorder.Code != tc.wantStatus {
+				t.Fatalf("status=%d, want %d", recorder.Code, tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusServiceUnavailable {
+				if recorder.Header().Get("Retry-After") == "" || recorder.Body.String() != `{"error":"Prompt 检查暂时不可用，请稍后重试"}` {
+					t.Fatal("expected a generic retryable service error")
+				}
+			}
+			if tc.action != "block" {
+				if db.PromptFilterAuditStats().Enqueued != 0 {
+					t.Fatal("unexpected filter audit for a non-match or service failure")
+				}
+				return
+			}
+			if !strings.Contains(recorder.Body.String(), "synthetic rejection") {
+				t.Fatal("expected configured block message")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if !db.WaitPromptFilterAuditIdle(ctx) {
+				t.Fatal("template audit did not finish")
+			}
+			logs, err := db.ListPromptFilterLogs(ctx, 2)
+			if err != nil || len(logs) != 1 {
+				t.Fatal("expected one template audit")
+			}
+			entry := logs[0]
+			if entry.Source != "template_block" || entry.Score != 0 || entry.AuditScore != 0 || entry.StrikeEligible {
+				t.Fatal("template match counted as a risk event")
+			}
+			if entry.TextPreview != "" || entry.MatchContext != "" || entry.FullText != "" {
+				t.Fatal("template audit retained prompt content")
+			}
+		})
+	}
+}
 
 func TestPromptReviewConnectionUsesUnsavedChatAdapterAndStoredKey(t *testing.T) {
 	gin.SetMode(gin.TestMode)

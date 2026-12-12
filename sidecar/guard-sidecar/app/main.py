@@ -1,4 +1,4 @@
-"""FastAPI entrypoint for codex2api-guard-sidecar (v1.1.0 with dynamic policy & per-tier telemetry)."""
+"""FastAPI entrypoint for codex2api-guard-sidecar."""
 
 from __future__ import annotations
 
@@ -10,16 +10,15 @@ import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.blocked_templates import TEMPLATE_GROUPS, match_template
 from app.config import Settings, load_settings
 from app.l0_scanner import scan_l0, window_for_qwen
-from app.l1a_bge import L1ABgeClassifier
-from app.l1b_qwen_guard import L1BQwenGuard
 from app.policy import compute_policy_digest, parse_runtime_policy
 from app.template_cache import TemplateLRUCache, build_cache_key, build_effective_text
 
@@ -87,6 +86,17 @@ class GuardCheckRequest(BaseModel):
     policy: Optional[dict[str, Any]] = None
 
 
+class TemplateCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    digests: list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(min_length=1)
+
+
+class TemplateCheckResponse(BaseModel):
+    action: Literal["allow", "block"]
+    tier: Literal["TEMPLATE"] = "TEMPLATE"
+
+
 class GuardCheckResponse(BaseModel):
     action: str
     raw_action: str = "allow"
@@ -118,6 +128,8 @@ class SidecarMetrics:
         # Legacy & top-level counters
         self.total_requests: int = 0
         self.cache_hits: int = 0
+        self.template_checks: int = 0
+        self.template_blocks: int = 0
         self.l0_calls: int = 0
         self.l0_blocks: int = 0
         self.l0_warns: int = 0
@@ -159,6 +171,12 @@ class SidecarMetrics:
     def inc(self, field: str, delta: int = 1) -> None:
         with self._lock:
             setattr(self, field, getattr(self, field) + delta)
+
+    def record_template_check(self, blocked: bool) -> None:
+        with self._lock:
+            self.template_checks += 1
+            if blocked:
+                self.template_blocks += 1
 
     def record_latency(self, latency_ms: float) -> None:
         with self._lock:
@@ -249,6 +267,9 @@ class SidecarMetrics:
                 "avg_latency_ms": avg_ms,
                 "p95_latency_ms": p95_ms,
                 "cache_size": int(cache_size),
+                "template_checks": self.template_checks,
+                "template_blocks": self.template_blocks,
+                "template_groups": TEMPLATE_GROUPS,
                 # Rich v1.1.0 telemetry
                 "uptime_seconds": uptime_s,
                 "resources": {
@@ -321,8 +342,15 @@ class SidecarState:
             max_entries=settings.lru_max_entries,
             ttl_seconds=settings.lru_ttl_seconds,
         )
-        self.l1a = L1ABgeClassifier(settings)
-        self.l1b = L1BQwenGuard(settings)
+        self.template_only = os.getenv("GUARD_TEMPLATE_ONLY", "").strip().lower() == "true"
+        self.l1a = None
+        self.l1b = None
+        if not self.template_only:
+            from app.l1a_bge import L1ABgeClassifier
+            from app.l1b_qwen_guard import L1BQwenGuard
+
+            self.l1a = L1ABgeClassifier(settings)
+            self.l1b = L1BQwenGuard(settings)
         self.metrics = SidecarMetrics()
         self.models_loaded: bool = False
 
@@ -370,7 +398,7 @@ async def _stats_logger_loop(state: SidecarState, stop_event: asyncio.Event) -> 
             break
         except asyncio.TimeoutError:
             snap = state.metrics.snapshot(
-                in_flight_l1b=state.l1b.in_flight,
+                in_flight_l1b=state.l1b.in_flight if state.l1b is not None else 0,
                 cache_size=state.cache.size(),
                 cache_max_entries=state.settings.lru_max_entries,
                 l1b_workers=state.settings.l1b_workers,
@@ -441,8 +469,9 @@ async def lifespan(_app: FastAPI):
     state = SidecarState(settings)
     _state = state
 
-    await asyncio.to_thread(_load_and_warmup_sync, state)
-    state.models_loaded = True
+    if not state.template_only:
+        await asyncio.to_thread(_load_and_warmup_sync, state)
+        state.models_loaded = True
 
     stop_event = asyncio.Event()
     stats_task = asyncio.create_task(_stats_logger_loop(state, stop_event))
@@ -457,18 +486,28 @@ async def lifespan(_app: FastAPI):
                 await task
             except asyncio.CancelledError:
                 pass
-        state.l1b.shutdown()
+        _state = None
+        if state.l1b is not None:
+            state.l1b.shutdown()
         state.models_loaded = False
 
 
-app = FastAPI(title="codex2api-guard-sidecar", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="codex2api-guard-sidecar", version="1.2.1", lifespan=lifespan)
 
 
 @app.get("/health")
 async def health() -> JSONResponse:
-    if _state is not None and _state.models_loaded:
-        return JSONResponse(status_code=200, content={"status": "ok", "models_loaded": True, "version": "1.1.0"})
-    return JSONResponse(status_code=503, content={"status": "loading", "models_loaded": False, "version": "1.1.0"})
+    models_loaded = _state is not None and _state.models_loaded
+    ready = models_loaded or (_state is not None and _state.template_only)
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={
+            "status": "ok" if ready else "loading",
+            "templates_ready": ready,
+            "models_loaded": models_loaded,
+            "version": app.version,
+        },
+    )
 
 
 @app.get("/metrics")
@@ -476,7 +515,7 @@ async def metrics() -> dict[str, Any]:
     if _state is None:
         return SidecarMetrics().snapshot(in_flight_l1b=0, cache_size=0)
     return _state.metrics.snapshot(
-        in_flight_l1b=_state.l1b.in_flight,
+        in_flight_l1b=_state.l1b.in_flight if _state.l1b is not None else 0,
         cache_size=_state.cache.size(),
         cache_max_entries=_state.settings.lru_max_entries,
         l1b_workers=_state.settings.l1b_workers,
@@ -492,6 +531,32 @@ async def clear_cache(authorization: Optional[str] = Header(default=None)) -> di
     return {"ok": True, "cleared_entries": cleared}
 
 
+@app.post(
+    "/v1/guard/templates/check",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": TemplateCheckRequest.model_json_schema()}},
+        },
+    },
+)
+async def template_check(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> TemplateCheckResponse:
+    state = _require_state()
+    _verify_bearer_auth(state.settings, authorization)
+    # FastAPI's default validation errors can echo rejected input, including extra fields.
+    try:
+        req = TemplateCheckRequest.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="invalid template digests") from None
+
+    blocked = match_template(req.digests)
+    state.metrics.record_template_check(blocked)
+    return TemplateCheckResponse(action="block" if blocked else "allow")
+
+
 @app.post("/v1/guard/check", response_model=GuardCheckResponse)
 async def guard_check(
     req: GuardCheckRequest,
@@ -499,6 +564,8 @@ async def guard_check(
 ) -> GuardCheckResponse:
     state = _require_state()
     _verify_bearer_auth(state.settings, authorization)
+    if state.template_only:
+        raise HTTPException(status_code=503, detail="models disabled in template-only mode")
     if not state.models_loaded:
         raise HTTPException(status_code=503, detail="models still loading")
 

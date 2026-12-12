@@ -73,8 +73,9 @@ FORM_ENDPOINT = {
 CHAT_SPLIT_SHORT_TEXT = "按要求处理这张图片。"
 
 # sha256 of the guard_check source in sidecar/guard-sidecar/app/main.py that
-# replicate_guard_check() mirrors (main.py lines 495-683 at commit a8592875).
-REPLICATED_GUARD_CHECK_SHA256 = "00cee307310afe9c940cbe1b7c372fe1cd287c53e5b8f92d87b52f70c31b8197"
+# replicate_guard_check() mirrors for model-enabled instances. The template
+# endpoint has separate tests and never enters this pipeline.
+REPLICATED_GUARD_CHECK_SHA256 = "ee89e2a0ceb0bbab6ab9552f21ccf02b8f481ce2b9881e5b85d7e9c24e857bd6"
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z]{0,4}\d{1,6}$")
 

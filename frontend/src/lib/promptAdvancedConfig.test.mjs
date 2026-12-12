@@ -68,6 +68,44 @@ test('field-level advanced config patches preserve unknown nested fields and enu
   assert.equal(saved.sidecar.future_sidecar_option, 9)
 })
 
+test('Sidecar console exposes template blocking separately from the model channel', () => {
+  const page = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
+  const consoleSource = readFileSync(new URL('../components/PromptSidecarConsole.tsx', import.meta.url), 'utf8')
+  assert.match(page, /advancedDocument\.value\?\.template_block_enabled === true/)
+  assert.doesNotMatch(page, /checked=\{templateBlockEnabled\}/)
+  assert.match(page, /<PromptSidecarConsole\s+templateBlockEnabled=\{templateBlockEnabled\}/)
+  assert.match(page, /onTemplateBlockChange=\{\(value\) => applyAdvancedPatches\(\[\{ path: \['template_block_enabled'\], value \}\]\)\}/)
+  assert.match(consoleSource, /checked=\{templateBlockEnabled\}\s+onCheckedChange=\{onTemplateBlockChange\}\s+disabled=\{saving \|\| hasUnsavedError\}/)
+  assert.match(consoleSource, /checked=\{sidecarConfig\.enabled\}/)
+  assert.match(consoleSource, /metrics\?\.template_checks \?\? '-'/)
+  assert.match(consoleSource, /metrics\?\.template_blocks \?\? '-'/)
+
+  for (const name of ['zh', 'zh-TW', 'en']) {
+    const { promptFilter } = JSON.parse(readFileSync(new URL(`../locales/${name}.json`, import.meta.url), 'utf8'))
+    assert.ok(promptFilter.templateBlockEnabled)
+    assert.match(promptFilter.help.templateBlockEnabled, /Guard Sidecar.*BGE.*Qwen/)
+    assert.match(promptFilter.extensions.sidecar.enabled, /模型通道|model channel/i)
+    assert.ok(promptFilter.sidecarConsole.templateChecks)
+    assert.ok(promptFilter.sidecarConsole.templateBlocks)
+  }
+})
+
+test('template blocking round-trips independently of the model channel and preserves unknown fields', () => {
+  const original = { sidecar: { enabled: false, future_option: 7 }, guard: { mode: 'shadow' }, future_root: true }
+  let raw = JSON.stringify(original)
+  for (const enabled of [true, false]) {
+    const result = patchAdvancedConfigDocument(raw, [{ path: ['template_block_enabled'], value: enabled }])
+    assert.equal(result.ok, true)
+    raw = result.serialized
+    assert.deepEqual(parseAdvancedConfigDocument(raw).value, { ...original, template_block_enabled: enabled })
+  }
+
+  const templateOnly = patchAdvancedConfigDocument('{}', [{ path: ['template_block_enabled'], value: true }])
+  assert.deepEqual(templateOnly.value, { template_block_enabled: true })
+  const withModel = patchAdvancedConfigDocument(templateOnly.serialized, [{ path: ['sidecar', 'enabled'], value: true }])
+  assert.deepEqual(withModel.value, { template_block_enabled: true, sidecar: { enabled: true } })
+})
+
 test('removing one known override does not rebuild its parent object', () => {
   const raw = JSON.stringify({
     guard: {
