@@ -77,6 +77,13 @@ func TestMultiProxyGuardedDrain(t *testing.T) {
 	}
 	defer lease.Release()
 	patch(drain, current, 200)
+	if err := h.reloadTokenAccount(t.Context(), id, "import_test"); err != nil {
+		t.Fatal(err)
+	}
+	if store.FindByID(id) != a {
+		t.Fatal("credential reload replaced an account with a live route lease")
+	}
+	patch(`"multi_proxy":`+one, "", 409)
 	r := detail()
 	if r.Get("draining_ids.0").Int() != second || len(r.Get("removable_ids").Array()) != 0 || r.Get("can_switch").Bool() {
 		t.Fatalf("busy route removable: %s", r.Raw)

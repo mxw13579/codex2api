@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -8,6 +9,16 @@ import (
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
 )
+
+type countingEgressCache struct {
+	cache.TokenCache
+	calls int
+}
+
+func (c *countingEgressCache) AccountEgressBindings(ctx context.Context, id int64, fresh bool) (cache.EgressBindings, error) {
+	c.calls++
+	return c.TokenCache.(cache.EgressBindingReader).AccountEgressBindings(ctx, id, fresh)
+}
 
 func TestMultiProxyDrainReloadAndBindingSources(t *testing.T) {
 	s, a := newThreeProxyTestStore(t)
@@ -36,6 +47,18 @@ func TestMultiProxyDrainReloadAndBindingSources(t *testing.T) {
 		}
 	}
 	check(true) // unrelated route in use
+	busy := a.AcquireMultiProxy(t.Context(), "continuation", multiProxyTestURL(1), 0, true, nil)
+	if busy == nil {
+		t.Fatal("missing continuation lease")
+	}
+	counter := &countingEgressCache{TokenCache: memory}
+	s.tokenCache = counter
+	check(false)
+	if counter.calls != 0 {
+		t.Fatal("queried shared bindings when all draining exits were busy")
+	}
+	busy.Release()
+	s.tokenCache = memory
 	binding := cache.SessionAffinityBinding{AccountID: a.ID(), ProxyURL: multiProxyTestURL(1)}
 	if err := memory.SetSessionAffinity(t.Context(), "cached-only", binding, time.Hour); err != nil {
 		t.Fatal(err)
@@ -55,6 +78,38 @@ func TestMultiProxyDrainReloadAndBindingSources(t *testing.T) {
 	if a.MultiProxyURL(1) != "" || a.AcquireMultiProxy(t.Context(), "other", "", 0, false, nil) != nil {
 		t.Fatal("removing one route released another's lease")
 	}
+}
+
+func TestMultiProxyDrainPreservesContinuationCapacity(t *testing.T) {
+	entries := []MultiProxyEntry{{ProxyID: 1, Concurrency: 1}, {ProxyID: 2, Concurrency: 1}}
+	s, a := newMultiProxyTestStore(t, entries...)
+	const key = "draining-session"
+	original := multiProxyTestURL(1)
+	s.BindSessionAffinity(key, a, original)
+	s.ApplyAccountMultiProxy(a.ID(), MultiProxyConfig{Enabled: true, Proxies: entries, DrainingIDs: []int64{1}})
+	selected, preferred, guard := s.NextForSessionWithDispatchGuard(key, 0, nil, nil, DispatchPolicyStandard)
+	if selected != a || preferred != original {
+		t.Fatal("missing original binding")
+	}
+	borrowed := a.AcquireMultiProxy(t.Context(), key, preferred, 0, false, &guard)
+	if borrowed == nil || borrowed.ProxyID != 2 {
+		t.Fatal("new work did not use the serving exit")
+	}
+	defer borrowed.Release()
+	defer s.ReleaseForSessionWithGuard(a, key, guard)
+	s.BindSessionAffinityWithGuard(key, a, borrowed.URL, guard)
+	if s.SessionProxyForAccount(key, a.ID()) != original {
+		t.Fatal("borrowed exit overwrote the continuation binding")
+	}
+	if fresh, _ := s.NextForSession("fresh", 0, nil); fresh != nil {
+		s.Release(fresh)
+		t.Fatal("ordinary selection consumed reserved continuation capacity")
+	}
+	continued, route := s.NextForContinuationWithDispatch(key, 0, nil, nil, DispatchPolicyStandard)
+	if continued != a || route != original {
+		t.Fatal("strict continuation could not reach the draining exit")
+	}
+	s.Release(continued)
 }
 
 func TestMultiProxyPromotionAdmissionAndRollback(t *testing.T) {

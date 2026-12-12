@@ -95,6 +95,21 @@ func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountR
 	if a == nil || (len(cfg.DrainingIDs) == 0 && accountOccupiedRequests(a) > 0) {
 		return emptyEgressRuntime(row, cfg)
 	}
+	fixed := strings.TrimSpace(row.ProxyURL)
+	// During drain polling, local leases and continuations often rule out
+	// every action. Only consult shared bindings for remaining candidates.
+	if len(cfg.DrainingIDs) > 0 {
+		a.mu.RLock()
+		if !a.matchesEgressLocked(row, cfg) {
+			a.mu.RUnlock()
+			return emptyEgressRuntime(row, cfg)
+		}
+		local := s.egressRuntimeLocked(a, row, cfg, cache.EgressBindings{Sessions: make(map[string]bool)}, fixed)
+		a.mu.RUnlock()
+		if s.tokenCache == nil || (!local.CanSwitch && len(local.RemovableIDs) == 0) {
+			return local
+		}
+	}
 	bindings, err := s.cachedEgressBindings(ctx, row.ID, false)
 	if err != nil {
 		return emptyEgressRuntime(row, cfg)
@@ -104,7 +119,7 @@ func (s *Store) AccountEgressRuntime(ctx context.Context, row *database.AccountR
 	if !a.matchesEgressLocked(row, cfg) {
 		return emptyEgressRuntime(row, cfg)
 	}
-	return s.egressRuntimeLocked(a, row, cfg, bindings, strings.TrimSpace(row.ProxyURL))
+	return s.egressRuntimeLocked(a, row, cfg, bindings, fixed)
 }
 
 // A fixed route survives promotion only if the new proxy index resolves the
@@ -129,15 +144,6 @@ func (s *Store) retainedEgress(old, next MultiProxyConfig, fixed, target string)
 // A guarded shrink holds the same mutex as lease acquisition until publication.
 // Mode changes also fence ordinary account admission, which uses atomic slots.
 func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRow, next MultiProxyConfig, target string, guarded bool, save func() error) error {
-	s.egressConfigMu.Lock()
-	defer s.egressConfigMu.Unlock()
-	a := s.FindByID(row.ID)
-	if a == nil {
-		if guarded {
-			return database.ErrEgressConflict
-		}
-		return save()
-	}
 	old := ParseMultiProxyConfig(row.GetCredential(MultiProxyCredentialKey))
 	fixed := strings.TrimSpace(row.ProxyURL)
 	switching := old.Enabled != next.Enabled || fixed != target
@@ -147,6 +153,10 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 			removedIDs = append(removedIDs, entry.ProxyID)
 		}
 	}
+	// A legacy form must not bypass an already active drain. Read remote
+	// bindings before taking the publication lock; recheck local state and
+	// the database revision before committing.
+	guarded = guarded || len(old.DrainingIDs) > 0
 	check := guarded && (switching || len(removedIDs) > 0)
 	var bindings cache.EgressBindings
 	if check {
@@ -155,6 +165,15 @@ func (s *Store) CommitAccountEgress(ctx context.Context, row *database.AccountRo
 		if err != nil {
 			return database.ErrEgressConflict
 		}
+	}
+	s.egressConfigMu.Lock()
+	defer s.egressConfigMu.Unlock()
+	a := s.FindByID(row.ID)
+	if a == nil {
+		if guarded {
+			return database.ErrEgressConflict
+		}
+		return save()
 	}
 	a.mu.Lock()
 	if (guarded && !a.matchesEgressLocked(row, old)) || (next.Enabled && !a.isNativeCodexBearerLocked()) {

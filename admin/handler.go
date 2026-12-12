@@ -2813,7 +2813,8 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		}
 		expected = []string{revision}
 	}
-	if multiProxy != nil || len(req.DrainingIDs) != 0 || len(expected) > 0 {
+	guarded := len(expected) > 0
+	if multiProxy != nil || len(req.DrainingIDs) != 0 || guarded {
 		row, err := h.db.GetAccountByID(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusNotFound, "账号不存在")
@@ -2831,6 +2832,10 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		if len(expected) > 0 && expected[0] != row.EgressRevision() {
 			writeError(c, http.StatusConflict, database.ErrEgressConflict.Error())
 			return
+		}
+		// 旧表单也基于刚读取的配置继承排空状态，事务内校验以免覆盖并发更新。
+		if !guarded {
+			expected = []string{row.EgressRevision()}
 		}
 		if multiProxy != nil && multiProxy.config.Enabled {
 			// 表单可能同时回传空代理和自动汇总值，保留关闭后要恢复的手动设置。
@@ -2992,9 +2997,9 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		if update.ProxyURL.Set {
 			target = strings.TrimSpace(update.ProxyURL.Value)
 		}
-		err = h.store.CommitAccountEgress(ctx, egressRow, next, target, len(expected) > 0, save)
+		err = h.store.CommitAccountEgress(ctx, egressRow, next, target, guarded, save)
 		update.ProxyURL = database.OptionalString{}
-	} else if len(expected) > 0 {
+	} else if guarded {
 		err = database.ErrEgressConflict
 	} else {
 		err = save()
