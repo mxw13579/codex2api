@@ -39,6 +39,10 @@ func ParseMultiProxyConfig(raw string) MultiProxyConfig {
 	return cfg
 }
 
+func manualProxyID(url string) int64 {
+	return int64(affinityKeyHash(url)) | (-1 << 63)
+}
+
 type multiProxyRoute struct {
 	MultiProxyEntry
 	url string
@@ -51,6 +55,7 @@ type multiProxyState struct {
 	routes   []multiProxyRoute
 	capacity int64
 	occupied map[int64]int64
+	stats    map[int64]*multiProxyStats
 	wake     chan struct{}
 }
 
@@ -152,7 +157,7 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (bool, []s
 				url = (*index)[entry.ProxyID]
 			} else if entry.ProxyID == 0 && url != "" {
 				// 手填出口只在运行时分配稳定的负数标识，供重试、在途计数和 Live 续接使用。
-				entry.ProxyID = int64(affinityKeyHash(url)) | (-1 << 63)
+				entry.ProxyID = manualProxyID(url)
 			} else {
 				continue
 			}
@@ -174,6 +179,10 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (bool, []s
 		for _, old := range m.routes {
 			if !slices.ContainsFunc(routes, func(r multiProxyRoute) bool { return old.url == r.url }) {
 				removed = append(removed, old.url)
+				// 同一池 ID 更换地址时，旧请求仍向旧统计对象回报。
+				if slices.ContainsFunc(routes, func(r multiProxyRoute) bool { return old.ProxyID == r.ProxyID }) {
+					delete(m.stats, old.ProxyID)
+				}
 			}
 		}
 	}
@@ -235,6 +244,8 @@ type MultiProxyLease struct {
 	account  *Account
 	refs     atomic.Int64
 	released atomic.Bool
+	stats    *multiProxyStats
+	recorded atomic.Bool
 }
 
 func (l *MultiProxyLease) Hold() func() {
@@ -308,8 +319,9 @@ func (a *Account) AcquireMultiProxy(ctx context.Context, key, preferred string, 
 		r, busy := m.choose(key, preferred, strict, wait > 0)
 		if r.url != "" {
 			m.occupied[r.ProxyID]++
+			stats := m.recordDispatch(r.ProxyID, time.Now())
 			a.mu.Unlock()
-			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url}
+			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url, stats: stats}
 			lease.refs.Store(1)
 			if guard != nil {
 				guard.proxyLease = lease
