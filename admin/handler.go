@@ -5064,7 +5064,8 @@ type importToken struct {
 // importSettings 汇总一次导入请求的表单开关。这些开关要穿过"入口 → 4 个格式
 // 解析函数 → importAccountsCommon"三层，继续用位置参数堆叠会越加越长。
 type importSettings struct {
-	timezone string
+	timezone   string
+	multiProxy *multiProxySetting
 	// defaultProxyURL 是表单里填的代理：文件没带代理、或没开 importProxies 时的兜底。
 	defaultProxyURL string
 	// importProxies 打开后采用文件内携带的代理，并把它们注册进代理池。
@@ -5746,8 +5747,13 @@ func (h *Handler) accountImportOptions(c *gin.Context) (string, importSettings, 
 		writeError(c, http.StatusBadRequest, err.Error())
 		return "", importSettings{}, false
 	}
+	multiProxy, ok := h.prepareMultiProxy(c, json.RawMessage(c.PostForm("multi_proxy")))
+	if !ok {
+		return "", importSettings{}, false
+	}
 	settings := importSettings{
 		defaultProxyURL: c.PostForm("proxy_url"),
+		multiProxy:      multiProxy,
 		timezone:        timezone,
 		// TXT 系格式一行一个 token，物理上不可能携带代理。这里忽略开关而不是
 		// 报错，免得前端还要跟着格式切换清理该状态。
@@ -6371,6 +6377,7 @@ func (h *Handler) writeImportedAccounts(c *gin.Context, tokens []importToken, se
 
 			seed := importTokenSeed(tok, conflictingChatGPTIDs)
 			seed.newAccountTimezone = settings.timezone
+			seed.newAccountMultiProxy = settings.multiProxy
 			seed.allowDuplicate = allowDuplicate
 			seed.customHeaders = cloneCustomHeaders(importCustomHeaders)
 			importSource := "import"
