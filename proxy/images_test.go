@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -789,6 +790,48 @@ func TestImageModelReplyPreviewIsSingleLineAndRuneBounded(t *testing.T) {
 	}
 }
 
+func TestStreamImagesCancellationHoldsProxyUntilReadReturns(t *testing.T) {
+	account := newMultiProxyWorkerAccount(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(contextWithContinuousRetryKeepalive(&recordingContinuousRetryKeepalive{active: true}))
+		defer cancel()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/images/generations", nil)
+		var attempt multiProxyAttempt
+		defer attempt.release()
+		url, ok := attempt.acquire(nil, c, account, multiProxyRoute{})
+		if !ok {
+			t.Fatal("missing initial proxy slot")
+		}
+
+		worker, finish := context.WithCancel(t.Context())
+		defer finish()
+		started := make(chan struct{})
+		body := &continuousRetryDeadlineBlockingBody{ctx: worker, started: started}
+		go func() {
+			<-started
+			cancel()
+		}()
+		handler := &Handler{}
+		_, _, _, _, _, err := handler.streamImagesResponse(attempt.withLease(ctx), c, body, "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("stream returned %v, want cancellation", err)
+		}
+		attempt.release()
+		if lease := account.AcquireMultiProxy(t.Context(), "", url, 0, true, nil); lease != nil {
+			lease.Release()
+			t.Fatal("proxy released during blocked image read")
+		}
+		finish()
+		synctest.Wait()
+		lease := account.AcquireMultiProxy(t.Context(), "", url, 0, true, nil)
+		if lease == nil {
+			t.Fatal("proxy still occupied after image read finished")
+		}
+		lease.Release()
+	})
+}
+
 func TestStreamImagesNoOutputFailureStaysPrivateBeforeImageOutput(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := `data: {"type":"response.output_text.delta","delta":"Image generation is temporarily unavailable"}` + "\n\n" +
@@ -798,7 +841,7 @@ func TestStreamImagesNoOutputFailureStaysPrivateBeforeImageOutput(t *testing.T) 
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	handler := &Handler{}
 
-	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
 	if outcome := imageNoOutputDetails(err); outcome == nil || outcome.kind != imageNoOutputUnavailable {
 		t.Fatalf("stream outcome = %#v err=%v", outcome, err)
 	}
@@ -825,7 +868,7 @@ func TestImageReadersHonorExplicitSSEErrorEvent(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	handler := &Handler{}
 
-	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
 	if err == nil || !strings.Contains(err.Error(), "explicit image failure") {
 		t.Fatalf("streamImagesResponse error = %v, want explicit SSE error", err)
 	}
@@ -1016,6 +1059,32 @@ func TestForwardImagesExplicitToolMissingCoolsModel(t *testing.T) {
 	}
 }
 
+func TestImageRetryProxyRouteAfterFallback(t *testing.T) {
+	const previous = "http://127.0.0.1:8001"
+	const selected = "http://127.0.0.1:8002"
+	for _, tc := range []struct {
+		name                  string
+		accountID, retryID    int64
+		previousProxy         string
+		sameBadRequestAccount bool
+		wantProxy             string
+		wantPinned            bool
+	}{
+		{"fallback returns target", 1, 1, previous, false, previous, true},
+		{"fallback selects another account", 2, 1, previous, false, selected, false},
+		{"single proxy", 1, 1, "", false, selected, false},
+		{"ordinary selection", 1, 0, previous, false, selected, false},
+		{"dedicated retry keeps its proxy", 1, 1, previous, true, selected, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := imageRetryProxyRoute(tc.accountID, tc.retryID, tc.previousProxy, selected, tc.sameBadRequestAccount)
+			if route.preferred != tc.wantProxy || route.pinned != tc.wantPinned {
+				t.Fatalf("preferred = %q, pinned = %t, want %q, %t", route.preferred, route.pinned, tc.wantProxy, tc.wantPinned)
+			}
+		})
+	}
+}
+
 // TestForwardImagesEmptyTerminalRetriesSameAccountOnce 验证空终态会在同一账号上重试一次。
 func TestForwardImagesEmptyTerminalRetriesSameAccountOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -1148,7 +1217,7 @@ func TestStreamImagesReplayLimitIsLocalTerminal(t *testing.T) {
 	t.Cleanup(func() { _ = attempt.Close() })
 
 	handler := &Handler{}
-	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{}, attempt)
+	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{}, attempt)
 	if !errors.Is(err, errContinuousRetryReplayLimitExceeded) || !isImageStreamReplayError(err) {
 		t.Fatalf("stream replay error = %v, want local replay limit error", err)
 	}
@@ -1408,7 +1477,7 @@ func TestStreamImagesResponseSendsConnectedComment(t *testing.T) {
 	c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
 	handler := &Handler{}
 
-	usage, imageCount, _, imageLogInfo, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+	usage, imageCount, _, imageLogInfo, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
 
 	if err != nil {
 		t.Fatalf("streamImagesResponse returned error: %v", err)
@@ -1445,7 +1514,7 @@ func TestStreamImagesResponseKeepsPreOutputFailurePrivateForRetry(t *testing.T) 
 	c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
 	handler := &Handler{}
 
-	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+	_, imageCount, _, _, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
 
 	if err == nil {
 		t.Fatal("streamImagesResponse returned nil error, want response.failed")
@@ -1476,7 +1545,7 @@ func TestStreamImagesResponseDoesNotReplayAfterPartialImage(t *testing.T) {
 	c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
 	handler := &Handler{}
 
-	_, _, _, _, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
+	_, _, _, _, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2", time.Now(), imageUpscalePlan{})
 
 	if err == nil {
 		t.Fatal("streamImagesResponse returned nil error, want response.failed")

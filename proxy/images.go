@@ -1744,6 +1744,14 @@ func (h *Handler) nextImageAccount(c *gin.Context, apiKeyID int64, exclude map[i
 	return h.nextAccountForSessionWithFilter("", apiKeyID, exclude, h.applyScopeBudgetFilter(c, fallbackFilter))
 }
 
+// 首选账号暂不可用时，回退或等待选号仍可能选回它。
+func imageRetryProxyRoute(accountID, retryID int64, sameAccountProxy, stickyProxyURL string, sameBadRequestAccount bool) multiProxyRoute {
+	if !sameBadRequestAccount && retryID > 0 && accountID == retryID && sameAccountProxy != "" {
+		return multiProxyRoute{preferred: sameAccountProxy, pinned: true}
+	}
+	return multiProxyRoute{preferred: stickyProxyURL, pinned: sameBadRequestAccount}
+}
+
 // forwardImagesRequest 执行 Images 请求的账号调度、上游重试、响应聚合和下游输出。
 func (h *Handler) forwardImagesRequest(c *gin.Context, inboundEndpoint, requestModel, logModel, logEffectiveModel string, responsesBody []byte, responseFormat, streamPrefix string, stream bool) {
 	// Preserve callers that already supply a prepared body (including admin).
@@ -1786,6 +1794,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 	badRequestAttempts := 0
 	continuousRetryActive := false
 	var sameAccountRetryID int64
+	var sameAccountProxy string
 	sameAccountEmptyRetried := make(map[int64]bool)
 	// 驱动主模型被上游拒绝("The 'X' model is not supported ...")时换下一个候选驱动
 	// 在同一账号上重试;记录已拒绝的驱动避免绕圈。
@@ -1813,7 +1822,10 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		compactPipelineIngress(c)
 	}
 
+	var proxyAttempt multiProxyAttempt
+	defer proxyAttempt.release()
 	for attempt := 0; ; attempt++ {
+		proxyAttempt.release()
 		if attempt-badRequestAttempts >= maxImageAttempts && !continuousRetryActive && !badRequestRetryPending {
 			break
 		}
@@ -1831,13 +1843,13 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		strictFilter := applyAffinityGroupRouting(c, sessionIdentity, h.withModelCooldownFilter(c.Request.Context(), requestModel, imageCapableAccountFilter))
 		strictFilter = h.applyScopeBudgetFilter(c, strictFilter)
 		account, stickyProxyURL, sameBadRequestAccount := badRequestRetry.takeSameAccount(c.Request.Context(), h.store, apiKeyID, retryExclusions, strictFilter, dispatchPolicyForModel(requestModel))
-		if !sameBadRequestAccount && sameAccountRetryID > 0 {
-			preferredID := sameAccountRetryID
-			sameAccountRetryID = 0
+		preferredID := sameAccountRetryID
+		sameAccountRetryID = 0
+		if !sameBadRequestAccount && preferredID > 0 {
 			preferredFilter := applyAffinityGroupRouting(c, sessionIdentity, h.withModelCooldownFilter(c.Request.Context(), requestModel, imageCapableAccountFilter))
 			preferredFilter = h.applyScopeBudgetFilter(c, preferredFilter)
 			account = h.store.TakePreferredAccountWithDispatch(preferredID, apiKeyID, nil, preferredFilter, dispatchPolicyForModel(requestModel))
-			if account != nil {
+			if account != nil && sameAccountProxy == "" {
 				stickyProxyURL = account.GetProxyURL()
 			}
 		}
@@ -1920,7 +1932,18 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		start := time.Now()
-		proxyURL := h.resolveProxyForAttempt(account, stickyProxyURL)
+		route := imageRetryProxyRoute(account.ID(), preferredID, sameAccountProxy, stickyProxyURL, sameBadRequestAccount)
+		proxyURL, available := proxyAttempt.acquire(h, c, account, route)
+		if !available {
+			h.store.Release(account)
+			writeMultiProxyUnavailable(c, continuousRetryProtocolResponses, nil)
+			return
+		}
+		if proxyAttempt.lease != nil {
+			sameAccountProxy = proxyURL
+		} else {
+			sameAccountProxy = ""
+		}
 		apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 		deviceCfg := h.deviceCfg
 		if deviceCfg == nil {
@@ -1933,26 +1956,29 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			badRequestAttempts++
 		}
 		ordinaryAttempt := attempt - badRequestAttempts // zero-based; logs retain the total attempt
-		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(c.Request.Context(), func() (*http.Response, error) {
+		downstreamHeaders := c.Request.Header.Clone()
+		upstreamCtx := proxyAttempt.withLease(c.Request.Context())
+		resp, reqErr := executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 			// OpenAI Responses 中转账号走自己的 /responses 出站（issue #820）；
 			// 生图请求体由执行器强制保持 HTTP，不受账号 WebSocket 出站设置影响。
 			if account.IsOpenAIResponsesAPI() {
 				if replay != nil {
-					return executePipelineImage(c.Request.Context(), replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
-						return ExecuteOpenAIResponsesRequest(c.Request.Context(), account, body, proxyURL, c.Request.Header.Clone())
+					return executePipelineImage(upstreamCtx, replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
+						return ExecuteOpenAIResponsesRequest(upstreamCtx, account, body, proxyURL, downstreamHeaders)
 					})
 				}
-				return ExecuteOpenAIResponsesRequest(c.Request.Context(), account, responsesBody, proxyURL, c.Request.Header.Clone())
+				return ExecuteOpenAIResponsesRequest(upstreamCtx, account, responsesBody, proxyURL, downstreamHeaders)
 			}
 			if replay != nil {
-				return executePipelineImage(c.Request.Context(), replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
-					return ExecuteRequest(c.Request.Context(), account, body, "", proxyURL, apiKey, deviceCfg, c.Request.Header.Clone(), false)
+				return executePipelineImage(upstreamCtx, replay, gjson.GetBytes(responsesBody, "model").String(), func(body []byte) (*http.Response, error) {
+					return ExecuteRequest(upstreamCtx, account, body, "", proxyURL, apiKey, deviceCfg, downstreamHeaders, false)
 				})
 			}
-			return ExecuteRequest(c.Request.Context(), account, responsesBody, "", proxyURL, apiKey, deviceCfg, c.Request.Header.Clone(), false)
+			return ExecuteRequest(upstreamCtx, account, responsesBody, "", proxyURL, apiKey, deviceCfg, downstreamHeaders, false)
 		})
 		durationMs := int(time.Since(start).Milliseconds())
 		if reqErr != nil {
+			proxyAttempt.release()
 			if apiKeyModelRequestError(reqErr) != nil {
 				h.store.Release(account)
 				sendAPIKeyModelRequestQuotaError(c, reqErr)
@@ -1989,25 +2015,29 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			return
 		}
 
-		if pipeline := pipelineFromContext(c.Request.Context()); pipeline != nil {
+		bodyCtx := upstreamCtx
+		if pipeline := pipelineFromContext(upstreamCtx); pipeline != nil {
 			cookieObserver, _ := resp.Body.(upstreamCookieEventObserver)
 			errorMetadata := upstreamErrorMetadataFromBody(resp.Body)
-			file, err := pipeline.collectResponse(c.Request.Context(), resp.Body)
+			file, err := pipeline.collectResponse(upstreamCtx, resp.Body)
+			proxyAttempt.release()
 			if err != nil {
 				h.store.Release(account)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "image response spool failed; upstream result may be unknown: " + err.Error()}})
 				return
 			}
 			defer removePipelineFile(file)
+			bodyCtx = c.Request.Context()
 			resp.Body = &pipelineResponseReader{File: file, err: pipeline.responseReadError, cookieObserver: cookieObserver, errorMetadata: errorMetadata}
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			errBody, readErr := readUpstreamErrorBody(c.Request.Context(), resp.Body)
+			errBody, readErr := readUpstreamErrorBody(bodyCtx, resp.Body)
 			badRequestDecision := badRequestRetry.decide(c.Request.Context(), resp.StatusCode, errBody, readErr, account, proxyURL,
 				pinnedAccountDispatchForRequest(c) == nil && !c.Writer.Written())
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
+			proxyAttempt.release()
 			if continuousRetryCommitExpired(c, continuousRetryProtocolResponses) {
 				h.store.Release(account)
 				return
@@ -2117,7 +2147,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		if stream {
 			downstreamFlusher, _ := c.Writer.(http.Flusher)
 			streamAttempt = h.newContinuousRetryStreamAttempt(continuousRetryBuffersAttempts(continuousRetryPolicy), c.Writer, downstreamFlusher)
-			usage, imageCount, firstTokenMs, imageLogInfo, wroteImageOutput, readErr = h.streamImagesResponse(c, resp.Body, responseFormat, streamPrefix, requestModel, start, upscalePlan, streamAttempt)
+			usage, imageCount, firstTokenMs, imageLogInfo, wroteImageOutput, readErr = h.streamImagesResponse(bodyCtx, c, resp.Body, responseFormat, streamPrefix, requestModel, start, upscalePlan, streamAttempt)
 			if payload := imageResponseFailedPayload(readErr); len(payload) > 0 {
 				promptPolicyIncidentID = acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, inboundEndpoint, logModel, responseFailedErrorBody(payload), upstreamCyberPolicyAttempt{
 					Transport: "sse", StatusCode: http.StatusBadGateway, AccountID: account.ID(), AttemptIndex: attempt + 1,
@@ -2125,7 +2155,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			}
 		} else {
 			var out []byte
-			out, usage, imageCount, imageLogInfo, readErr = collectImagesResponse(c.Request.Context(), resp.Body, responseFormat, requestModel, urlFor, upscalePlan, continuousRetryBuffersAttempts(continuousRetryPolicy))
+			out, usage, imageCount, imageLogInfo, readErr = collectImagesResponse(bodyCtx, resp.Body, responseFormat, requestModel, urlFor, upscalePlan, continuousRetryBuffersAttempts(continuousRetryPolicy))
 			if payload := imageResponseFailedPayload(readErr); len(payload) > 0 {
 				promptPolicyIncidentID = acceptedPromptPolicyIncidentID(h.logUpstreamCyberPolicy(c, inboundEndpoint, logModel, responseFailedErrorBody(payload), upstreamCyberPolicyAttempt{
 					Transport: "http", StatusCode: http.StatusBadGateway, AccountID: account.ID(), AttemptIndex: attempt + 1,
@@ -2146,6 +2176,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 				logImageNoOutputOutcome(account, inboundEndpoint, requestModel, readErr)
 				accountID := account.ID()
 				resp.Body.Close()
+				proxyAttempt.release()
 				h.store.Release(account)
 				willRetry := c.Request.Context().Err() == nil && shouldRetryImageStreamError(readErr, &generalRetries, maxRetries, ordinaryAttempt, maxImageAttempts, continuousRetryPolicy)
 				preferSameAccount := willRetry && imageErrorPrefersSameAccountRetry(readErr) && !sameAccountEmptyRetried[accountID]
@@ -2209,6 +2240,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 			logImageNoOutputOutcome(account, inboundEndpoint, requestModel, readErr)
 			accountID := account.ID()
 			resp.Body.Close()
+			proxyAttempt.release()
 			h.store.Release(account)
 			// Connected/keepalive comments do not commit model output. A retry is
 			// still transparent until the first partial/completed image event.
@@ -2341,6 +2373,7 @@ func (h *Handler) forwardImagesRequestWithBadRequestRetry(c *gin.Context, inboun
 		h.logUsageForRequest(c, logInput)
 
 		resp.Body.Close()
+		proxyAttempt.release()
 		SyncCodexUsageState(h.store, account, resp)
 		h.store.ClearModelCooldown(account, requestModel)
 		h.store.ReportRequestSuccess(account, time.Duration(logInput.DurationMs)*time.Millisecond)
@@ -3078,7 +3111,7 @@ func collectImagesResponse(ctx context.Context, body io.Reader, responseFormat, 
 }
 
 // streamImagesResponse 将 Images 上游事件转发为下游 SSE，并插入协议保活帧。
-func (h *Handler) streamImagesResponse(c *gin.Context, body io.Reader, responseFormat, streamPrefix, fallbackModel string, start time.Time, upscalePlan imageUpscalePlan, attempts ...*continuousRetryStreamAttempt) (*UsageInfo, int, int, imageUsageLogInfo, bool, error) {
+func (h *Handler) streamImagesResponse(bodyCtx context.Context, c *gin.Context, body io.Reader, responseFormat, streamPrefix, fallbackModel string, start time.Time, upscalePlan imageUpscalePlan, attempts ...*continuousRetryStreamAttempt) (*UsageInfo, int, int, imageUsageLogInfo, bool, error) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -3196,7 +3229,7 @@ func (h *Handler) streamImagesResponse(c *gin.Context, body io.Reader, responseF
 	if err := writeKeepalive(imageStreamConnectedComment); err != nil {
 		return nil, 0, 0, imageUsageLogInfo{}, false, getReadErr()
 	}
-	err := readSSEStreamWithContinuousRetryKeepalive(c.Request.Context(), body, func(event string, data []byte) bool {
+	err := readSSEStreamWithContinuousRetryKeepalive(bodyCtx, body, func(event string, data []byte) bool {
 		if getReadErr() != nil {
 			return false
 		}

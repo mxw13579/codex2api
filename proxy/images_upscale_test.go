@@ -178,7 +178,7 @@ func TestStreamImagesResponseUpscalesCompletedEvent(t *testing.T) {
 	handler := &Handler{}
 	plan := imageUpscalePlan{Scale: "2k", RequestedSize: "2048x2048"}
 
-	_, imageCount, _, imageLogInfo, wroteImageOutput, err := handler.streamImagesResponse(c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2-2k", time.Now(), plan)
+	_, imageCount, _, imageLogInfo, wroteImageOutput, err := handler.streamImagesResponse(c.Request.Context(), c, strings.NewReader(upstream), "b64_json", "image_generation", "gpt-image-2-2k", time.Now(), plan)
 	if err != nil {
 		t.Fatalf("streamImagesResponse returned error: %v", err)
 	}

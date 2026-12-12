@@ -86,17 +86,25 @@ func (h *Handler) CodexAlphaSearchHandler(c *gin.Context) {
 		return
 	}
 	defer h.store.Release(account)
+	var proxyAttempt multiProxyAttempt
+	defer proxyAttempt.release()
+	proxyURL, available := proxyAttempt.acquire(h, c, account, multiProxyRoute{})
+	if !available {
+		writeMultiProxyUnavailable(c, continuousRetryProtocolResponses, nil)
+		return
+	}
 
 	apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 	resp, err := ForwardCodexAlphaSearch(
-		c.Request.Context(),
+		proxyAttempt.withLease(c.Request.Context()),
 		account,
-		h.store.ResolveProxyForAccount(account),
+		proxyURL,
 		rawBody,
 		c.Request.Header,
 		h.deviceCfg,
 		apiKey,
 	)
+	proxyAttempt.release()
 	if err != nil {
 		// 版本不可用在出站前就已拦下，是本地配置问题，不能报成上游 502。
 		var identityErr *Error
