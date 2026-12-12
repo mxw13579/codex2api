@@ -1888,6 +1888,7 @@ type accountResponse struct {
 	BaseConcurrencyEffective      int64                       `json:"base_concurrency_effective"`
 	ConcurrencyCap                int64                       `json:"dynamic_concurrency_limit"`
 	MultiProxy                    *auth.MultiProxyConfig      `json:"multi_proxy,omitempty"`
+	EgressRuntime                 *auth.EgressRuntime         `json:"egress_runtime,omitempty"`
 	ProxyURL                      string                      `json:"proxy_url"`
 	CreatedAt                     string                      `json:"created_at"`
 	UpdatedAt                     string                      `json:"updated_at"`
@@ -2240,6 +2241,10 @@ func (h *Handler) GetAccount(c *gin.Context) {
 	}
 	runtimeAccount := h.store.FindByID(id)
 	resp := h.buildAccountResponse(row, runtimeAccount, requestCounts[id], usage5h[id], usage7d[id], true)
+	if supportsMultiProxy(row) {
+		runtime := h.store.AccountEgressRuntime(ctx, row)
+		resp.EgressRuntime = &runtime
+	}
 	if runtimeAccount == nil && resp.MultiProxy != nil && resp.MultiProxy.Enabled {
 		if err := h.fillMultiProxyCapacity(ctx, &resp); err != nil {
 			writeInternalError(c, err)
@@ -2775,7 +2780,9 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 	// 仅单账号请求接受 multi_proxy。批量更新共用的结构体仍由严格解码器拒绝该字段。
 	var req struct {
 		updateAccountSchedulerReq
-		MultiProxy json.RawMessage `json:"multi_proxy"`
+		MultiProxy       json.RawMessage `json:"multi_proxy"`
+		DrainingIDs      json.RawMessage `json:"draining_ids"`
+		ExpectedRevision json.RawMessage `json:"expected_revision"`
 	}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
@@ -2797,7 +2804,18 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
-	if multiProxy != nil {
+	var egressRow *database.AccountRow
+	var expected []string
+	if len(req.ExpectedRevision) != 0 {
+		var revision string
+		if json.Unmarshal(req.ExpectedRevision, &revision) != nil || revision == "" {
+			writeError(c, http.StatusBadRequest, "expected_revision 必须是非空字符串")
+			return
+		}
+		expected = []string{revision}
+	}
+	guarded := len(expected) > 0
+	if multiProxy != nil || len(req.DrainingIDs) != 0 || guarded {
 		row, err := h.db.GetAccountByID(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusNotFound, "账号不存在")
@@ -2811,15 +2829,30 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 			writeError(c, http.StatusBadRequest, "仅原生 Codex 账号支持 multi_proxy")
 			return
 		}
-		if multiProxy.config.Enabled {
+		egressRow = row
+		if len(expected) > 0 && expected[0] != row.EgressRevision() {
+			writeError(c, http.StatusConflict, database.ErrEgressConflict.Error())
+			return
+		}
+		// 旧表单也基于刚读取的配置继承排空状态，事务内校验以免覆盖并发更新。
+		if !guarded {
+			expected = []string{row.EgressRevision()}
+		}
+		if multiProxy != nil && multiProxy.config.Enabled {
 			// 表单可能同时回传空代理和自动汇总值，保留关闭后要恢复的手动设置。
 			update.ProxyURL = database.OptionalString{}
 			update.BaseConcurrencyOverride = database.OptionalNullInt64{}
 		}
-		if update.CredentialUpdates == nil {
-			update.CredentialUpdates = make(map[string]interface{})
+		if multiProxy != nil || len(req.DrainingIDs) > 0 {
+			multiProxy, ok = prepareProxyDrains(c, row, multiProxy, req.DrainingIDs)
+			if !ok {
+				return
+			}
+			if update.CredentialUpdates == nil {
+				update.CredentialUpdates = make(map[string]interface{})
+			}
+			update.CredentialUpdates[auth.MultiProxyCredentialKey] = multiProxy.credential
 		}
-		update.CredentialUpdates[auth.MultiProxyCredentialKey] = multiProxy.credential
 	}
 	if update.AllowedAPIKeyIDs.Set {
 		missingAPIKeyIDs, err := h.findMissingAPIKeyIDs(ctx, update.AllowedAPIKeyIDs.Values)
@@ -2953,7 +2986,30 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		}
 	}
 
-	if err := h.db.UpdateAccountSchedulerMetadata(ctx, id, update.ScoreBiasOverride, update.BaseConcurrencyOverride, update.SkipWarmTier, update.AllowedAPIKeyIDs, database.OptionalStringSlice{Set: update.Tags.Set, Values: update.Tags.Values}, update.GroupIDs, update.ProxyURL, update.CredentialUpdates); err != nil {
+	save := func() error {
+		return h.db.UpdateAccountSchedulerMetadata(ctx, id, update.ScoreBiasOverride, update.BaseConcurrencyOverride, update.SkipWarmTier, update.AllowedAPIKeyIDs, database.OptionalStringSlice{Set: update.Tags.Set, Values: update.Tags.Values}, update.GroupIDs, update.ProxyURL, update.CredentialUpdates, expected...)
+	}
+	if egressRow != nil && h.store != nil {
+		next := auth.ParseMultiProxyConfig(egressRow.GetCredential(auth.MultiProxyCredentialKey))
+		if multiProxy != nil {
+			next = multiProxy.config
+		}
+		target := strings.TrimSpace(egressRow.ProxyURL)
+		if update.ProxyURL.Set {
+			target = strings.TrimSpace(update.ProxyURL.Value)
+		}
+		err = h.store.CommitAccountEgress(ctx, egressRow, next, target, guarded, save)
+		update.ProxyURL = database.OptionalString{}
+	} else if guarded {
+		err = database.ErrEgressConflict
+	} else {
+		err = save()
+	}
+	if err != nil {
+		if errors.Is(err, database.ErrEgressConflict) {
+			writeError(c, http.StatusConflict, err.Error())
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(c, http.StatusNotFound, "账号不存在")
 			return
@@ -2962,9 +3018,6 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 	h.applyAccountSchedulerRuntimeUpdate(id, update)
-	if multiProxy != nil && h.store != nil {
-		h.store.ApplyAccountMultiProxy(id, multiProxy.config)
-	}
 
 	writeMessage(c, http.StatusOK, "账号调度配置已更新")
 }

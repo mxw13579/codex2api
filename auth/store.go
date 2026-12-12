@@ -183,6 +183,8 @@ type Account struct {
 	PlanType             string
 	ProxyURL             string
 	multiProxyEnabled    atomic.Bool
+	egressSwitching      atomic.Bool
+	singleProxyWorkers   atomic.Int64
 	multiProxy           *multiProxyState
 	CustomHeaders        map[string]string
 	UpstreamType         string
@@ -3477,7 +3479,21 @@ func (a *Account) GetBaseConcurrencyOverride() (int64, bool) {
 func (a *Account) GetBaseConcurrencyEffective() int64 {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.BaseConcurrencyEffective
+	return a.newRequestCapacityLocked()
+}
+
+// Keep the scheduler's overall admission budget for continuations. The panel
+// budgets new traffic only against routes that can accept fresh sessions.
+func (a *Account) newRequestCapacityLocked() int64 {
+	capacity := a.BaseConcurrencyEffective
+	if a.multiProxy != nil && len(a.multiProxy.config.DrainingIDs) > 0 {
+		for _, route := range a.multiProxy.routes {
+			if route.draining {
+				capacity -= route.Concurrency
+			}
+		}
+	}
+	return max(0, capacity)
 }
 
 func (a *Account) setAllowedAPIKeyIDsLocked(values []int64) {
@@ -3779,7 +3795,7 @@ func (a *Account) GetSchedulerDebugSnapshot(baseLimit int64) SchedulerDebugSnaps
 		ScoreBiasOverride:        cloneInt64Ptr(a.ScoreBiasOverride),
 		ScoreBiasEffective:       a.ScoreBiasEffective,
 		BaseConcurrencyOverride:  cloneInt64Ptr(a.BaseConcurrencyOverride),
-		BaseConcurrencyEffective: a.BaseConcurrencyEffective,
+		BaseConcurrencyEffective: a.newRequestCapacityLocked(),
 		DynamicConcurrencyLimit:  a.DynamicConcurrencyLimit,
 		Breakdown:                breakdown,
 		LastUnauthorizedAt:       a.LastUnauthorizedAt,
@@ -4030,6 +4046,8 @@ func (a *Account) GetLastUsedAt() time.Time {
 
 // Store 多账号管理器（数据库 + Token 缓存）
 type Store struct {
+	egressConfigMu                     sync.RWMutex // serialize scheduler writes against outbox / reconciliation snapshots
+	egressBindings                     func(int64) []string
 	retireConnections                  func(int64, ...string) // 在启动前注册，账号退出调度或换代理后调用
 	proxyAuditLabels                   map[string]ProxyAuditLabel
 	mu                                 sync.RWMutex
@@ -5825,7 +5843,7 @@ func (s *Store) ResolveUsableProxyForAccount(acc *Account) (string, bool) {
 
 func (s *Store) withUsableEgressFilter(filter AccountFilter) AccountFilter {
 	return func(acc *Account) bool {
-		if !s.accountHasUsableEgress(acc) {
+		if !s.accountHasUsableEgress(acc) || !acc.hasFreshEgressCapacity() {
 			return false
 		}
 		if filter != nil && !filter(acc) {
@@ -5963,11 +5981,19 @@ func (s *Store) RemoveProxyURLs(proxyURLs []string) {
 	s.refreshMultiProxyAccounts()
 	s.proxyPoolReloadMu.Unlock()
 
+	// Do not call FindByID under sessionMu: a guarded switch holds the
+	// account lock while checking session bindings.
+	multi := make(map[int64]bool)
+	for _, account := range s.accountSnapshotAccounts() {
+		if account.MultiProxyEnabled() {
+			multi[account.DBID] = true
+		}
+	}
 	s.sessionMu.Lock()
 	for key, binding := range s.sessionBindings {
 		// Strict continuations need the original route even while it is
 		// unavailable. Fresh requests discard invalid bindings at selection.
-		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove && !s.FindByID(binding.accountID).MultiProxyEnabled() {
+		if _, remove := removeSet[strings.TrimSpace(binding.proxyURL)]; remove && !multi[binding.accountID] {
 			delete(s.sessionBindings, key)
 		}
 	}
@@ -6810,6 +6836,8 @@ func (s *Store) ReconcileDispatchState(ctx context.Context) (bool, error) {
 }
 
 func (s *Store) reconcileDispatchState(ctx context.Context) (bool, error) {
+	s.egressConfigMu.RLock()
+	defer s.egressConfigMu.RUnlock()
 	now := time.Now()
 	if last := s.dispatchReconciledAt.Load(); last > 0 && now.Sub(time.Unix(0, last)) < dispatchStateReconcileInterval {
 		return false, nil
@@ -7373,7 +7401,7 @@ func accountOccupiedRequests(acc *Account) int64 {
 }
 
 func accountDispatchBlocked(acc *Account) bool {
-	return acc == nil || atomic.LoadInt32(&acc.Disabled) != 0 || (atomic.LoadInt32(&acc.DispatchPaused) != 0 || atomic.LoadInt32(&acc.IntelligencePaused) != 0)
+	return acc == nil || acc.egressSwitching.Load() || atomic.LoadInt32(&acc.Disabled) != 0 || (atomic.LoadInt32(&acc.DispatchPaused) != 0 || atomic.LoadInt32(&acc.IntelligencePaused) != 0)
 }
 
 func reserveOccupiedAccountSlot(acc *Account, limit int64) bool {
@@ -8435,9 +8463,11 @@ func (s *Store) takeByIDModeWithCapacity(id int64, apiKeyID int64, exclude map[i
 	if !s.accountAllowedForAPIKey(target, apiKeyID) {
 		return nil, false
 	}
-	filter = s.withUsableEgressFilter(filter)
-	if filter != nil && !filter(target) {
+	if !s.accountHasUsableEgress(target) || (filter != nil && !filter(target)) {
 		return nil, false
+	}
+	if !continuation && !target.hasFreshEgressCapacity() {
+		return nil, true
 	}
 
 	maxConcurrency := s.maxConcurrency.Load()
@@ -8689,8 +8719,7 @@ func (s *Store) hasContinuationCandidateWithDispatch(key string, apiKeyID int64,
 	if acc.MultiProxyEnabled() && !s.affinityProxyStillValid(accountID, binding.proxyURL) {
 		return false
 	}
-	filter = s.withUsableEgressFilter(filter)
-	if filter != nil && !filter(acc) {
+	if !s.accountHasUsableEgress(acc) || (filter != nil && !filter(acc)) {
 		return false
 	}
 

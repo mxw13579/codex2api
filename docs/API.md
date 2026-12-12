@@ -871,6 +871,36 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 更新账号调度配置。
 
+**原生 Codex 账号的出口切换**
+
+`GET /api/admin/accounts/:id` 的 `egress_runtime` 包含出口配置版本 `revision`、退出中的 `draining_ids`、当前可移除的 `removable_ids`、切换条件 `can_switch` 和固定线路仍有绑定的标记 `fixed_pinned`。客户端应把版本视为不透明字符串。缺少运行状态时，自动接管应等待服务端升级。
+
+例如从双出口收缩到代理 101，先让 102 退出。`expected_revision` 和 `draining_ids` 位于请求顶层。
+
+```json
+{
+  "expected_revision": "<本次详情返回的 revision>",
+  "draining_ids": [102]
+}
+```
+
+退出中的线路只允许指定原出口的严格续接。`base_concurrency_effective` 反映可接新请求的基础并发。再次读取详情，等到 `removable_ids` 包含 102 后，用最新版本提交保留的配置。
+
+```json
+{
+  "expected_revision": "<最新 revision>",
+  "draining_ids": [],
+  "multi_proxy": {
+    "enabled": true,
+    "proxies": [{"proxy_id": 101, "concurrency": 4}]
+  }
+}
+```
+
+单条托管线路也使用 `multi_proxy.enabled=true`。若要撤销尚未完成的退出，单独提交当前版本及 `draining_ids: []`。省略该数组会保留仍在配置中的退出线路。带版本的写入遇到版本变化、仍有占用或绑定冲突会返回 409，调用方应重新读取并计算目标。写入结果不明时先读回确认。
+
+普通请求及 WebSocket 连接的占用由当前服务进程核对。共享 Redis 能补充会话亲和及 Live 记录。同一账号由多个实例同时服务时，需在实例间协调排空。
+
 **请求:**
 
 ```json

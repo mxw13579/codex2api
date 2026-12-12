@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -17,6 +18,34 @@ func newProxyTestDB(t *testing.T) *DB {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	return db
+}
+
+func TestEgressRevisionConcurrentSchedulerUpdates(t *testing.T) {
+	db := newProxyTestDB(t)
+	ctx := t.Context()
+	id, err := db.InsertATAccount(ctx, "fixture", "synthetic", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.GetAccountByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := row.EgressRevision()
+	results := make(chan error, 2)
+	for i := range 2 {
+		go func() {
+			proxy := OptionalString{Set: true, Value: fmt.Sprintf("http://fixture-%d.invalid:8080", i)}
+			results <- db.UpdateAccountSchedulerMetadata(ctx, id, OptionalNullInt64{}, OptionalNullInt64{}, OptionalBool{}, OptionalInt64Slice{}, OptionalStringSlice{}, OptionalInt64Slice{}, proxy, nil, revision)
+		}()
+	}
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrEgressConflict) {
+		t.Fatalf("expected one commit and one conflict, got %v, %v", first, second)
+	}
 }
 
 func findProxyRow(t *testing.T, db *DB, id int64) *ProxyRow {

@@ -345,6 +345,33 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 	}
 }
 
+// ReloadTokenAccount preserves leases and reservations during reimport. An
+// explicit reauthorization also clears the old local authorization failure
+// when the persisted account has already recovered, even for the same token.
+func (s *Store) ReloadTokenAccount(ctx context.Context, id int64) error {
+	if err := s.reloadDispatchAccountByID(ctx, id); err != nil {
+		return err
+	}
+	a := s.FindByID(id)
+	if a == nil {
+		return fmt.Errorf("账号 %d 缺少可用凭据", id)
+	}
+	a.mu.Lock()
+	recovered := a.Status == StatusReady && a.HealthTier == HealthTierBanned
+	if recovered {
+		a.HealthTier = HealthTierWarm
+		a.PermanentRefreshFailures = 0
+		a.FailureStreak = 0
+		a.LastFailureKind = ""
+		a.recomputeSchedulerLocked(s.maxConcurrency.Load())
+	}
+	a.mu.Unlock()
+	if recovered {
+		s.fastSchedulerUpdate(a)
+	}
+	return nil
+}
+
 func (s *Store) reloadDispatchAccountByID(ctx context.Context, accountID int64) error {
 	return s.reloadDispatchAccountsByIDs(ctx, []int64{accountID})
 }
@@ -369,6 +396,8 @@ func (s *Store) reloadDispatchAccountsByIDs(ctx context.Context, accountIDs []in
 		return nil
 	}
 
+	s.egressConfigMu.RLock()
+	defer s.egressConfigMu.RUnlock()
 	var pauseErr error
 	ctx, pauseErr = s.withIntelligencePauses(ctx)
 	if pauseErr != nil {
@@ -498,8 +527,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 	dst.PlanType = src.PlanType
 	dst.AntigravityPlanKey = src.AntigravityPlanKey
 	proxyChanged := dst.setProxyURLLocked(src.ProxyURL)
-	modeChanged := dst.MultiProxyEnabled() != src.MultiProxyEnabled()
-	_, removed := s.setMultiProxyLocked(dst, src.multiProxyConfigLocked())
+	_, removed, retireAll := s.setMultiProxyLocked(dst, src.multiProxyConfigLocked())
 	dst.CustomHeaders = cloneStringMap(src.CustomHeaders)
 	dst.UpstreamType = src.UpstreamType
 	dst.BaseURL = src.BaseURL
@@ -622,7 +650,7 @@ func (s *Store) applyPersistentAccountSnapshot(dst, src *Account, enabled bool) 
 		paused = 1
 	}
 	dispatchChanged := atomic.SwapInt32(&dst.DispatchPaused, paused) != paused
-	if proxyChanged || modeChanged || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
+	if proxyChanged || retireAll || (qualityChanged && qualityPaused != 0) || (dispatchChanged && paused != 0) {
 		s.retireAccountConnections(dst.DBID)
 	} else if len(removed) > 0 {
 		s.retireAccountConnections(dst.DBID, removed...)

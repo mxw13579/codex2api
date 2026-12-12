@@ -561,8 +561,7 @@ func (h *Handler) reloadTokenAccount(ctx context.Context, id int64, source strin
 	if h == nil || h.store == nil {
 		return nil
 	}
-	h.store.RemoveAccount(id)
-	if err := h.store.LoadAccountByID(ctx, id); err != nil {
+	if err := h.store.ReloadTokenAccount(ctx, id); err != nil {
 		log.Printf("更新账号 %d 后重新加载运行时失败: %v", id, err)
 		return err
 	}
