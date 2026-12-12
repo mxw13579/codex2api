@@ -270,6 +270,8 @@ function ThresholdInput({
 }
 
 export function PromptSidecarConsole({
+  templateBlockEnabled,
+  onTemplateBlockChange,
   sidecarConfig,
   onUpdateSidecar,
   onSave,
@@ -277,6 +279,8 @@ export function PromptSidecarConsole({
   hasUnsavedError,
   showToast,
 }: {
+  templateBlockEnabled: boolean
+  onTemplateBlockChange: (enabled: boolean) => void
   sidecarConfig: SidecarEditorConfig
   onUpdateSidecar: (patch: Partial<SidecarEditorConfig>) => void
   onSave: () => void
@@ -425,6 +429,25 @@ export function PromptSidecarConsole({
 
   return (
     <div className="space-y-5">
+      <Card>
+        <CardContent className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-base font-semibold">{t('promptFilter.templateBlockEnabled')}</div>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.help.templateBlockEnabled')}</p>
+            <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              <span>{t('promptFilter.sidecarConsole.templateChecks')} <strong className="font-mono text-foreground">{metrics?.template_checks ?? '-'}</strong></span>
+              <span>{t('promptFilter.sidecarConsole.templateBlocks')} <strong className="font-mono text-foreground">{metrics?.template_blocks ?? '-'}</strong></span>
+            </div>
+          </div>
+          <Switch
+            aria-label={t('promptFilter.templateBlockEnabled')}
+            checked={templateBlockEnabled}
+            onCheckedChange={onTemplateBlockChange}
+            disabled={saving || hasUnsavedError}
+          />
+        </CardContent>
+      </Card>
+
       {/* Section 1: Dual-Layer Live Resource & Throughput Monitor */}
       <Card>
         <CardContent className="space-y-4">
@@ -663,7 +686,11 @@ export function PromptSidecarConsole({
                 <div className="text-sm font-medium">{t('promptFilter.extensions.sidecar.enabled')}</div>
                 <div className="mt-0.5 text-xs text-muted-foreground">{t('promptFilter.extensions.sidecar.enabledHint')}</div>
               </div>
-              <Switch checked={sidecarConfig.enabled} onCheckedChange={(v) => onUpdateSidecar({ enabled: v })} />
+              <Switch
+                aria-label={t('promptFilter.extensions.sidecar.enabled')}
+                checked={sidecarConfig.enabled}
+                onCheckedChange={(v) => onUpdateSidecar({ enabled: v })}
+              />
             </div>
 
             <div className="space-y-1.5 rounded-lg border p-3">

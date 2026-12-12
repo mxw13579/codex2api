@@ -2733,6 +2733,8 @@ export interface SidecarTierMetrics {
 
 export interface SidecarMetricsPayload {
   total_requests: number
+  template_checks?: number
+  template_blocks?: number
   cache_hits: number
   l0_blocks: number
   l0_allows: number

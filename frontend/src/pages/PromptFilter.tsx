@@ -641,10 +641,12 @@ export default function PromptFilter() {
   const [saving, setSaving] = useState(false)
   const [requestRefresh, setRequestRefresh] = useState(0)
   const [settingsSaveRevision, setSettingsSaveRevision] = useState(0)
-  const advancedConfigError = useMemo(
-    () => parseAdvancedConfigDocument(form.prompt_filter_advanced_config).error,
+  const advancedDocument = useMemo(
+    () => parseAdvancedConfigDocument(form.prompt_filter_advanced_config),
     [form.prompt_filter_advanced_config],
   )
+  const advancedConfigError = advancedDocument.error
+  const templateBlockEnabled = advancedDocument.value?.template_block_enabled === true
   const [testing, setTesting] = useState(false)
   const [testText, setTestText] = useState('')
   const [testEndpoint, setTestEndpoint] = useState('/v1/responses')
@@ -701,6 +703,14 @@ export default function PromptFilter() {
     { label: '/v1/messages', value: '/v1/messages' },
     { label: '/v1/images/generations', value: '/v1/images/generations' },
   ]
+
+  const applyAdvancedPatches = (patches: readonly AdvancedConfigPatch[]) => {
+    setForm((current) => {
+      const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, patches)
+      if (!patched.ok) return current
+      return { ...current, prompt_filter_advanced_config: patched.serialized }
+    })
+  }
 
   const saveSettings = async (partial?: Partial<SystemSettings>) => {
     if (advancedConfigError) {
@@ -847,6 +857,7 @@ export default function PromptFilter() {
             testResult={testResult}
             runTest={runTest}
             advancedConfigError={advancedConfigError}
+            templateBlockEnabled={templateBlockEnabled}
             settingsSaveRevision={settingsSaveRevision}
             onSettingsChanged={(settings) => {
               setForm(normalizePromptFilterForm(settings))
@@ -860,17 +871,11 @@ export default function PromptFilter() {
 
         {activeView === 'sidecar' ? (
           <PromptSidecarConsole
-            sidecarConfig={parseAdvancedProtection(parseAdvancedConfigDocument(form.prompt_filter_advanced_config).value ?? {}).sidecar}
+            templateBlockEnabled={templateBlockEnabled}
+            onTemplateBlockChange={(value) => applyAdvancedPatches([{ path: ['template_block_enabled'], value }])}
+            sidecarConfig={parseAdvancedProtection(advancedDocument.value ?? {}).sidecar}
             onUpdateSidecar={(patch) => {
-              setForm((current) => {
-                const patches = Object.entries(patch).map(([key, value]) => ({
-                  path: ['sidecar', key],
-                  value,
-                }))
-                const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, patches)
-                if (!patched.ok) return current
-                return { ...current, prompt_filter_advanced_config: patched.serialized }
-              })
+              applyAdvancedPatches(Object.entries(patch).map(([key, value]) => ({ path: ['sidecar', key], value })))
             }}
             onSave={() => void saveSettings()}
             saving={saving}
@@ -3124,6 +3129,7 @@ function OverviewView({
   testResult,
   runTest,
   advancedConfigError,
+  templateBlockEnabled,
   settingsSaveRevision,
   onSettingsChanged,
   onSave,
@@ -3148,6 +3154,7 @@ function OverviewView({
   testResult: PromptFilterTestResponse | null
   runTest: () => void
   advancedConfigError: string | null
+  templateBlockEnabled: boolean
   settingsSaveRevision: number
   onSettingsChanged: (settings: SystemSettings) => void
   onSave: () => void
@@ -3218,6 +3225,7 @@ function OverviewView({
     advancedProtection.normalization.enabled ? t('promptFilter.enabledFeatures.normalization') : null,
     advancedProtection.context_discount.enabled ? t('promptFilter.enabledFeatures.contextDiscount') : null,
     advancedProtection.risk.enabled ? t('promptFilter.enabledFeatures.risk') : null,
+    templateBlockEnabled ? t('promptFilter.templateBlockEnabled') : null,
     advancedProtection.sidecar.enabled ? t('promptFilter.enabledFeatures.sidecar') : null,
     advancedProtection.session.enabled ? t('promptFilter.enabledFeatures.session') : null,
     advancedProtection.attachment.enabled ? t('promptFilter.enabledFeatures.attachment') : null,
