@@ -295,6 +295,7 @@ func (h *Handler) buildAccountResponse(
 		CustomHeaders:                customHeaders,
 		UpstreamRequestIDHeader:      row.GetCredential(auth.UpstreamRequestIDHeaderCredentialKey),
 		ProxyURL:                     row.ProxyURL,
+		MultiProxy:                   accountMultiProxy(row),
 		Enabled:                      row.Enabled,
 		Locked:                       row.Locked,
 		AllowedAPIKeyIDs:             allowedAPIKeyIDs,

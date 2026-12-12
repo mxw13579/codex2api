@@ -37,8 +37,9 @@ type tokenCredentialSeed struct {
 	codex5HUsageUpdatedAt string
 	codexUsageUpdatedAt   string
 	customHeaders         map[string]string
-	// 新建时绑定，重新导入或轮换凭证时保留已有账号的时区。
-	newAccountTimezone string
+	// 仅新建账号时绑定。重新导入或轮换凭证时保留已有账号的设置。
+	newAccountTimezone   string
+	newAccountMultiProxy *multiProxySetting
 }
 
 func normalizeTokenCredentialSeed(seed tokenCredentialSeed) tokenCredentialSeed {
@@ -307,6 +308,9 @@ func (h *Handler) defaultCodexFingerprintModeForNewAccount() string {
 // 避免重新导入时覆盖用户在账号上手动调整过的档位。
 func (h *Handler) newCodexAccountCredentials(seed tokenCredentialSeed) map[string]interface{} {
 	credentials := tokenCredentialMap(seed)
+	if seed.newAccountMultiProxy != nil {
+		credentials[auth.MultiProxyCredentialKey] = seed.newAccountMultiProxy.credential
+	}
 	if tz := strings.TrimSpace(seed.newAccountTimezone); tz != "" {
 		credentials[auth.AccountTimezoneCredentialKey] = tz
 	}
@@ -320,6 +324,9 @@ func (h *Handler) newCodexAccountCredentials(seed tokenCredentialSeed) map[strin
 // newCodexAccountCredentials 落库内容保持一致（默认档位无需重载即生效）。
 func (h *Handler) newCodexAccountFromSeed(id int64, proxyURL string, seed tokenCredentialSeed) *auth.Account {
 	account := accountFromCredentialSeed(id, proxyURL, seed)
+	if seed.newAccountMultiProxy != nil {
+		account.SetMultiProxyConfig(seed.newAccountMultiProxy.config)
+	}
 	account.Timezone = strings.TrimSpace(seed.newAccountTimezone)
 	account.CodexFingerprintMode = h.defaultCodexFingerprintModeForNewAccount()
 	return account

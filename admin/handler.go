@@ -1886,6 +1886,7 @@ type accountResponse struct {
 	BaseConcurrencyOverride       *int64                      `json:"base_concurrency_override"`
 	BaseConcurrencyEffective      int64                       `json:"base_concurrency_effective"`
 	ConcurrencyCap                int64                       `json:"dynamic_concurrency_limit"`
+	MultiProxy                    *auth.MultiProxyConfig      `json:"multi_proxy,omitempty"`
 	ProxyURL                      string                      `json:"proxy_url"`
 	CreatedAt                     string                      `json:"created_at"`
 	UpdatedAt                     string                      `json:"updated_at"`
@@ -2116,16 +2117,25 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 		usage5h, usage7d = h.getAccountUsageWindows(ctx)
 	}
 
-	accounts := make([]accountResponse, 0, len(rows))
-	for _, row := range rows {
-		accounts = append(accounts, h.buildAccountResponse(
+	accounts := make([]accountResponse, len(rows))
+	var unloadedMultiProxy []*accountResponse
+	for i, row := range rows {
+		runtimeAccount := accountMap[row.ID]
+		accounts[i] = h.buildAccountResponse(
 			row,
-			accountMap[row.ID],
+			runtimeAccount,
 			reqCounts[row.ID],
 			usage5h[row.ID],
 			usage7d[row.ID],
 			view != "page",
-		))
+		)
+		if runtimeAccount == nil && accounts[i].MultiProxy != nil && accounts[i].MultiProxy.Enabled {
+			unloadedMultiProxy = append(unloadedMultiProxy, &accounts[i])
+		}
+	}
+	if err := h.fillMultiProxyCapacity(ctx, unloadedMultiProxy...); err != nil {
+		writeInternalError(c, err)
+		return
 	}
 
 	if view != "page" {
@@ -2229,6 +2239,12 @@ func (h *Handler) GetAccount(c *gin.Context) {
 	}
 	runtimeAccount := h.store.FindByID(id)
 	resp := h.buildAccountResponse(row, runtimeAccount, requestCounts[id], usage5h[id], usage7d[id], true)
+	if runtimeAccount == nil && resp.MultiProxy != nil && resp.MultiProxy.Enabled {
+		if err := h.fillMultiProxyCapacity(ctx, &resp); err != nil {
+			writeInternalError(c, err)
+			return
+		}
+	}
 	if runtimeAccount != nil {
 		if resetAt := runtimeAccount.GetReset5hAt(); !resetAt.IsZero() {
 			if billed, billedErr := h.db.GetAccountBilledSince(ctx, id, resetAt.Add(-5*time.Hour)); billedErr == nil {
@@ -2268,6 +2284,8 @@ type accountLiteResponse struct {
 	ClaudeAPI          bool   `json:"claude_api"`
 	AgentIdentity      bool   `json:"agent_identity"`
 	GrokAuthKind       string `json:"grok_auth_kind,omitempty"`
+
+	MultiProxy *auth.MultiProxyConfig `json:"multi_proxy,omitempty"`
 }
 
 func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
@@ -2318,6 +2336,7 @@ func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
 			Status:             status,
 			Enabled:            row.Enabled,
 			ProxyURL:           row.ProxyURL,
+			MultiProxy:         accountMultiProxy(row),
 			ATOnly:             !isOpenAIResponsesAccount && !isGrokAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 			OpenAIResponsesAPI: isOpenAIResponsesAccount,
 			GrokAPI:            isGrokAccount,
@@ -2752,7 +2771,11 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 
-	var req updateAccountSchedulerReq
+	// 仅单账号请求接受 multi_proxy。批量更新共用的结构体仍由严格解码器拒绝该字段。
+	var req struct {
+		updateAccountSchedulerReq
+		MultiProxy json.RawMessage `json:"multi_proxy"`
+	}
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
@@ -2760,15 +2783,43 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 
-	update, err := parseAccountSchedulerUpdate(req)
+	update, err := parseAccountSchedulerUpdate(req.updateAccountSchedulerReq)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
+	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
 
+	if multiProxy != nil {
+		row, err := h.db.GetAccountByID(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(c, http.StatusNotFound, "账号不存在")
+			return
+		}
+		if err != nil {
+			writeError(c, http.StatusInternalServerError, "查询账号失败")
+			return
+		}
+		if !supportsMultiProxy(row) {
+			writeError(c, http.StatusBadRequest, "仅原生 Codex 账号支持 multi_proxy")
+			return
+		}
+		if multiProxy.config.Enabled {
+			// 表单可能同时回传空代理和自动汇总值，保留关闭后要恢复的手动设置。
+			update.ProxyURL = database.OptionalString{}
+			update.BaseConcurrencyOverride = database.OptionalNullInt64{}
+		}
+		if update.CredentialUpdates == nil {
+			update.CredentialUpdates = make(map[string]interface{})
+		}
+		update.CredentialUpdates[auth.MultiProxyCredentialKey] = multiProxy.credential
+	}
 	if update.AllowedAPIKeyIDs.Set {
 		missingAPIKeyIDs, err := h.findMissingAPIKeyIDs(ctx, update.AllowedAPIKeyIDs.Values)
 		if err != nil {
@@ -2910,6 +2961,9 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		return
 	}
 	h.applyAccountSchedulerRuntimeUpdate(id, update)
+	if multiProxy != nil && h.store != nil {
+		h.store.ApplyAccountMultiProxy(id, multiProxy.config)
+	}
 
 	writeMessage(c, http.StatusOK, "账号调度配置已更新")
 }
@@ -3671,6 +3725,7 @@ type addAccountReq struct {
 	RefreshToken   string            `json:"refresh_token"`
 	SessionToken   string            `json:"session_token"`
 	ProxyURL       string            `json:"proxy_url"`
+	MultiProxy     json.RawMessage   `json:"multi_proxy"`
 	Timezone       string            `json:"timezone"`
 	CustomHeaders  map[string]string `json:"custom_headers"`
 	AllowDuplicate bool              `json:"allow_duplicate"`
@@ -3805,9 +3860,18 @@ func (h *Handler) AddAccount(c *gin.Context) {
 		return
 	}
 
+	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
+	if !ok {
+		return
+	}
 	var seeds []tokenCredentialSeed
 	for i := 0; i < total; i++ {
-		seed := tokenCredentialSeed{allowDuplicate: req.AllowDuplicate, customHeaders: customHeaders, newAccountTimezone: req.Timezone}
+		seed := tokenCredentialSeed{
+			allowDuplicate:       req.AllowDuplicate,
+			customHeaders:        customHeaders,
+			newAccountTimezone:   req.Timezone,
+			newAccountMultiProxy: multiProxy,
+		}
 		if len(refreshTokens) > 0 {
 			seed.refreshToken = refreshTokens[i]
 		}
@@ -4020,6 +4084,7 @@ type addATAccountReq struct {
 	Name           string            `json:"name"`
 	AccessToken    string            `json:"access_token"`
 	ProxyURL       string            `json:"proxy_url"`
+	MultiProxy     json.RawMessage   `json:"multi_proxy"`
 	Timezone       string            `json:"timezone"`
 	CustomHeaders  map[string]string `json:"custom_headers"`
 	AllowDuplicate bool              `json:"allow_duplicate"`
@@ -4096,8 +4161,12 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 		return
 	}
 
+	multiProxy, ok := h.prepareMultiProxy(c, req.MultiProxy)
+	if !ok {
+		return
+	}
 	if strings.EqualFold(c.Query("stream"), "true") {
-		h.streamAddATAccounts(c, req, tokens, groupIDs)
+		h.streamAddATAccounts(c, req, tokens, groupIDs, multiProxy)
 		return
 	}
 
@@ -4135,12 +4204,7 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 			name = fmt.Sprintf("%s-%d", req.Name, i+1)
 		}
 
-		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{
-			accessToken:        at,
-			newAccountTimezone: req.Timezone,
-			allowDuplicate:     req.AllowDuplicate,
-			customHeaders:      customHeaders,
-		})
+		seed := req.credentialSeed(at, multiProxy)
 		// codex_at 不走 OAuth 身份去重：whoami 补出来的 email+工作区会撞上同工作区的
 		// OAuth 账号，把 PAT 合并进去等于用 PAT 覆盖它的 access_token。PAT 始终按 token 路由键去重。
 		if seed.accessTokenType != accessTokenTypeCodexAT && seed.email != "" && effectiveWorkspaceIDFromSeed(seed) != "" {
@@ -4228,8 +4292,18 @@ func (h *Handler) AddATAccount(c *gin.Context) {
 	})
 }
 
+func (req addATAccountReq) credentialSeed(at string, multiProxy *multiProxySetting) tokenCredentialSeed {
+	return normalizeTokenCredentialSeed(tokenCredentialSeed{
+		accessToken:          at,
+		newAccountTimezone:   req.Timezone,
+		newAccountMultiProxy: multiProxy,
+		allowDuplicate:       req.AllowDuplicate,
+		customHeaders:        req.CustomHeaders,
+	})
+}
+
 // streamAddATAccounts 以 SSE 流式推送 AT 批量添加进度（与 streamAddAccounts 对齐）。
-func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, tokens []string, groupIDs []int64) {
+func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, tokens []string, groupIDs []int64, multiProxy *multiProxySetting) {
 	setupSSE(c)
 
 	total := len(tokens)
@@ -4274,7 +4348,7 @@ func (h *Handler) streamAddATAccounts(c *gin.Context, req addATAccountReq, token
 			name = fmt.Sprintf("%s-%d", req.Name, i+1)
 		}
 
-		seed := normalizeTokenCredentialSeed(tokenCredentialSeed{accessToken: at, allowDuplicate: req.AllowDuplicate, customHeaders: req.CustomHeaders, newAccountTimezone: req.Timezone})
+		seed := req.credentialSeed(at, multiProxy)
 		// 同 AddATAccount：codex_at 不进 OAuth 身份去重，见上方注释。
 		if seed.accessTokenType != accessTokenTypeCodexAT && seed.email != "" && effectiveWorkspaceIDFromSeed(seed) != "" {
 			id, updated, newAcc, err := h.upsertOAuthIdentityAccountDeferred(ctx, name, req.ProxyURL, seed, "manual_at", overwriteAccountProxy)
