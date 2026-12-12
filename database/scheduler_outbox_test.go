@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -147,6 +148,58 @@ func TestSchedulerOutboxTriggersExcludeAccountUsageSnapshots(t *testing.T) {
 	afterToken, err := db.SchedulerOutboxHighWatermark(ctx)
 	if err != nil || afterToken <= afterUsage {
 		t.Fatalf("routing credential update watermark = %d, previous=%d, err=%v", afterToken, afterUsage, err)
+	}
+}
+
+func TestSchedulerOutboxMultiProxyChanges(t *testing.T) {
+	for _, driver := range []string{"sqlite", "postgres"} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "multi-proxy.db")
+			if driver == "postgres" {
+				dsn = os.Getenv("CODEX2API_TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("requires isolated CODEX2API_TEST_POSTGRES_DSN")
+				}
+			}
+			db, err := New(driver, dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx := t.Context()
+			id, err := db.InsertATAccount(ctx, "multi-proxy", "synthetic-token", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const reduced = `{"enabled":true,"proxies":[{"proxy_id":1,"concurrency":10}]}`
+			for _, tc := range []struct {
+				name   string
+				config string
+				want   int
+			}{
+				{"enable", `{"enabled":true,"proxies":[{"proxy_id":1,"concurrency":30}]}`, 1},
+				{"resize", reduced, 1},
+				{"unchanged", reduced, 0},
+				{"disable", `{"enabled":false,"proxies":[]}`, 1},
+			} {
+				mark, err := db.SchedulerOutboxHighWatermark(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = db.UpdateAccountSchedulerMetadata(ctx, id, OptionalNullInt64{}, OptionalNullInt64{}, OptionalBool{},
+					OptionalInt64Slice{}, OptionalStringSlice{}, OptionalInt64Slice{}, OptionalString{}, map[string]any{"multi_proxy": tc.config})
+				if err != nil {
+					t.Fatal(err)
+				}
+				events, err := db.ListSchedulerOutboxEventsAfter(ctx, mark, 2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(events) != tc.want || (tc.want == 1 && (events[0].EntityType != SchedulerEntityAccount || events[0].EntityID != id)) {
+					t.Fatalf("%s: got %+v, want %d events for account %d", tc.name, events, tc.want, id)
+				}
+			}
+		})
 	}
 }
 

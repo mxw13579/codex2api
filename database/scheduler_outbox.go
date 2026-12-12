@@ -209,6 +209,7 @@ func (db *DB) installSQLiteSchedulerOutboxTriggers(ctx context.Context) error {
 		  OR COALESCE(json_extract(OLD.credentials,'$.allowed_api_key_ids'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.allowed_api_key_ids'),'')
 		  OR COALESCE(json_extract(OLD.credentials,'$.plan_type'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.plan_type'),'')
 		  OR COALESCE(json_extract(OLD.credentials,'$.dispatch_count_limit'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.dispatch_count_limit'),'')
+		  OR COALESCE(json_extract(OLD.credentials,'$.multi_proxy'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.multi_proxy'),'')
 		  OR COALESCE(json_extract(OLD.credentials,'$.scheduler_priority'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.scheduler_priority'),'')
 		  OR COALESCE(json_extract(OLD.credentials,'$.auth_mode'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.auth_mode'),'')
 		  OR COALESCE(json_extract(OLD.credentials,'$.agent_runtime_id'),'') IS NOT COALESCE(json_extract(NEW.credentials,'$.agent_runtime_id'),'')
@@ -357,6 +358,7 @@ func (db *DB) installPostgresSchedulerOutboxTriggers(ctx context.Context) error 
 			COALESCE(OLD.credentials->'allowed_api_key_ids','null'::jsonb) IS DISTINCT FROM COALESCE(NEW.credentials->'allowed_api_key_ids','null'::jsonb) OR
 			COALESCE(OLD.credentials->>'plan_type','') IS DISTINCT FROM COALESCE(NEW.credentials->>'plan_type','') OR
 			COALESCE(OLD.credentials->>'dispatch_count_limit','') IS DISTINCT FROM COALESCE(NEW.credentials->>'dispatch_count_limit','') OR
+			COALESCE(OLD.credentials->>'multi_proxy','') IS DISTINCT FROM COALESCE(NEW.credentials->>'multi_proxy','') OR
 			COALESCE(OLD.credentials->>'scheduler_priority','') IS DISTINCT FROM COALESCE(NEW.credentials->>'scheduler_priority','') OR
 			COALESCE(OLD.credentials->>'auth_mode','') IS DISTINCT FROM COALESCE(NEW.credentials->>'auth_mode','') OR
 			COALESCE(OLD.credentials->>'agent_runtime_id','') IS DISTINCT FROM COALESCE(NEW.credentials->>'agent_runtime_id','') OR
