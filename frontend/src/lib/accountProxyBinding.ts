@@ -9,7 +9,10 @@
 //   2. URL 只 trim、不做任何规范化。后端 buildProxyPoolSet 就是 trim 后精确匹配，
 //      两边必须恒等；任何"聪明"的归一化都会造出假的失配。
 
+import type { AccountMultiProxy } from "../types";
+
 export type AccountProxyBindingKind =
+  | "multi"
   // Resin 已启用:该账号所有出站经 Resin,下面各层配置暂不参与
   | "resin"
   // 账号自绑到代理池里的一条健康条目
@@ -47,6 +50,8 @@ export interface ProxyBindingGroup {
 }
 
 export interface ProxyBindingAccount {
+  base_concurrency_effective?: number;
+  multi_proxy?: AccountMultiProxy;
   proxy_url?: string | null;
   group_ids?: number[] | null;
 }
@@ -60,6 +65,7 @@ export interface ProxyBindingContext {
   poolSize: number;
   /** proxies 表全量条目(含禁用/测试失败)，用于识别"托管但不可用"。 */
   managed: Map<string, ProxyBindingProxy>;
+  byId: Map<number, ProxyBindingProxy>;
   /** 启用池 URL 集合。 */
   usable: Set<string>;
   groups: Map<number, ProxyBindingGroup>;
@@ -96,11 +102,13 @@ export function buildProxyBindingContext(input: {
   resinEnabled?: boolean | null;
 }): ProxyBindingContext {
   const managed = new Map<string, ProxyBindingProxy>();
+  const byId = new Map<number, ProxyBindingProxy>();
   const usable = new Set<string>();
   for (const proxy of input.proxies ?? []) {
     const url = trimValue(proxy?.url);
     if (!url) continue;
     managed.set(url, proxy);
+    byId.set(proxy.id, proxy);
     if (proxyIsUsable(proxy)) usable.add(url);
   }
 
@@ -116,6 +124,7 @@ export function buildProxyBindingContext(input: {
     globalProxy: trimValue(input.globalProxy),
     poolSize: usable.size,
     managed,
+    byId,
     usable,
     groups,
   };
@@ -139,6 +148,15 @@ export function resolveAccountProxyBinding(
   ctx: ProxyBindingContext,
 ): AccountProxyBinding {
   const base = { url: "", proxy: null, groupName: "", usable: true } as const;
+
+  if (account?.multi_proxy?.enabled) {
+    const usable = !ctx.resinEnabled && account.base_concurrency_effective !== 0 &&
+      account.multi_proxy.proxies.some(({ proxy_id }) => {
+        const proxy = ctx.byId.get(proxy_id);
+        return proxy && proxyIsUsable(proxy);
+      });
+    return { ...base, kind: "multi", usable };
+  }
 
   const accountProxy = trimValue(account?.proxy_url);
   // Resin 整层覆盖:出口由 Resin 提供,池空/绑定失效都不再让账号被跳过。
@@ -222,6 +240,12 @@ export function formatProxyDisplayURL(url: string): string {
   } catch {
     return target;
   }
+}
+
+/** 代理探测按「国家·地区·城市」保存，国家缺失时保留空首段。 */
+export function formatProxyCountry(proxy: ProxyBindingProxy | null | undefined): string {
+  if (proxy?.test_status !== "success") return "";
+  return trimValue(proxy.test_location?.split("·", 1)[0]);
 }
 
 /** 代理池条目的出口信息摘要（IP / 地区 / 延迟），未测过则为空串。 */

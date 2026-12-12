@@ -2,9 +2,11 @@ import { useTranslation } from "react-i18next";
 import { AlertTriangle, Globe, Plus } from "lucide-react";
 
 import {
+  formatProxyCountry,
   formatProxyDisplayURL,
   formatProxyEgressSummary,
   formatProxyShortName,
+  proxyIsUsable,
   resolveAccountProxyBinding,
   type AccountProxyBindingKind,
   type ProxyBindingAccount,
@@ -15,6 +17,7 @@ import { cn } from "@/lib/utils";
 // 账号列表里的代理徽章：一眼看出这个号在走谁的出口，以及它是不是已经没有出口了。
 // 判定全在 lib/accountProxyBinding，本组件只负责配色与文案。
 const TONE: Record<AccountProxyBindingKind, string> = {
+  multi: "bg-sky-50 text-sky-700 ring-sky-600/20 dark:bg-sky-950 dark:text-sky-300 dark:ring-sky-400/20",
   resin:
     "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-950 dark:text-emerald-300 dark:ring-emerald-400/20",
   bound:
@@ -54,8 +57,39 @@ export default function AccountProxyBadge({
   const safeURL = formatProxyDisplayURL(binding.url);
 
   let text: string;
+  let countrySummary = "";
   let tip: string;
   switch (binding.kind) {
+    case "multi": {
+      const proxies = account?.multi_proxy?.proxies ?? [];
+      text = `${t("accounts.multiProxyLabel")} · ${proxies.length}`;
+      const effective = ctx.resinEnabled ? 0 : account?.base_concurrency_effective;
+      const countries = new Map<string, number>();
+      const unknown = t("accounts.multiProxyUnknownCountry");
+      const lines = [];
+      if (ctx.resinEnabled) lines.push(t("accounts.multiProxyResin"));
+      if (effective !== undefined) lines.push(t("accounts.multiProxyEffective", { total: effective }));
+      for (const { proxy_id, concurrency } of proxies) {
+        const proxy = ctx.byId.get(proxy_id);
+        const country = formatProxyCountry(proxy) || unknown;
+        countries.set(country, (countries.get(country) ?? 0) + 1);
+        const name = proxy ? formatProxyShortName(proxy, proxy.url) : "";
+        const ip = proxy?.test_status === "success" ? proxy.test_ip?.trim() : "";
+        const unavailable = !proxy || !proxyIsUsable(proxy);
+        lines.push([
+          `#${proxy_id} ${country}`,
+          ip,
+          name !== proxy?.url.trim() && name,
+          `${t("accounts.multiProxyLimit")} ${concurrency}`,
+          unavailable && t("accounts.multiProxyUnavailable"),
+        ].filter(Boolean).join(" · "));
+      }
+      const labels = Array.from(countries, ([name, count]) => count > 1 ? `${name} ×${count}` : name);
+      countrySummary = labels.slice(0, 3).join(" / ");
+      if (labels.length > 3) countrySummary += ` +${labels.length - 3}`;
+      tip = lines.join("\n");
+      break;
+    }
     case "resin":
       text = t("accounts.proxyBadgeResin");
       tip = binding.url
@@ -106,24 +140,31 @@ export default function AccountProxyBadge({
 
   const title = onClick ? `${tip}\n${t("accounts.proxyTipEdit")}` : tip;
   const Icon =
-    binding.kind === "bound_unusable" || binding.kind === "direct_blocked"
+    !binding.usable
       ? AlertTriangle
       : binding.kind === "direct"
         ? Plus
         : Globe;
 
-  const body = (
+  const badge = (
     <span
       className={cn(
         "inline-flex min-w-0 max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ring-1 ring-inset",
         binding.kind === "direct" && "border border-dashed border-border",
-        TONE[binding.kind],
+        TONE[binding.usable ? binding.kind : "bound_unusable"],
       )}
     >
       <Icon className="size-2.5 shrink-0" />
       <span className="truncate">{text}</span>
     </span>
   );
+
+  const body = countrySummary ? (
+    <span className="inline-flex min-w-0 max-w-full flex-col items-start gap-1">
+      {badge}
+      <span className="max-w-full truncate text-[11px] font-medium text-muted-foreground">{countrySummary}</span>
+    </span>
+  ) : badge;
 
   if (!onClick) {
     return (

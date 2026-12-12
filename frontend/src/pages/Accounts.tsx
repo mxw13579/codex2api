@@ -26,6 +26,17 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { api, getAdminKey, resetAdminAuthState } from "../api";
 import type { ProxyRow } from "../api";
 import { ProxyField } from "../components/ProxyField";
+import AccountMultiProxyField from "../components/AccountMultiProxyField";
+import {
+  accountAddFeedback,
+  accountMultiProxyDraft,
+  effectiveMultiProxyConcurrency,
+  inheritedBaseConcurrency,
+  newMultiProxyDraft,
+  resolveMultiProxy,
+  schedulerConcurrencyFields,
+  type MultiProxyDraft,
+} from "../lib/accountMultiProxy";
 import AccountProxyBadge from "../components/AccountProxyBadge";
 import AccountProxyQuickEditor from "../components/AccountProxyQuickEditor";
 import AccountHrefQuickEditor, {
@@ -82,6 +93,7 @@ import { useToast } from "../hooks/useToast";
 import type {
   AccountRow,
   AccountHealthBucket,
+  AccountImportCounts,
   AddAccountRequest,
   AddATAccountRequest,
   AddOpenAIResponsesAccountRequest,
@@ -1918,7 +1930,9 @@ export default function Accounts() {
     proxy_url: "",
   });
   const [addTimezone, setAddTimezone] = useState("");
+  const [addMultiProxy, setAddMultiProxy] = useState(newMultiProxyDraft);
   const openAddAccount = () => {
+    setAddMultiProxy(newMultiProxyDraft());
     setAddTimezone("");
     setShowAdd(true);
   };
@@ -2005,6 +2019,7 @@ export default function Accounts() {
     number[]
   >([]);
   const [editProxyUrl, setEditProxyUrl] = useState("");
+  const [editMultiProxy, setEditMultiProxy] = useState<MultiProxyDraft>();
   const [editCustomHeadersText, setEditCustomHeadersText] = useState("");
   const [editCodexFingerprintMode, setEditCodexFingerprintMode] =
     useState<CodexFingerprintMode>("off");
@@ -2106,9 +2121,13 @@ export default function Accounts() {
     show: false,
     ids: [],
   });
-  const [addMethod, setAddMethod] = useState<
+  const [addMethod, setActiveAddMethod] = useState<
     "rt" | "st" | "at" | "session" | "openai" | "oauth" | "agentIdentity"
   >("oauth");
+  const setAddMethod = (method: typeof addMethod) => {
+    if (method !== addMethod) setAddMultiProxy(newMultiProxyDraft());
+    setActiveAddMethod(method);
+  };
   const [agentIdentityJson, setAgentIdentityJson] = useState("");
   const [agentIdentityProxyUrl, setAgentIdentityProxyUrl] = useState("");
   const agentIdentityFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2211,7 +2230,7 @@ export default function Accounts() {
   // 开启时成立,所以开关与全局代理都得跟着代理池一起进来。
   const [proxyPoolEnabled, setProxyPoolEnabled] = useState(false);
   const [globalProxyURL, setGlobalProxyURL] = useState("");
-  // Resin 启用时 Codex 账号出站整层改经 Resin,徽章要报 resin 而不是下面任何一层。
+  // Resin 会阻止已启用多代理的账号出站。
   const [resinEnabled, setResinEnabled] = useState(false);
   // 单个对象且引用稳定:memo 行组件的 props 里不能出现每轮新建的数组/对象,
   // 否则整表 memo 失效(账号页性能优化的既有教训)。
@@ -3596,7 +3615,22 @@ export default function Accounts() {
     />
   );
 
+  const addProxyConfig = resolveMultiProxy(addMultiProxy, resinEnabled);
+  const showAddResult = (counts?: AccountImportCounts) => {
+    const feedback = accountAddFeedback(addMultiProxy.enabled, counts);
+    showToast(t(feedback.key, feedback.values), feedback.type);
+  };
+  const addMultiProxyField = (
+    <AccountMultiProxyField
+      proxies={proxyPool}
+      resinEnabled={resinEnabled}
+      value={addMultiProxy}
+      onChange={setAddMultiProxy}
+    />
+  );
+
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
+    if (addProxyConfig.total === null) return;
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
@@ -3604,6 +3638,7 @@ export default function Accounts() {
     }
     const payload: AddAccountRequest = {
       ...addForm,
+      ...addProxyConfig.fields,
       ...(credential === "st" ? { refresh_token: "" } : { session_token: "" }),
       timezone: addTimezone.trim() || undefined,
       allow_duplicate: allowDuplicate,
@@ -3628,16 +3663,14 @@ export default function Accounts() {
       if (credentialCount > 1) {
         const res = await postAdminSSE("/accounts?stream=true", payload);
         setShowAdd(false);
-        await readImportSSE(res);
-        showToast(t("accounts.addSuccess"));
+        showAddResult(await readImportSSE(res));
         setAddForm({ refresh_token: "", session_token: "", proxy_url: "" });
         setAddCustomHeadersText("");
         setWorkspaceRouteID("");
         return;
       }
 
-      await api.addAccount(payload);
-      showToast(t("accounts.addSuccess"));
+      showAddResult(await api.addAccount(payload));
       setShowAdd(false);
       setAddForm({ refresh_token: "", session_token: "", proxy_url: "" });
       setAddCustomHeadersText("");
@@ -3654,7 +3687,7 @@ export default function Accounts() {
   };
 
   const handleAddAT = async () => {
-    if (!atForm.access_token.trim()) return;
+    if (!atForm.access_token.trim() || addProxyConfig.total === null) return;
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
@@ -3666,6 +3699,7 @@ export default function Accounts() {
       // 身份去重/合并结果（已有账号更新、重复跳过）。
       const res = await postAdminSSE("/accounts/at?stream=true", {
         ...atForm,
+        ...addProxyConfig.fields,
         timezone: addTimezone.trim() || undefined,
         allow_duplicate: allowDuplicate,
         custom_headers: applyWorkspaceRouteHeader(
@@ -3675,8 +3709,7 @@ export default function Accounts() {
         group_ids: importGroupIds,
       });
       setShowAdd(false);
-      await readImportSSE(res);
-      showToast(t("accounts.addSuccess"));
+      showAddResult(await readImportSSE(res));
       setAtForm({ access_token: "", proxy_url: "" });
       setAddCustomHeadersText("");
       setWorkspaceRouteID("");
@@ -4079,10 +4112,12 @@ export default function Accounts() {
     }
   };
 
+  const editOAuthProxy = editMultiProxy?.enabled
+    ? {}
+    : { proxy_url: editOAuthProxyUrl.trim() || undefined };
+
   const startEditOAuthSession = async () => {
-    const result = await api.generateOAuthURL({
-      proxy_url: editOAuthProxyUrl.trim() || undefined,
-    });
+    const result = await api.generateOAuthURL(editOAuthProxy);
     setEditOAuthSession(result);
     setEditOAuthCallbackUrl("");
     setEditOAuthStep("exchange");
@@ -4149,7 +4184,7 @@ export default function Accounts() {
         session_id: editOAuthSession.session_id,
         code,
         state,
-        proxy_url: editOAuthProxyUrl.trim() || undefined,
+        ...editOAuthProxy,
       });
       showToast(
         result.email
@@ -4227,6 +4262,7 @@ export default function Accounts() {
     }
     const decoder = new TextDecoder();
     let buffer = "";
+    let completed: AccountImportCounts | undefined;
     // 本批最后一次事件的终值,用于结束后累加进 baseline。
     let last = {
       current: 0,
@@ -4277,6 +4313,7 @@ export default function Accounts() {
             duplicate: event.duplicate ?? 0,
             failed: event.failed ?? 0,
           };
+          if (event.type === "complete") completed = last;
           setImportProgress((p) => ({
             ...p,
             current: base.current + last.current,
@@ -4303,6 +4340,7 @@ export default function Accounts() {
       baseline.duplicate += last.duplicate;
       baseline.failed += last.failed;
     }
+    return completed;
   };
 
   const importFiles = async (
@@ -5865,6 +5903,7 @@ export default function Accounts() {
       filterExistingAPIKeyIDs(account.allowed_api_key_ids ?? [], apiKeys),
     );
     setEditProxyUrl(account.proxy_url ?? "");
+    setEditMultiProxy(accountMultiProxyDraft(account));
     setEditCustomHeadersText(formatCustomHeadersText(account.custom_headers));
     setEditCodexFingerprintMode(account.codex_fingerprint_mode ?? "off");
     setEditTimezone(account.timezone ?? "");
@@ -5929,6 +5968,7 @@ export default function Accounts() {
     setEditSchedulerPriorityInput("");
     setAllowedAPIKeySelection([]);
     setEditProxyUrl("");
+    setEditMultiProxy(undefined);
     setEditCustomHeadersText("");
     setEditCodexFingerprintMode("off");
     setEditTimezone("");
@@ -5967,9 +6007,17 @@ export default function Accounts() {
     (parsedScoreBias === null ||
       parsedScoreBias < -200 ||
       parsedScoreBias > 200);
-  const concurrencyInputInvalid =
-    concurrencyMode === "custom" &&
-    (parsedBaseConcurrency === null || parsedBaseConcurrency < 1);
+  const editProxyConfig = resolveMultiProxy(editMultiProxy, resinEnabled);
+  const editProxyTotal = editMultiProxy?.enabled
+    ? effectiveMultiProxyConcurrency(editMultiProxy, editProxyConfig, proxyBindingCtx.byId, resinEnabled)
+    : null;
+  const defaultBaseConcurrency = editingAccount
+    ? inheritedBaseConcurrency(editMultiProxy, getEffectiveBaseConcurrency(editingAccount))
+    : null;
+  const concurrencyInputInvalid = editMultiProxy?.enabled
+    ? editProxyConfig.total === null
+    : concurrencyMode === "custom" &&
+      (parsedBaseConcurrency === null || parsedBaseConcurrency < 1);
   const editAutoPause5hThresholdInvalid = isPercentThresholdInputInvalid(
     editAutoPause5hThresholdInput,
   );
@@ -6010,10 +6058,9 @@ export default function Accounts() {
       scoreMode === "custom"
         ? (parsedScoreBias ?? getEffectiveScoreBias(editingAccount))
         : getDefaultScoreBias(editingAccount.plan_type);
-    const baseConcurrency =
-      concurrencyMode === "custom"
-        ? (parsedBaseConcurrency ?? getEffectiveBaseConcurrency(editingAccount))
-        : getEffectiveBaseConcurrency(editingAccount);
+    const baseConcurrency = editMultiProxy?.enabled
+      ? editProxyTotal
+      : parsedBaseConcurrency ?? defaultBaseConcurrency;
     const healthTier = getPreviewHealthTier(editingAccount, skipWarmTier);
 
     return {
@@ -6024,9 +6071,11 @@ export default function Accounts() {
         appliedBias,
       ),
       healthTier,
-      dynamicConcurrency: computePreviewDynamicConcurrency(
+      dynamicConcurrency: baseConcurrency === null ? null : computePreviewDynamicConcurrency(
         healthTier,
-        editingAccount,
+        editMultiProxy?.enabled || editingAccount.multi_proxy?.enabled
+          ? undefined
+          : editingAccount.dynamic_concurrency_limit,
         baseConcurrency,
         keepConcurrencyOnDegrade,
       ),
@@ -6037,7 +6086,9 @@ export default function Accounts() {
     editingAccount,
     scoreMode,
     parsedScoreBias,
-    concurrencyMode,
+    editMultiProxy?.enabled,
+    editProxyTotal,
+    defaultBaseConcurrency,
     parsedBaseConcurrency,
     skipWarmTier,
     keepConcurrencyOnDegrade,
@@ -6056,6 +6107,10 @@ export default function Accounts() {
       showToast(t("accounts.schedulerInvalidInput"), "error");
       return;
     }
+    const proxyFields = schedulerConcurrencyFields(
+      editMultiProxy, parsedBaseConcurrency, editProxyUrl, resinEnabled,
+    );
+    if (!proxyFields) return;
     const parsedCustomHeaders = parseCustomHeadersText(editCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
@@ -6066,12 +6121,10 @@ export default function Accounts() {
     try {
       const payload = {
         score_bias_override: scoreMode === "custom" ? parsedScoreBias : null,
-        base_concurrency_override:
-          concurrencyMode === "custom" ? parsedBaseConcurrency : null,
+        ...proxyFields,
         skip_warm_tier: skipWarmTier,
         keep_concurrency_on_degrade: keepConcurrencyOnDegrade,
         allowed_api_key_ids: allowedAPIKeySelection,
-        proxy_url: editProxyUrl.trim() || null,
         tags: editTags,
         ...accountGroupChanges(editingAccount.group_ids ?? [], editGroupIds),
         auto_pause_5h_threshold: percentThresholdInputToRatio(
@@ -6281,7 +6334,10 @@ export default function Accounts() {
     openQuickConfig: (account) => setQuickConfigAccount(account),
     openChannelMonitor: (account) => setChannelMonitorAccount(account),
     openQuickGroupEditor,
-    openQuickProxyEditor: (account) => setQuickProxyAccount(account),
+    openQuickProxyEditor: (account) => {
+      if (account.multi_proxy?.enabled) setQuickConfigAccount(account);
+      else setQuickProxyAccount(account);
+    },
     openHrefEditor: (account) => setHrefAccount(account),
     openHref: (account) => {
       if (!openAccountHref(account)) {
@@ -8112,21 +8168,21 @@ export default function Accounts() {
                 {addMethod === "rt" ? (
                   <Button
                     onClick={() => void handleAdd()}
-                    disabled={submitting || !addForm.refresh_token?.trim()}
+                    disabled={submitting || addProxyConfig.total === null || !addForm.refresh_token?.trim()}
                   >
                     {submitting ? t("accounts.adding") : t("accounts.submit")}
                   </Button>
                 ) : addMethod === "st" ? (
                   <Button
                     onClick={() => void handleAdd("st")}
-                    disabled={submitting || !addForm.session_token?.trim()}
+                    disabled={submitting || addProxyConfig.total === null || !addForm.session_token?.trim()}
                   >
                     {submitting ? t("accounts.adding") : t("accounts.submit")}
                   </Button>
                 ) : addMethod === "at" ? (
                   <Button
                     onClick={() => void handleAddAT()}
-                    disabled={submitting || !atForm.access_token.trim()}
+                    disabled={submitting || addProxyConfig.total === null || !atForm.access_token.trim()}
                   >
                     {submitting ? t("accounts.adding") : t("accounts.submit")}
                   </Button>
@@ -8292,6 +8348,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addMultiProxyField}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -8326,6 +8383,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addMultiProxyField}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -8363,6 +8421,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addMultiProxyField}
                 {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
@@ -9387,6 +9446,7 @@ export default function Accounts() {
             intelligenceBar={detailAccount ? intelligenceBars[String(detailAccount.id)] : undefined}
             intelligenceError={intelligenceBarsError}
             account={detailAccount}
+            proxyBindingCtx={proxyBindingCtx}
             groups={
               detailAccount
                 ? resolveAccountGroups(detailAccount.group_ids ?? [], allGroups)
@@ -9495,6 +9555,8 @@ export default function Accounts() {
           <AccountQuickConfigSheet
             account={quickConfigAccount}
             groups={allGroups}
+            proxies={proxyPool}
+            resinEnabled={resinEnabled}
             show={Boolean(quickConfigAccount)}
             onClose={() => setQuickConfigAccount(null)}
             onSaved={() => void reloadSilently()}
@@ -9894,7 +9956,7 @@ export default function Accounts() {
                   <AccountReauthorizationForm accountName={formatAccountName(editingAccount)} step={editOAuthStep}
                     session={editOAuthSession} callbackUrl={editOAuthCallbackUrl} onCallbackChange={setEditOAuthCallbackUrl}
                     onCopy={handleEditOAuthCopyLink} onRestart={handleEditOAuthRestart} busy={editOAuthGenerating}
-                    extraSettings={editOAuthStep === "generate" && renderProxyInput({
+                    extraSettings={!editMultiProxy?.enabled && editOAuthStep === "generate" && renderProxyInput({
                           value: editOAuthProxyUrl,
                           label: t("accounts.oauthProxyUrl"),
                           placeholder: t("accounts.oauthProxyUrlPlaceholder"),
@@ -9911,8 +9973,22 @@ export default function Accounts() {
                       </div>
 
                       <div className="grid gap-4 md:grid-cols-2">
+                        {editMultiProxy && (
+                          <div className="md:col-span-2">
+                            <AccountMultiProxyField
+                              proxies={proxyPool}
+                              resinEnabled={resinEnabled}
+                              value={editMultiProxy}
+                              onChange={setEditMultiProxy}
+                            />
+                          </div>
+                        )}
+
                         {/* 权重分 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
+                        <div className={cn(
+                          "rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors",
+                          editMultiProxy?.enabled && "md:col-span-2",
+                        )}>
                           <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
                             <Gauge className="size-4 text-blue-500" />
                             <span>{t("accounts.schedulerScoreLabel")}</span>
@@ -9968,7 +10044,10 @@ export default function Accounts() {
                         </div>
 
                         {/* 基础并发 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors">
+                        <div
+                          hidden={editMultiProxy?.enabled}
+                          className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors"
+                        >
                           <div className="flex items-center gap-2 font-semibold text-foreground text-sm">
                             <Zap className="size-4 text-amber-500" />
                             <span>{t("accounts.schedulerConcurrencyLabel")}</span>
@@ -9992,7 +10071,7 @@ export default function Accounts() {
                             <div className="mt-3 flex items-center justify-between rounded-lg border border-border/60 bg-muted/20 px-3.5 py-2.5 text-xs">
                               <span className="text-muted-foreground font-medium">当前基础并发</span>
                               <span className="font-mono font-semibold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                                {getEffectiveBaseConcurrency(editingAccount)}
+                                {defaultBaseConcurrency ?? "—"}
                               </span>
                             </div>
                           ) : (
@@ -10013,11 +10092,7 @@ export default function Accounts() {
                                 {concurrencyInputInvalid
                                   ? t("accounts.schedulerConcurrencyRange")
                                   : t("accounts.schedulerCustomValuePreview", {
-                                      value:
-                                        parsedBaseConcurrency ??
-                                        getEffectiveBaseConcurrency(
-                                          editingAccount,
-                                        ),
+                                      value: parsedBaseConcurrency,
                                     })}
                               </div>
                             </div>
@@ -10284,12 +10359,14 @@ export default function Accounts() {
                         </div>
 
                         {/* 代理服务器 */}
-                        <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
-                          {renderProxyInput({
-                            value: editProxyUrl,
-                            onChange: setEditProxyUrl,
-                          })}
-                        </div>
+                        {!editMultiProxy?.enabled && (
+                          <div className="rounded-xl border border-border/70 bg-card p-4.5 shadow-2xs hover:border-border/90 transition-colors md:col-span-2">
+                            {renderProxyInput({
+                              value: editProxyUrl,
+                              onChange: setEditProxyUrl,
+                            })}
+                          </div>
+                        )}
 
                         {/* 设备指纹收敛 */}
                         {isCodexOfficialAccount(editingAccount) ? (
@@ -10444,7 +10521,7 @@ export default function Accounts() {
                           label={t(
                             "accounts.schedulerPreviewDynamicConcurrency",
                           )}
-                          value={String(editPreview.dynamicConcurrency)}
+                          value={String(editPreview.dynamicConcurrency ?? "—")}
                         />
                       </div>
                     </div>
@@ -13265,6 +13342,7 @@ function getEffectiveScoreBias(account: AccountRow): number {
 }
 
 function getEffectiveBaseConcurrency(account: AccountRow): number {
+  if (account.multi_proxy?.enabled) return account.base_concurrency_effective ?? 0;
   if (
     typeof account.base_concurrency_effective === "number" &&
     account.base_concurrency_effective > 0
@@ -13310,10 +13388,11 @@ function getPreviewHealthTier(
 
 function computePreviewDynamicConcurrency(
   healthTier: string | undefined,
-  account: AccountRow,
+  dynamicLimit: number | undefined,
   baseConcurrency: number,
   keepConcurrencyOnDegrade: boolean,
 ): number {
+  if (baseConcurrency === 0) return 0;
   if (
     keepConcurrencyOnDegrade &&
     (healthTier === "warm" || healthTier === "risky")
@@ -13330,7 +13409,7 @@ function computePreviewDynamicConcurrency(
     case "banned":
       return 0;
     default:
-      return account.dynamic_concurrency_limit ?? baseConcurrency;
+      return dynamicLimit ?? baseConcurrency;
   }
 }
 

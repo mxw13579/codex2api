@@ -14,7 +14,9 @@ import type {
   AccountRow,
   CodexFingerprintMode,
 } from "../types";
-import { api } from "../api";
+import { api, type ProxyRow } from "../api";
+import AccountMultiProxyField from "./AccountMultiProxyField";
+import { inheritedBaseConcurrency } from "../lib/accountMultiProxy";
 import { useToast } from "../hooks/useToast";
 import { getErrorMessage } from "../utils/error";
 import {
@@ -62,7 +64,7 @@ function getDefaultScoreBias(planType?: string | null): number {
   return 0;
 }
 
-const SAVE_ERROR_TOAST: Record<QuickConfigReadySaveError, string> = {
+const SAVE_ERROR_TOAST: Record<Exclude<QuickConfigReadySaveError, "invalid_multi_proxy">, string> = {
   invalid_headers: "自定义请求头必须是 JSON 对象，且所有值必须是字符串",
   invalid_score: "自定义加权分必须在 -200 到 200 之间",
   invalid_concurrency: "基础并发覆盖必须大于等于 1",
@@ -72,6 +74,8 @@ const SAVE_ERROR_TOAST: Record<QuickConfigReadySaveError, string> = {
 interface AccountQuickConfigSheetProps {
   account: AccountRow | null;
   groups: AccountGroup[];
+  proxies: ProxyRow[];
+  resinEnabled: boolean;
   show: boolean;
   onClose: () => void;
   onSaved: () => void;
@@ -80,6 +84,8 @@ interface AccountQuickConfigSheetProps {
 export default function AccountQuickConfigSheet({
   account,
   groups,
+  proxies,
+  resinEnabled,
   show,
   onClose,
   onSaved,
@@ -116,6 +122,7 @@ export default function AccountQuickConfigSheet({
     saving,
     form,
     accountId,
+    resinEnabled,
   });
 
   useEffect(() => {
@@ -155,9 +162,11 @@ export default function AccountQuickConfigSheet({
 
   const handleSave = async () => {
     if (!saveEnabled) return;
-    const result = buildQuickConfigSavePayload(form, detailsReady);
+    const result = buildQuickConfigSavePayload(form, detailsReady, resinEnabled);
     if (!result.ok) {
-      if (result.error !== "not_ready") {
+      if (result.error === "invalid_multi_proxy") {
+        showToast(t("accounts.multiProxyInvalid"), "error");
+      } else if (result.error !== "not_ready") {
         showToast(SAVE_ERROR_TOAST[result.error], "error");
       }
       return;
@@ -338,7 +347,15 @@ export default function AccountQuickConfigSheet({
               )}
             </div>
 
-            <div className="space-y-2 pt-1 border-t border-border/40">
+            {form.multiProxy && (
+              <AccountMultiProxyField
+                proxies={proxies}
+                resinEnabled={resinEnabled}
+                value={form.multiProxy}
+                onChange={(multiProxy) => patchForm({ multiProxy })}
+              />
+            )}
+            <div hidden={form.multiProxy?.enabled} className="space-y-2 pt-1 border-t border-border/40">
               <div className="flex items-center justify-between text-xs font-semibold">
                 <span className="text-foreground">{t("accounts.schedulerConcurrencyLabel")}</span>
                 <span className="text-muted-foreground text-[11px]">{t("accounts.schedulerConcurrencyHint")}</span>
@@ -371,7 +388,7 @@ export default function AccountQuickConfigSheet({
                 <div className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground flex justify-between items-center">
                   <span>跟随分组/全局</span>
                   <span className="font-mono font-bold text-primary">
-                    {account.base_concurrency_effective ?? 2}
+                    {inheritedBaseConcurrency(form.multiProxy, account.base_concurrency_effective ?? 2) ?? "—"}
                   </span>
                 </div>
               ) : (
@@ -441,18 +458,20 @@ export default function AccountQuickConfigSheet({
               />
             </div>
 
-            <div className="space-y-1.5 pt-1 border-t border-border/40">
-              <label className="block text-xs font-semibold text-foreground">
-                代理服务器 (Proxy URL)
-              </label>
-              <Input
-                value={form.proxyUrl}
-                onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                  patchForm({ proxyUrl: e.target.value })
-                }
-                placeholder="http://user:pass@host:port"
-              />
-            </div>
+            {!form.multiProxy?.enabled && (
+              <div className="space-y-1.5 pt-1 border-t border-border/40">
+                <label className="block text-xs font-semibold text-foreground">
+                  代理服务器 (Proxy URL)
+                </label>
+                <Input
+                  value={form.proxyUrl}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                    patchForm({ proxyUrl: e.target.value })
+                  }
+                  placeholder="http://user:pass@host:port"
+                />
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-foreground" htmlFor="upstream-request-id-header">上游请求 ID 响应头</label>

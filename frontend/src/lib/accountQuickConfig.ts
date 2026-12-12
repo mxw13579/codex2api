@@ -2,6 +2,13 @@ import type {
   CodexFingerprintMode,
   UpdateAccountSchedulerRequest,
 } from "../types";
+import {
+  accountMultiProxyDraft,
+  resolveMultiProxy,
+  schedulerConcurrencyFields,
+  type MultiProxyDraft,
+  type MultiProxySource,
+} from "./accountMultiProxy.ts";
 
 export type QuickConfigLoadStatus = "loading" | "ready" | "error";
 
@@ -10,17 +17,17 @@ export type QuickConfigSaveError =
   | "invalid_headers"
   | "invalid_score"
   | "invalid_concurrency"
+  | "invalid_multi_proxy"
   | "invalid_priority";
 
 export type QuickConfigReadySaveError = Exclude<QuickConfigSaveError, "not_ready">;
 
-export interface QuickConfigAccountSource {
+export interface QuickConfigAccountSource extends MultiProxySource {
   upstream_request_id_header?: string | null;
   id: number;
   detail_loaded?: boolean;
   codex_fingerprint_mode?: string | null;
   score_bias_override?: number | null;
-  base_concurrency_override?: number | null;
   scheduler_priority?: number | null;
   skip_warm_tier?: boolean;
   keep_concurrency_on_degrade?: boolean;
@@ -42,6 +49,7 @@ export interface QuickConfigFormState {
   skipWarmTier: boolean;
   keepConcurrencyOnDegrade: boolean;
   proxyUrl: string;
+  multiProxy?: MultiProxyDraft;
   customHeadersText: string;
   tags: string[];
   groupIds: number[];
@@ -128,6 +136,7 @@ export function formStateFromAccount(
     skipWarmTier: account.skip_warm_tier ?? false,
     keepConcurrencyOnDegrade: account.keep_concurrency_on_degrade ?? false,
     proxyUrl: account.proxy_url ?? "",
+    multiProxy: accountMultiProxyDraft(account),
     customHeadersText: formatCustomHeadersText(account.custom_headers),
     tags: account.tags ?? [],
     groupIds: account.group_ids ?? [],
@@ -147,11 +156,13 @@ export function canSaveQuickConfig(options: {
   saving: boolean;
   form: QuickConfigFormState | null;
   accountId: number | null | undefined;
+  resinEnabled?: boolean;
 }): boolean {
   return (
     options.status === "ready" &&
     !options.saving &&
-    isQuickConfigFormCurrent(options.form, options.accountId)
+    isQuickConfigFormCurrent(options.form, options.accountId) &&
+    resolveMultiProxy(options.form?.multiProxy, options.resinEnabled).total !== null
   );
 }
 
@@ -169,6 +180,7 @@ export function accountGroupChanges(
 export function buildQuickConfigSavePayload(
   form: QuickConfigFormState | null,
   detailsReady: boolean,
+  resinEnabled = false,
 ):
   | { ok: true; payload: UpdateAccountSchedulerRequest }
   | { ok: false; error: QuickConfigSaveError } {
@@ -191,13 +203,18 @@ export function buildQuickConfigSavePayload(
   }
 
   let parsedBaseConcurrency: number | null = null;
-  if (form.concurrencyMode === "custom") {
+  if (!form.multiProxy?.enabled && form.concurrencyMode === "custom") {
     const value = parseInt(form.concurrencyInput.trim(), 10);
     if (Number.isNaN(value) || value < 1) {
       return { ok: false, error: "invalid_concurrency" };
     }
     parsedBaseConcurrency = value;
   }
+
+  const proxyFields = schedulerConcurrencyFields(
+    form.multiProxy, parsedBaseConcurrency, form.proxyUrl, resinEnabled,
+  );
+  if (!proxyFields) return { ok: false, error: "invalid_multi_proxy" };
 
   let parsedSchedulerPriority: number | null = null;
   if (form.schedulerPriorityInput.trim()) {
@@ -212,12 +229,10 @@ export function buildQuickConfigSavePayload(
     ok: true,
     payload: {
       score_bias_override: form.scoreMode === "custom" ? parsedScoreBias : null,
-      base_concurrency_override:
-        form.concurrencyMode === "custom" ? parsedBaseConcurrency : null,
+      ...proxyFields,
       scheduler_priority: parsedSchedulerPriority,
       skip_warm_tier: form.skipWarmTier,
       keep_concurrency_on_degrade: form.keepConcurrencyOnDegrade,
-      proxy_url: form.proxyUrl.trim() || null,
       custom_headers: parsedHeaders.value,
       upstream_request_id_header: form.upstreamRequestIdHeader.trim(),
       codex_fingerprint_mode: form.fingerprintMode,

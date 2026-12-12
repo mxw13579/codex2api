@@ -1,0 +1,213 @@
+import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import type { ProxyRow } from "../api";
+import {
+  effectiveMultiProxyConcurrency,
+  resolveMultiProxy,
+  validProxyConcurrency,
+  type MultiProxyDraft,
+} from "../lib/accountMultiProxy";
+import { formatProxyCountry, formatProxyShortName, proxyIsUsable } from "../lib/accountProxyBinding";
+import { Input } from "./ui/input";
+import { Switch } from "./ui/switch";
+
+const PAGE_SIZE = 50;
+
+function proxyDetails(proxy: ProxyRow | undefined, unknownCountry: string) {
+  const shortName = proxy ? formatProxyShortName(proxy, proxy.url) : "";
+  // 短名解析失败会回退到原始 URL，不能用于展示或搜索。
+  const name = shortName === proxy?.url.trim() ? "" : shortName;
+  const tested = proxy?.test_status === "success" ? proxy : undefined;
+  return {
+    name,
+    country: formatProxyCountry(tested) || unknownCountry,
+    location: tested?.test_location?.trim() ?? "",
+    ip: tested?.test_ip?.trim() ?? "",
+  };
+}
+
+function matchesProxy(id: number, proxy: ProxyRow | undefined, keyword: string, unknownCountry: string) {
+  if (!keyword) return true;
+  const { name, country, location, ip } = proxyDetails(proxy, unknownCountry);
+  return `#${id} ${name} ${country} ${location} ${ip}`.toLowerCase().includes(keyword);
+}
+
+interface AccountMultiProxyFieldProps {
+  proxies: ProxyRow[];
+  resinEnabled: boolean;
+  value: MultiProxyDraft;
+  onChange: (value: MultiProxyDraft) => void;
+}
+
+export default function AccountMultiProxyField({
+  proxies,
+  resinEnabled,
+  value,
+  onChange,
+}: AccountMultiProxyFieldProps) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const unknownCountry = t("accounts.multiProxyUnknownCountry");
+  const { available, unavailableRows } = useMemo(() => {
+    const available = new Map<number, ProxyRow>();
+    const unavailableRows = new Map<number, ProxyRow>();
+    if (value.enabled) {
+      for (const proxy of proxies) {
+        if (proxy.url.trim() && proxyIsUsable(proxy)) available.set(proxy.id, proxy);
+        else unavailableRows.set(proxy.id, proxy);
+      }
+    }
+    return { available, unavailableRows };
+  }, [proxies, value.enabled]);
+  const keyword = query.trim().toLowerCase();
+  const matches = useMemo(() => {
+    const ids = Array.from(available.keys());
+    // 打开时把原绑定放在前面，编辑过程中保持顺序，避免勾选时跨页跳动。
+    const initial = value.initial;
+    if (initial) ids.sort((a, b) => Number(initial.has(b)) - Number(initial.has(a)));
+    if (!keyword) return ids;
+    return ids.filter((id) => matchesProxy(id, available.get(id), keyword, unknownCountry));
+  }, [available, keyword, unknownCountry, value.initial]);
+  const unavailable = Array.from(value.values.keys()).filter((id) => !available.has(id));
+  const unavailableMatches = unavailable.filter((id) =>
+    matchesProxy(id, unavailableRows.get(id), keyword, unknownCountry),
+  );
+  const options = unavailableMatches.length ? [...unavailableMatches, ...matches] : matches;
+  const pages = Math.max(1, Math.ceil(options.length / PAGE_SIZE));
+  const current = Math.min(page, pages);
+  const visible = options.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
+  const resolved = resolveMultiProxy(value);
+  const { total } = resolved;
+  const effective = effectiveMultiProxyConcurrency(value, resolved, available, resinEnabled);
+
+  function update(id: number, input: string | null) {
+    const values = new Map(value.values);
+    if (input === null) values.delete(id);
+    else values.set(id, input);
+    onChange({ ...value, values });
+  }
+
+  return (
+    <div className="space-y-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="space-y-1">
+          <div className="text-sm font-semibold">{t("accounts.multiProxyLabel")}</div>
+          <p className="text-xs text-muted-foreground">
+            {t(resinEnabled ? "accounts.multiProxyResin" : "accounts.multiProxyHint")}
+          </p>
+        </div>
+        <Switch
+          aria-label={t("accounts.multiProxyLabel")}
+          checked={value.enabled}
+          disabled={resinEnabled && !value.enabled}
+          onCheckedChange={(enabled) => {
+            setQuery("");
+            setPage(1);
+            onChange({ ...value, enabled });
+          }}
+        />
+      </div>
+      {value.enabled && (
+        <>
+          {(available.size + unavailable.length > 5 || query) && (
+            <Input
+              type="search"
+              aria-label={t("accounts.multiProxySearch")}
+              placeholder={t("accounts.multiProxySearch")}
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setPage(1);
+              }}
+            />
+          )}
+          <fieldset
+            key={`${current}-${keyword}`}
+            disabled={resinEnabled}
+            className="max-h-56 min-w-0 divide-y divide-border/60 overflow-y-auto"
+          >
+            {visible.map((id) => {
+              const proxy = available.get(id);
+              const { name, country, ip } = proxyDetails(proxy ?? unavailableRows.get(id), unknownCountry);
+              const input = value.values.get(id);
+              return (
+                <div key={id} className="flex min-h-10 flex-wrap items-center gap-2 py-1">
+                  <label className="flex min-w-0 flex-[1_1_12rem] cursor-pointer items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      className="size-3.5 shrink-0"
+                      checked={input !== undefined}
+                      onChange={(event) => update(id, event.target.checked ? "1" : null)}
+                    />
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-2">
+                        <span className="shrink-0 text-muted-foreground">#{id}</span>
+                        {name && <span className="truncate" title={name}>{name}</span>}
+                      </span>
+                      {!proxy && <span className="block text-destructive">{t("accounts.multiProxyUnavailable")}</span>}
+                      <span className="block text-muted-foreground [overflow-wrap:anywhere]">
+                        {country}{ip && ` · ${ip}`}
+                      </span>
+                    </span>
+                  </label>
+                  {input !== undefined && (
+                    <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+                      {t("accounts.concurrency")}
+                      <Input
+                        className="h-8 w-20 text-foreground"
+                        inputMode="numeric"
+                        aria-label={`#${id} ${t("accounts.concurrency")}`}
+                        disabled={!proxy}
+                        aria-invalid={!validProxyConcurrency(input)}
+                        value={input}
+                        onChange={(event) => update(id, event.target.value)}
+                      />
+                    </label>
+                  )}
+                </div>
+              );
+            })}
+          </fieldset>
+          {pages > 1 && (
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <button
+                type="button"
+                className="p-1 disabled:opacity-50"
+                disabled={current === 1}
+                onClick={() => setPage(current - 1)}
+              >
+                {t("common.prev")}
+              </button>
+              {current} / {pages}
+              <button
+                type="button"
+                className="p-1 disabled:opacity-50"
+                disabled={current === pages}
+                onClick={() => setPage(current + 1)}
+              >
+                {t("common.next")}
+              </button>
+            </div>
+          )}
+          {keyword && options.length === 0 && (
+            <p className="text-xs text-muted-foreground">{t("common.noData")}</p>
+          )}
+          <p
+            aria-live="polite"
+            className={total === null ? "text-xs text-destructive" : "text-xs font-semibold"}
+          >
+            {available.size === 0 && unavailable.length === 0
+              ? t("accounts.multiProxyEmpty")
+              : total === null
+                ? t("accounts.multiProxyInvalid")
+                : t("accounts.multiProxyTotal", { total, selected: value.values.size })}
+            {total !== null && effective !== total && (
+              <span className="ml-2 text-destructive">{t("accounts.multiProxyEffective", { total: effective })}</span>
+            )}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}

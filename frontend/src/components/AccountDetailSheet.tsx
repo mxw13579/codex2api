@@ -50,7 +50,21 @@ import {
   formatLongUsageWindowLabel,
   getAccountStatusBadgeStatus,
 } from "../lib/usageFormat";
+import {
+  formatProxyCountry,
+  proxyIsUsable,
+  type ProxyBindingContext,
+} from "../lib/accountProxyBinding";
 import { shouldHandleAccountDetailKeyNavigation } from "../lib/accountDetailSheetKeyboard";
+
+function formatMaintenanceProxy(url: string): string {
+  try {
+    const { protocol, host } = new URL(url);
+    return host ? `${protocol}//${host}` : "***";
+  } catch {
+    return "***";
+  }
+}
 
 function isFutureTime(value?: string): boolean {
   if (!value) return false;
@@ -150,6 +164,7 @@ function CopyValueButton({ value, label }: { value: string; label: string }) {
 
 export interface AccountDetailSheetProps {
   account: AccountRow | null;
+  proxyBindingCtx?: ProxyBindingContext;
   groups: AccountGroup[];
   healthBuckets?: AccountHealthBucket[];
   intelligenceBar?: IntelligenceBar;
@@ -187,6 +202,7 @@ export interface AccountDetailSheetProps {
 
 export default function AccountDetailSheet({
   account,
+  proxyBindingCtx,
   groups,
   healthBuckets,
   intelligenceBar,
@@ -272,6 +288,16 @@ export default function AccountDetailSheet({
   const isGrok = Boolean(account?.grok_api);
   const isClaude = Boolean(account?.claude_api);
   const isAntigravity = Boolean(account?.antigravity_api);
+  const multiProxy =
+    account?.multi_proxy?.enabled &&
+    !account.openai_responses_api &&
+    !account.agent_identity &&
+    !account.kiro_api &&
+    !account.opencode_api &&
+    !isGrok && !isClaude && !isAntigravity
+      ? account.multi_proxy
+      : undefined;
+  const singleProxyUrl = multiProxy ? undefined : account?.proxy_url;
   // Grok API Key 无 refresh_token；Codex AT-only / Responses 也不走 AT 刷新。
   const refreshDisabled = Boolean(
     account &&
@@ -498,6 +524,50 @@ export default function AccountDetailSheet({
             </Section>
 
             {providerSlot}
+
+            {multiProxy && (
+              <Section title={`${t("accounts.multiProxyLabel")} · ${t("accounts.multiProxyExits")}`}>
+                <div className="divide-y divide-border rounded-xl border border-border bg-card text-xs">
+                  {proxyBindingCtx?.resinEnabled && (
+                    <p className="p-3 text-amber-700 dark:text-amber-300">
+                      {t("accounts.multiProxyResin")}
+                    </p>
+                  )}
+                  <ul className="max-h-64 divide-y divide-border overflow-y-auto">
+                    {multiProxy.proxies.map(({ proxy_id, concurrency }) => {
+                      const proxy = proxyBindingCtx?.byId.get(proxy_id);
+                      const ip = proxy?.test_status === "success" && proxy.test_ip?.trim();
+                      const unavailable = proxyBindingCtx?.resinEnabled || !proxy || !proxyIsUsable(proxy);
+                      return (
+                        <li key={proxy_id} className="space-y-1 px-3 py-2.5">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="font-mono text-muted-foreground">#{proxy_id}</span>
+                            <span className="break-words font-medium">
+                              {formatProxyCountry(proxy) || t("accounts.multiProxyUnknownCountry")}
+                            </span>
+                            <span className="ml-auto text-muted-foreground tabular-nums">
+                              {t("accounts.multiProxyLimit")} {concurrency}
+                            </span>
+                          </div>
+                          {ip && <div className="break-all font-mono text-muted-foreground">{ip}</div>}
+                          {unavailable && (
+                            <div className="text-amber-700 dark:text-amber-300">
+                              {t("accounts.multiProxyUnavailable")}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {account.proxy_url && (
+                    <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 p-3">
+                      <span className="text-muted-foreground">{t("accounts.multiProxyMaintenance")}</span>
+                      <span className="break-all font-mono">{formatMaintenanceProxy(account.proxy_url)}</span>
+                    </div>
+                  )}
+                </div>
+              </Section>
+            )}
 
             {!isGrok ? <Section
               title={t("accounts.modelCooldownPolicy")}
@@ -756,7 +826,7 @@ export default function AccountDetailSheet({
               </Section>
             )}
 
-            {(account.proxy_url ||
+            {(singleProxyUrl ||
               account.at_only ||
               account.openai_responses_api ||
               account.grok_api ||
@@ -829,13 +899,13 @@ export default function AccountDetailSheet({
                       </span>
                     </div>
                   )}
-                  {account.proxy_url && (
+                  {singleProxyUrl && (
                     <div className="flex justify-between gap-3">
                       <span className="shrink-0 text-muted-foreground">
                         {t("accounts.detailProxy")}
                       </span>
                       <span className="min-w-0 break-all text-right font-mono text-[11px] text-foreground">
-                        {account.proxy_url}
+                        {singleProxyUrl}
                       </span>
                     </div>
                   )}

@@ -465,7 +465,13 @@ export interface SubscriptionRefreshResponse {
   subscription_expires_at?: ISODateString
 }
 
+export interface AccountMultiProxy {
+  enabled: boolean
+  proxies: Array<{ proxy_id: number; concurrency: number }>
+}
+
 export interface AccountRow {
+  multi_proxy?: AccountMultiProxy
   codex_last_refresh_at?: string
   codex_refresh_error?: string
   claude_last_refresh_at?: string
@@ -1143,6 +1149,7 @@ export interface RecycleBinAccountRow {
 export type RecycleBinAccountsResponse = ApiListResponse<'accounts', RecycleBinAccountRow>
 
 export interface AddAccountRequest {
+  multi_proxy?: AccountMultiProxy
   name?: string
   refresh_token?: string
   session_token?: string
@@ -1155,6 +1162,7 @@ export interface AddAccountRequest {
 }
 
 export interface AddATAccountRequest {
+  multi_proxy?: AccountMultiProxy
   name?: string
   access_token: string
   proxy_url: string
@@ -1714,6 +1722,7 @@ export interface GrokBatchImportResponse {
 }
 
 export interface UpdateAccountSchedulerRequest {
+  multi_proxy?: AccountMultiProxy
   upstream_request_id_header?: string | null
   score_bias_override?: number | null
   base_concurrency_override?: number | null
@@ -1740,7 +1749,7 @@ export interface UpdateAccountSchedulerRequest {
   account_href?: string | null
 }
 
-export interface BatchUpdateAccountsRequest extends UpdateAccountSchedulerRequest {
+export interface BatchUpdateAccountsRequest extends Omit<UpdateAccountSchedulerRequest, 'multi_proxy'> {
   ids?: number[]
   selector?: AccountOperationSelector
   enabled?: boolean
@@ -1988,7 +1997,14 @@ export interface SystemUpdateResult extends MessageResponse {
   backup_path?: string
 }
 
-export interface CreateAccountResponse extends MessageResponse {
+export interface AccountImportCounts {
+  success?: number
+  updated?: number
+  duplicate?: number
+  failed?: number
+}
+
+export interface CreateAccountResponse extends MessageResponse, AccountImportCounts {
   id: number
 }
 

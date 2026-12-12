@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   buildProxyBindingContext,
+  formatProxyCountry,
   formatProxyDisplayURL,
   formatProxyEgressSummary,
   formatProxyShortName,
@@ -53,6 +54,33 @@ function ctxWith(overrides = {}) {
     ...overrides,
   });
 }
+
+test("exit countries come from successful probes and preserve missing country fields", () => {
+  const tested = (test_location) => ({ ...healthy, test_location });
+  assert.equal(formatProxyCountry(tested(" 美国 ·加利福尼亚·洛杉矶")), "美国");
+  assert.equal(formatProxyCountry(tested("United Kingdom·England·London")), "United Kingdom");
+  assert.equal(formatProxyCountry(tested("·大阪府·大阪")), "");
+  assert.equal(formatProxyCountry(healthy), "香港");
+  assert.equal(formatProxyCountry({ ...healthy, test_status: "error" }), "");
+  assert.equal(formatProxyCountry({ ...healthy, test_status: "untested" }), "");
+  assert.equal(formatProxyCountry(undefined), "");
+});
+
+test("explicit multi-proxy bindings use only their available IDs even with pool routing off", () => {
+  const account = {
+    proxy_url: healthy.url,
+    multi_proxy: { enabled: true, proxies: [{ proxy_id: disabled.id, concurrency: 3 }] },
+  };
+  const ctx = ctxWith({ poolEnabled: false });
+  assert.equal(resolveAccountProxyBinding(account, ctx).kind, "multi");
+  assert.equal(resolveAccountProxyBinding(account, ctx).usable, false);
+  account.multi_proxy.proxies.push({ proxy_id: healthy.id, concurrency: 2 });
+  assert.equal(resolveAccountProxyBinding(account, ctx).usable, true);
+  assert.equal(resolveAccountProxyBinding({ ...account, base_concurrency_effective: 0 }, ctx).usable, false);
+  assert.equal(resolveAccountProxyBinding(account, ctxWith({ resinEnabled: true })).usable, false);
+  account.multi_proxy.enabled = false;
+  assert.equal(resolveAccountProxyBinding(account, ctx).kind, "bound");
+});
 
 test("pool membership mirrors ListEnabledProxies: enabled and not test-failed", () => {
   assert.equal(proxyIsUsable(healthy), true);
