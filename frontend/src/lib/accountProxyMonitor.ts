@@ -66,9 +66,17 @@ export function createProxyMonitorReader(
 
 export type ExitAction = "drain" | "cancel" | "remove";
 
-function validIndexes(indexes: number[], count: number) {
-  return Array.isArray(indexes) && new Set(indexes).size === indexes.length &&
-    indexes.every((index) => Number.isSafeInteger(index) && index >= 0 && index < count);
+// Runtime IDs only include managed exits and may be sorted independently of indexes.
+function matchesRuntime(ids: number[], indexes: number[], poolIds: (number | undefined)[]) {
+  if (!Array.isArray(ids) || !Array.isArray(indexes) || new Set(indexes).size !== indexes.length) return false;
+  const remaining = new Set(ids);
+  if (remaining.size !== ids.length) return false;
+  for (const index of indexes) {
+    if (!Number.isSafeInteger(index) || index < 0 || index >= poolIds.length) return false;
+    const id = poolIds[index];
+    if (id !== undefined && !remaining.delete(id)) return false;
+  }
+  return remaining.size === 0;
 }
 
 // Only a detail response can supply the revision and the ordered configuration.
@@ -82,9 +90,13 @@ export function proxyExitControls(detail?: AccountRow, snapshot?: ProxyMonitorSn
       !snapshot?.sampled_at || !Array.isArray(snapshot.exits) || snapshot.exits.length !== config.proxies.length) return null;
 
   const { proxies } = config;
-  const { revision, draining_indexes, removable_indexes } = runtime;
-  if (!validIndexes(draining_indexes, proxies.length) || !validIndexes(removable_indexes, proxies.length)) return null;
+  const poolIds = proxies.map(proxy => proxy?.proxy_id);
+  const { revision, draining_ids, removable_ids, draining_indexes, removable_indexes } = runtime;
+  if (!matchesRuntime(draining_ids, draining_indexes, poolIds) ||
+      !matchesRuntime(removable_ids, removable_indexes, poolIds)) return null;
   const draining = new Set(draining_indexes);
+  if (removable_indexes.some(index => !draining.has(index))) return null;
+  const managed = new Set<number>();
   const serving = new Set<number>();
   const seen = new Set<number>();
   for (const exit of snapshot.exits) {
@@ -95,7 +107,10 @@ export function proxyExitControls(detail?: AccountRow, snapshot?: ProxyMonitorSn
         concurrency <= 0 || concurrency !== proxy.concurrency || proxy_id !== proxy.proxy_id) return null;
     if (proxy_id === undefined) {
       if (!matchesManualEndpoint(proxy.proxy_url, exit.endpoint)) return null;
-    } else if (!Number.isSafeInteger(proxy_id) || proxy_id <= 0) return null;
+    } else {
+      if (!Number.isSafeInteger(proxy_id) || proxy_id <= 0 || managed.has(proxy_id)) return null;
+      managed.add(proxy_id);
+    }
     seen.add(index);
     if (available && !exit.draining) serving.add(index);
   }
@@ -109,15 +124,21 @@ export function proxyExitControls(detail?: AccountRow, snapshot?: ProxyMonitorSn
   function patch(index: number, action: ExitAction): UpdateAccountSchedulerRequest | null {
     if (action === "remove") {
       if (!canRemove(index)) return null;
-      return {
-        expected_revision: revision,
-        multi_proxy: { enabled: true, proxies: proxies.filter((_, position) => position !== index) },
-      };
+      const remaining = proxies.filter((_, position) => position !== index)
+        .map(({ proxy_id, proxy_url, concurrency, country_code }) => ({
+          ...(proxy_id === undefined ? { proxy_url } : { proxy_id }), concurrency,
+          ...(country_code !== undefined && { country_code }),
+        }));
+      return { expected_revision: revision, multi_proxy: { enabled: true, proxies: remaining } };
     }
     const next = new Set(draining);
     if (action === "drain" && canDrain(index)) next.add(index);
     else if (action === "cancel" && draining.has(index)) next.delete(index);
     else return null;
+    if (managed.size === proxies.length) {
+      const ids = [...next].map(position => poolIds[position]!).sort((a, b) => a - b);
+      return { expected_revision: revision, draining_ids: ids };
+    }
     return { expected_revision: revision, draining_indexes: [...next].sort((a, b) => a - b) };
   }
   return { revision, canDrain, canRemove, patch };

@@ -15,9 +15,12 @@ import (
 
 func TestMultiProxyPromotionWhileFixedWorkerCloses(t *testing.T) {
 	withResin(t, nil)
+	const fixed = "http://127.0.0.1:18001"
 	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1})
 	t.Cleanup(store.Stop)
-	const fixed = "http://127.0.0.1:18001"
+	cfg := auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
+		{ProxyURL: fixed, Concurrency: 1}, {ProxyURL: "http://127.0.0.1:18002", Concurrency: 1},
+	}}
 	account := &auth.Account{DBID: 1, AccessToken: "synthetic", ProxyURL: fixed}
 	store.AddAccount(account)
 	h := &Handler{store: store}
@@ -35,9 +38,6 @@ func TestMultiProxyPromotionWhileFixedWorkerCloses(t *testing.T) {
 		attempt.release()
 		store.Release(account)
 		row := &database.AccountRow{ID: 1, ProxyURL: fixed}
-		cfg := auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
-			{ProxyURL: fixed, Concurrency: 1}, {ProxyURL: "http://127.0.0.1:18002", Concurrency: 1},
-		}}
 		if err := store.CommitAccountEgress(t.Context(), row, cfg, fixed, false, func() error { return nil }); err != nil {
 			t.Fatal(err)
 		}
@@ -64,8 +64,7 @@ func TestMultiProxyPromotionWithFixedRequestsInFlight(t *testing.T) {
 		limit    = 84
 		inFlight = 74
 	)
-	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: limit})
-	t.Cleanup(store.Stop)
+	store, cfg, _ := newMultiProxyTestStore(t, &database.SystemSettings{MaxConcurrency: limit}, limit, a, b)
 	account := &auth.Account{DBID: 1, AccessToken: "synthetic", PlanType: "pro", ProxyURL: a}
 	store.AddAccount(account)
 	h := &Handler{store: store}
@@ -120,9 +119,6 @@ func TestMultiProxyPromotionWithFixedRequestsInFlight(t *testing.T) {
 			fixed[i] = acquire("", true)
 		}
 		row := &database.AccountRow{ID: account.ID(), Enabled: true, ProxyURL: a}
-		cfg := auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
-			{ProxyURL: a, Concurrency: limit}, {ProxyURL: b, Concurrency: limit},
-		}}
 		if err := store.CommitAccountEgress(t.Context(), row, cfg, a, true, func() error { return nil }); err != nil {
 			t.Fatalf("promote fixed A with %d/%d occupied: %v", account.GetOccupiedRequests(), limit, err)
 		}

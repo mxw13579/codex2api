@@ -188,7 +188,7 @@ func (s *Store) retainedEgress(old, next MultiProxyConfig, fixed, target string)
 	if !old.Enabled && next.Enabled {
 		index := s.enabledProxies.Load()
 		for _, entry := range next.Proxies {
-			if strings.TrimSpace(entry.ProxyURL) == fixed || (index != nil && (*index)[entry.ProxyID] == fixed) {
+			if index.resolve(entry) == fixed {
 				return fixed
 			}
 		}

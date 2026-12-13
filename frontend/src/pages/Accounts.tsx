@@ -1162,10 +1162,11 @@ function renderAccountProxy(
   t: ReturnType<typeof useTranslation>["t"],
 ) {
   const onEdit = () => actions.openQuickProxyEditor(account);
-  if (!account.multi_proxy?.enabled || !isProxyMonitorAccount(account)) {
+  const eligible = isProxyMonitorAccount(account);
+  if (!account.multi_proxy?.enabled || !eligible) {
     const badge = <AccountProxyBadge account={account} ctx={ctx} onClick={onEdit} />;
-    if (!snapshot?.single) return badge;
-    const overloaded = snapshot.exits[0]?.overloaded_60s ?? 0;
+    if (!eligible || !snapshot?.single) return badge;
+    const overloaded = snapshot.exits?.[0]?.overloaded_60s ?? 0;
     const title = t("accounts.proxyMonitor.title");
     return (
       <span className="inline-flex max-w-full items-center gap-1">

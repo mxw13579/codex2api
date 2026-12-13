@@ -15,28 +15,31 @@ import (
 )
 
 func TestProxyObservationMonitorGET(t *testing.T) {
-	// Initialize the process-wide WS manager outside the virtual clock.
+	// Keep database setup and the process-wide WS manager outside the virtual clock.
 	wsrelay.GetManager()
-	synctest.Test(t, testProxyObservationMonitorGET)
-}
-
-func testProxyObservationMonitorGET(t *testing.T) {
-	store := auth.NewStore(nil, nil, nil)
-	t.Cleanup(store.Stop)
-	const fixed = "http://fixture-user:fixture-password@fixed.invalid:8080/fixture-path?fixture-query"
-	const second = "socks5h://fixture-user:fixture-password@second.invalid:9090"
-	single := &auth.Account{DBID: 301, AccessToken: "fixture-access", ProxyURL: fixed}
+	db := newTestAdminDB(t)
+	firstID := insertMultiProxyFixture(t, db, "http://first.invalid:8080")
+	secondID := insertMultiProxyFixture(t, db, "socks5h://fixture-user:fixture-password@second.invalid:9090")
+	store := newAdminProxyTestStore(t, db)
+	single := &auth.Account{DBID: 301, AccessToken: "fixture-access", ProxyURL: "http://fixture-user:fixture-password@fixed.invalid:8080/fixture-path?fixture-query"}
 	multi := &auth.Account{DBID: 302, AccessToken: "fixture-access"}
 	multi.SetMultiProxyConfig(auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
-		{ProxyURL: "http://first.invalid:8080", Concurrency: 1},
-		{ProxyURL: second, Concurrency: 2},
+		{ProxyID: firstID, Concurrency: 1},
+		{ProxyID: secondID, Concurrency: 2},
 	}})
 	store.AddAccount(single)
 	store.AddAccount(multi)
 	store.AddAccount(&auth.Account{DBID: 303, UpstreamType: "other"})
 	store.AddAccount(&auth.Account{DBID: 304, AccessToken: "fixture-access"})
 
-	lease, ok := single.AcquireFixedProxy(fixed, nil)
+	synctest.Test(t, func(t *testing.T) {
+		testProxyObservationMonitorGET(t, store, secondID)
+	})
+}
+
+func testProxyObservationMonitorGET(t *testing.T, store *auth.Store, secondID int64) {
+	single, multi := store.FindByID(301), store.FindByID(302)
+	lease, ok := single.AcquireFixedProxy(single.ProxyURL, nil)
 	if !ok || lease == nil {
 		t.Fatal("missing fixed route")
 	}
@@ -45,8 +48,8 @@ func testProxyObservationMonitorGET(t *testing.T) {
 	lease.RecordResult(200, "")
 	lease.Release()
 	time.Sleep(14 * time.Minute)
-	lease = multi.AcquireMultiProxy(t.Context(), "fixture-session", second, 0, true, nil)
-	if lease == nil || lease.URL != second {
+	lease = multi.AcquireMultiProxy(t.Context(), "fixture-session", multi.MultiProxyURL(secondID), 0, true, nil)
+	if lease == nil || lease.ProxyID != secondID {
 		t.Fatal("missing second route")
 	}
 	lease.RecordSend(true, false)
@@ -94,7 +97,7 @@ func testProxyObservationMonitorGET(t *testing.T) {
 	}
 	exits := list.Get("302.exits").Array()
 	if len(exits) != 2 || exits[0].Get("errors_60s").Int() != 0 || exits[0].Get("last_error").Exists() ||
-		exits[1].Get("index").Int() != 1 || exits[1].Get("endpoint").String() != "socks5h://second.invalid:9090" ||
+		exits[1].Get("proxy_id").Int() != secondID || exits[1].Get("index").Int() != 1 || exits[1].Get("endpoint").String() != "socks5h://second.invalid:9090" ||
 		exits[1].Get("errors_60s").Int() != 1 || exits[1].Get("last_error").String() != "server" {
 		t.Fatal("failure must be redacted and attributed only to exit index 1")
 	}

@@ -1829,6 +1829,7 @@ export interface GrokBatchImportResponse {
 export interface UpdateAccountSchedulerRequest {
   proxy_country_code?: string
   expected_revision?: string
+  draining_ids?: number[]
   draining_indexes?: number[]
   multi_proxy?: AccountMultiProxy
   upstream_request_id_header?: string | null
@@ -1857,7 +1858,7 @@ export interface UpdateAccountSchedulerRequest {
   account_href?: string | null
 }
 
-export interface BatchUpdateAccountsRequest extends Omit<UpdateAccountSchedulerRequest, 'multi_proxy' | 'expected_revision' | 'draining_indexes'> {
+export interface BatchUpdateAccountsRequest extends Omit<UpdateAccountSchedulerRequest, 'multi_proxy' | 'expected_revision' | 'draining_ids' | 'draining_indexes'> {
   ids?: number[]
   selector?: AccountOperationSelector
   enabled?: boolean

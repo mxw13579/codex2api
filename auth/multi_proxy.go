@@ -160,6 +160,23 @@ func indexEnabledProxies(rows []*database.ProxyRow) enabledProxyIndex {
 	return index
 }
 
+// Promotion and route publication must agree on which exits are usable.
+func (index *enabledProxyIndex) resolve(entry MultiProxyEntry) string {
+	url := strings.TrimSpace(entry.ProxyURL)
+	if entry.ProxyID > 0 && index != nil {
+		url = (*index)[entry.ProxyID]
+	} else if entry.ProxyID != 0 {
+		return ""
+	}
+	if url == "" || entry.Concurrency <= 0 {
+		return ""
+	}
+	if _, err := security.ParseProxyURL(url); err != nil {
+		return ""
+	}
+	return url
+}
+
 // Retire only routes that actually disappear. The fixed maintenance route
 // can also carry a live WS binding across a change of business routing mode.
 func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed bool, removed []string, retireAll bool) {
@@ -176,21 +193,12 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 	var capacity int64
 	if index := s.enabledProxies.Load(); cfg.Enabled {
 		for _, entry := range cfg.Proxies {
-			url := strings.TrimSpace(entry.ProxyURL)
-			if entry.ProxyID > 0 && index != nil {
-				url = (*index)[entry.ProxyID]
-			} else if entry.ProxyID == 0 && url != "" {
-				// 手填出口只在运行时分配稳定的负数标识，供重试、在途计数和 Live 续接使用。
-				entry.ProxyID = entry.RouteID()
-			} else {
+			url := index.resolve(entry)
+			if url == "" {
 				continue
 			}
-			if url == "" || entry.Concurrency <= 0 {
-				continue
-			}
-			if _, err := security.ParseProxyURL(url); err != nil {
-				continue
-			}
+			// 手填出口只在运行时分配稳定的负数标识，供重试、在途计数和 Live 续接使用。
+			entry.ProxyID = entry.RouteID()
 			// 国家标注只保存在配置和监控快照中，不参与运行时线路比较。
 			entry.CountryCode = ""
 			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: cfg.IsDraining(entry)})

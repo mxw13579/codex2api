@@ -342,6 +342,7 @@
     }
   },
   "common": {
+    "cancel": "取消",
     "refresh": "重新整理",
     "loading": "載入中…",
     "frontendBuildVersion": "前端建置：{{version}}",

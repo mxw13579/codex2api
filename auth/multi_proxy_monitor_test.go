@@ -193,7 +193,7 @@ func TestMultiProxyMonitorSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"synthetic", "private", "proxy_id", "last_success_at", "RouteURL", "route_url"} {
+	for _, forbidden := range []string{"synthetic", "private", "proxy_id", "proxy_url", "last_success_at", "RouteURL", "route_url"} {
 		if strings.Contains(string(data), forbidden) {
 			t.Fatal("unexpected private or optional field in JSON")
 		}
@@ -202,7 +202,7 @@ func TestMultiProxyMonitorSnapshot(t *testing.T) {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range strings.Fields(`index endpoint available concurrency occupied sticky_sessions dispatches_60s
+	for _, key := range strings.Fields(`index endpoint draining available concurrency occupied sticky_sessions dispatches_60s
 		success_60s success_10s total_dispatches total_success total_429 total_5xx total_transport_errors
 		total_dial_timeouts errors_60s last_error_at last_error buckets_5s ws_busy ws_idle ws_dialing`) {
 		if _, ok := fields[key]; !ok {

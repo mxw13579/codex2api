@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/config"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -19,19 +21,49 @@ import (
 
 const observationCompleted = `{"type":"response.completed","response":{"id":"resp_observation","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic-success"}]}],"usage":{"input_tokens":81,"output_tokens":17,"total_tokens":98,"input_tokens_details":{"cached_tokens":31},"output_tokens_details":{"reasoning_tokens":7}}}}`
 
-func setObservationMode(t *testing.T, h *spAcceptanceHarness, single bool) {
+func newObservationWSHarness(t *testing.T, route *spAcceptanceHarness, retries int) (*spAcceptanceHarness, func(bool)) {
 	t.Helper()
-	if h.account.MultiProxyEnabled() == !single {
-		return
+	store, multi, db := newMultiProxyTestStore(t, &database.SystemSettings{MaxConcurrency: 1, TestConcurrency: 1}, 2, route.proxyURL)
+	store.SetMaxRetries(retries)
+	store.SetMaxRateLimitRetries(0)
+	id, err := db.InsertAccountWithCredentials(t.Context(), "synthetic", map[string]any{
+		"access_token": "synthetic-access-only", "account_id": route.account.AccountID,
+		"plan_type": route.account.PlanType, "custom_headers": route.account.CustomHeaders,
+	}, route.proxyURL)
+	if err != nil {
+		t.Fatal(err)
 	}
-	cfg := auth.MultiProxyConfig{}
-	if !single {
-		cfg.Enabled = true
-		cfg.Proxies = []auth.MultiProxyEntry{{ProxyURL: h.proxyURL, Concurrency: 2}}
+	if err := store.LoadAccountByID(t.Context(), id); err != nil {
+		t.Fatal(err)
 	}
-	if !h.store.ApplyAccountMultiProxy(h.account.ID(), cfg) {
-		t.Fatal("could not change proxy mode")
+	h := &spAcceptanceHarness{
+		store: store, account: store.FindByID(id), proxyURL: route.proxyURL,
+		handler: NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil),
 	}
+	seedMultiProxyTransports(t, h.account, route)
+	setMode := func(single bool) {
+		t.Helper()
+		if h.account.MultiProxyEnabled() == !single {
+			return
+		}
+		cfg := multi
+		if single {
+			cfg = auth.MultiProxyConfig{}
+		}
+		// WS retries can reconcile dispatch state from SQLite. Keep the same
+		// pool ID across mode changes so the original counters are restored.
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpdateCredentials(t.Context(), id, map[string]any{auth.MultiProxyCredentialKey: string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		if !store.ApplyAccountMultiProxy(id, cfg) {
+			t.Fatal("could not change proxy mode")
+		}
+	}
+	return h, setMode
 }
 
 func observationFailure(code string) string {
@@ -237,16 +269,17 @@ func TestProxyObservationNativeWS(t *testing.T) {
 		{"server_is_overloaded", 1, 1, false},
 	} {
 		t.Run(fmt.Sprintf("%s/retries=%d", tc.code, tc.retries), func(t *testing.T) {
-			h := spAcceptanceNewHarness(t, tc.retries, nil, func(w http.ResponseWriter, _ *http.Request, _ int) {
+			route := spAcceptanceNewHarness(t, tc.retries, nil, func(w http.ResponseWriter, _ *http.Request, _ int) {
 				spAcceptanceFlush(w, spAcceptanceFrame(observationCompleted))
 			})
+			h, setMode := newObservationWSHarness(t, route, tc.retries)
 			// Use the same account and URL for both modes, then restore the
 			// initial mode and verify that its HTTP history is still isolated.
-			setObservationMode(t, h, !tc.singleWS)
+			setMode(!tc.singleWS)
 			if w := invokeResponsesWithBody(t, h.handler, spAcceptanceBody); w.Code != 200 {
 				t.Fatalf("initial HTTP request returned %d", w.Code)
 			}
-			setObservationMode(t, h, tc.singleWS)
+			setMode(tc.singleWS)
 			settings := CurrentRuntimeSettings()
 			settings.CodexWSHideErrors = false
 			settings.CodexWSSilentRetry = false
@@ -315,10 +348,10 @@ func TestProxyObservationNativeWS(t *testing.T) {
 			} else {
 				checkObservationUsage(t, e, 1, 13, 0, 5)
 			}
-			setObservationMode(t, h, !tc.singleWS)
+			setMode(!tc.singleWS)
 			httpSnapshot := observationSnapshot(t, h, !tc.singleWS)
 			e = httpSnapshot.Exits[0]
-			if h.calls.Load() != 1 || e.HTTPSuccess60s != 1 || e.WSSent60s != 0 || e.Errors60s != 0 || e.TotalDispatches != 1 {
+			if route.calls.Load() != 1 || e.HTTPSuccess60s != 1 || e.WSSent60s != 0 || e.Errors60s != 0 || e.TotalDispatches != 1 {
 				t.Error("WS results crossed into the other mode's HTTP counters")
 			}
 			checkObservationUsage(t, e, 1, 81, 17, 31)

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -77,6 +78,40 @@ func TestMultiProxyDrainReloadAndBindingSources(t *testing.T) {
 	}
 	if a.MultiProxyURL(1) != "" || a.AcquireMultiProxy(t.Context(), "other", "", 0, false, nil) != nil {
 		t.Fatal("removing one route released another's lease")
+	}
+}
+
+func TestMultiProxyDrainIndexesAndRevision(t *testing.T) {
+	s, a := newThreeProxyTestStore(t)
+	row := &database.AccountRow{ID: a.ID(), ProxyURL: a.ProxyURL, Credentials: map[string]any{
+		MultiProxyCredentialKey: `{"enabled":true,"proxies":[{"proxy_id":3,"concurrency":1},{"proxy_id":2,"concurrency":1},{"proxy_id":1,"concurrency":1}],"draining_ids":[1,3]}`,
+	}}
+	cfg := ParseMultiProxyConfig(row.GetCredential(MultiProxyCredentialKey))
+	s.ApplyAccountMultiProxy(a.ID(), cfg)
+	lease := a.AcquireMultiProxy(t.Context(), "busy", multiProxyTestURL(3), 0, true, nil)
+	if lease == nil {
+		t.Fatal("missing draining lease")
+	}
+	defer lease.Release()
+	r := s.AccountEgressRuntime(t.Context(), row)
+	if r.Revision != row.EgressRevision() || !slices.Equal(r.DrainingIDs, []int64{1, 3}) || !slices.Equal(r.DrainingIndexes, []int{0, 2}) ||
+		!slices.Equal(r.RemovableIDs, []int64{1}) || !slices.Equal(r.RemovableIndexes, []int{2}) {
+		t.Fatal("drain IDs or display indexes do not match the configuration revision")
+	}
+	lease.Release()
+	// Even a reorder invalidates the old row's display indexes.
+	next := cfg
+	next.Proxies = slices.Clone(cfg.Proxies)
+	next.Proxies[0], next.Proxies[1] = next.Proxies[1], next.Proxies[0]
+	s.ApplyAccountMultiProxy(a.ID(), next)
+	r = s.AccountEgressRuntime(t.Context(), row)
+	if r.CanSwitch || len(r.RemovableIDs) != 0 || len(r.RemovableIndexes) != 0 {
+		t.Fatal("stale configuration advertised a removal or switch")
+	}
+	saved := false
+	err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error { saved = true; return nil })
+	if saved || !errors.Is(err, database.ErrEgressConflict) {
+		t.Fatal("stale guarded configuration was not rejected before saving")
 	}
 }
 
@@ -180,6 +215,12 @@ func TestMultiProxyPromotionAdmissionAndRollback(t *testing.T) {
 	lease, _ := a.AcquireFixedProxy(a.ProxyURL, nil)
 	finishWorker := lease.Hold()
 	lease.Release()
+	for _, entry := range []MultiProxyEntry{{ProxyID: 2, Concurrency: 1}, {ProxyID: 1}, {ProxyURL: a.ProxyURL}} {
+		other := MultiProxyConfig{Enabled: true, Proxies: []MultiProxyEntry{entry}}
+		if err := s.CommitAccountEgress(t.Context(), row, other, a.ProxyURL, false, func() error { return nil }); err != busyConflict {
+			t.Fatal("promotion discarded a busy fixed route missing from the usable exits")
+		}
+	}
 	failure := errors.New("fixture rollback")
 	err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error {
 		if reserveOccupiedAccountSlot(a, 1) {

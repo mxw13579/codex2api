@@ -88,7 +88,7 @@ func TestHTTPConnStatsNoTransportReport(t *testing.T) {
 func TestHTTPConnStatsObservation(t *testing.T) {
 	withResin(t, nil)
 	const path = "/backend-api/codex/responses"
-	for _, mode := range []string{"single", "multi"} {
+	for _, mode := range []string{"single", "multi", "manual"} {
 		t.Run(mode, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == path {
@@ -101,18 +101,28 @@ func TestHTTPConnStatsObservation(t *testing.T) {
 			defer server.Close()
 			client := server.Client()
 			client.Timeout = 5 * time.Second
-			store := auth.NewStore(nil, nil, nil)
-			defer store.Stop()
+			var store *auth.Store
+			var cfg auth.MultiProxyConfig
 			account := &auth.Account{DBID: 901234568, ProxyURL: server.URL}
 			if mode == "multi" {
-				account.SetMultiProxyConfig(auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{
-					{ProxyURL: server.URL, Concurrency: 1},
-				}})
+				store, cfg, _ = newMultiProxyTestStore(t, nil, 1, server.URL)
+			} else {
+				store = auth.NewStore(nil, nil, nil)
+				defer store.Stop()
+				if mode == "manual" {
+					cfg = auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{{ProxyURL: server.URL, Concurrency: 1}}}
+				}
+			}
+			if cfg.Enabled {
+				account.SetMultiProxyConfig(cfg)
 			}
 			store.AddAccount(account)
 			var attempt multiProxyAttempt
-			if mode == "multi" {
+			if cfg.Enabled {
 				attempt.lease = account.AcquireMultiProxy(t.Context(), "", server.URL, 0, true, nil)
+				if attempt.lease == nil || attempt.lease.ProxyID != cfg.Proxies[0].RouteID() {
+					t.Fatal("missing HTTP lease for the configured proxy")
+				}
 			} else {
 				attempt.single, _ = account.AcquireFixedProxy(server.URL, nil)
 			}

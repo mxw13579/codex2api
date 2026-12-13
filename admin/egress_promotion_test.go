@@ -55,6 +55,7 @@ func TestMultiProxyPromotionQuickSettings(t *testing.T) {
 	finish := startFixedRequestA(t, a)
 	f.expectPromotionConflict(t, onlyB, "", "在途")
 	f.patch(t, `"proxy_url":null,`+manualProxyFields(manualEntryA, manualEntryB), "", http.StatusOK)
+	f.expectPromotionConflict(t, onlyB, "", "在途")
 	fresh := a.AcquireMultiProxy(t.Context(), "fresh", manualEgressA, 0, false, nil)
 	if fresh == nil || fresh.URL != manualEgressB {
 		t.Fatal("fresh request should use B while fixed A is full")

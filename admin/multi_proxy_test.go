@@ -257,6 +257,45 @@ func TestMultiProxyCapacityAndBindingsAfterProxyChanges(t *testing.T) {
 	}
 }
 
+func TestMultiProxyDrainingCapacity(t *testing.T) {
+	db := newTestAdminDB(t)
+	cfg := multiProxyFixture(t, db)
+	id := insertTestAccount(t, db)
+	store := newAdminProxyTestStore(t, db)
+	if err := store.LoadAccountByID(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{db: db, store: store}
+	if rec := patchAccountScheduler(t, h, id, `{"multi_proxy":`+cfg+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("configure pool exits: status %d", rec.Code)
+	}
+	row, err := db.GetAccountByID(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := gjson.Get(cfg, "proxies.0.proxy_id").Int()
+	for _, fields := range []string{`"draining_ids":null`, fmt.Sprintf(`"draining_ids":[%d,%d]`, first, first)} {
+		body := fmt.Sprintf(`{%s,"expected_revision":%q}`, fields, row.EgressRevision())
+		if rec := patchAccountScheduler(t, h, id, body); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid drain: status %d", rec.Code)
+		}
+	}
+	body := fmt.Sprintf(`{"draining_ids":[%d],"expected_revision":%q}`, first, row.EgressRevision())
+	if rec := patchAccountScheduler(t, h, id, body); rec.Code != http.StatusOK {
+		t.Fatalf("drain pool exit: status %d", rec.Code)
+	}
+	for _, unloaded := range []bool{false, true} {
+		if unloaded {
+			store.RemoveAccount(id)
+		}
+		page := invokeListAccounts(t, h, "/api/admin/accounts?view=page&channel=codex")
+		item := gjson.GetBytes(page.Body.Bytes(), "accounts.0")
+		if page.Code != http.StatusOK || item.Get("multi_proxy").Raw != cfg || item.Get("base_concurrency_effective").Int() != 5 {
+			t.Fatalf("unloaded=%t: draining exit counted or editable config changed", unloaded)
+		}
+	}
+}
+
 func TestMultiProxyMonitorEndpoint(t *testing.T) {
 	store := auth.NewStore(nil, nil, nil)
 	t.Cleanup(store.Stop)
@@ -274,10 +313,18 @@ func TestMultiProxyMonitorEndpoint(t *testing.T) {
 	}
 	defer lease.Release()
 	lease.RecordResult(0, "dial_timeout")
-	for ids, want := range map[string]int{"9001,9002,9003": 200, "": 400, "x": 400, "0": 400} {
+	ids := make([]string, accountListPageMax+1)
+	for i := range ids {
+		ids[i] = strconv.Itoa(9001 + i)
+	}
+	for selection, want := range map[string]int{
+		"9001,9002,9003": 200, "": 400, "x": 400, "0": 400,
+		strings.Join(ids[:accountListPageMax], ","): 200,
+		strings.Join(ids, ","):                      400,
+	} {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/accounts/proxy-monitor?ids="+ids, nil)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/accounts/proxy-monitor?ids="+selection, nil)
 		h.GetAccountProxyMonitor(c)
 		if w.Code != want || strings.Contains(w.Body.String(), "secret") {
 			t.Fatalf("unexpected status %d or leaked credential", w.Code)
@@ -371,6 +418,7 @@ func TestMultiProxyRejectsInvalidRequestsBeforeWrite(t *testing.T) {
 	for name, entries := range map[string]string{
 		"empty":     `[]`,
 		"bad-id":    `[{"proxy_id":0,"concurrency":1}]`,
+		"both":      `[{"proxy_id":1,"proxy_url":"http://fixture.invalid:8080","concurrency":1}]`,
 		"zero":      `[{"proxy_id":1,"concurrency":0}]`,
 		"negative":  `[{"proxy_id":1,"concurrency":-1}]`,
 		"duplicate": `[{"proxy_id":1,"concurrency":1},{"proxy_id":1,"concurrency":2}]`,

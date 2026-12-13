@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { api } from "../api.ts";
-import { proxyMonitorSaveError } from "../hooks/useProxyMonitor.ts";
+import { isProxyMonitorAccount, proxyMonitorSaveError } from "../hooks/useProxyMonitor.ts";
 import { buildProxyBindingContext } from "./accountProxyBinding.ts";
 import {
   compactProxyRows, createProxyMonitorReader, overloadRate, proxyExitControls, proxyMinuteScale, proxyMinuteTrend,
@@ -54,6 +54,26 @@ test("the compact list surfaces dial problems without changing the detail order 
   assert.equal(proxyMonitorTotals(rows).errors, 6);
   assert.equal(proxyMonitorTotals(rows).active, 0);
   assert.deepEqual(rows.map((row) => row.index), [0, 1, 2, 3, 4, 5]);
+});
+
+test("monitor eligibility matches both single and multi-exit Codex accounts", () => {
+  assert.equal(isProxyMonitorAccount({ id: 42 }), true);
+  assert.equal(isProxyMonitorAccount(mix().detail), true);
+  for (const flag of ["openai_responses_api", "grok_api", "claude_api", "antigravity_api", "kiro_api", "opencode_api", "agent_identity"]) {
+    assert.equal(isProxyMonitorAccount({ ...mix().detail, [flag]: true }), false, flag);
+  }
+});
+
+test("pool samples use their own IDs for probe results after reordering", () => {
+  const ctx = buildProxyBindingContext({ proxies: [
+    { id: 22, url: "http://second.example:1080", test_status: "success", test_location: "日本·东京", test_ip: "192.0.2.1" },
+    { id: 9, url: "http://bad.example:8080", test_status: "error", test_location: "US", test_ip: "192.0.2.2" },
+  ] });
+  const account = { multi_proxy: { enabled: true, proxies: [{ proxy_id: 9 }, { proxy_id: 22 }] } };
+  const rows = proxyMonitorRows(account, ctx, { exits: [exit(1, { proxy_id: 9 }), exit(0, { proxy_id: 22 })] });
+  assert.deepEqual(rows.map(row => row.displayId), [22, 9]);
+  assert.deepEqual(rows.map(row => row.country), ["JP", ""]);
+  assert.deepEqual(rows.map(row => row.ip), ["192.0.2.1", undefined]);
 });
 
 test("manual exits use config indices and never expose the proxy URI, credentials, labels or raw errors", () => {
@@ -233,11 +253,11 @@ test("12 five-second buckets sum only successes in oldest-to-newest order", () =
   assert.deepEqual(buckets[11].parts.map((row) => row.index), [0, 1]);
 });
 
-function mix(draining = [], removable = []) {
+function mix(draining = [], removable = [], poolOnly = false) {
   const proxies = [
     { proxy_id: 31, concurrency: 3 },
-    { proxy_url: "socks5://manual.example:1080", concurrency: 2 },
-    { proxy_url: "http://other.example:80", concurrency: 4 },
+    poolOnly ? { proxy_id: 58, concurrency: 2 } : { proxy_url: "socks5://manual.example:1080", concurrency: 2 },
+    poolOnly ? { proxy_id: 7, concurrency: 4 } : { proxy_url: "http://other.example:80", concurrency: 4 },
     { proxy_id: 16, concurrency: 1 },
   ];
   const ids = (indexes) => indexes.map(index => proxies[index].proxy_id).filter(Boolean);
@@ -252,7 +272,7 @@ function mix(draining = [], removable = []) {
   const snapshot = {
     sampled_at: "2026-01-01T00:00:00Z",
     exits: proxies.map(({ proxy_id, concurrency }, index) => exit(index, {
-      proxy_id, concurrency, draining: draining.includes(index),
+      ...(proxy_id !== undefined && { proxy_id }), concurrency, draining: draining.includes(index),
       endpoint: ["pool.example:80", "manual.example:1080", "other.example:80", "pool.example:81"][index],
     })),
   };
@@ -307,6 +327,21 @@ test("shared endpoints display only the sampled country without borrowing creden
   const rows = proxyMonitorRows({ multi_proxy: { enabled: true, proxies } }, ctx, { exits });
   assert.deepEqual(rows.map(row => row.country), ["GB", ""]);
   assert.doesNotMatch(JSON.stringify(rows), /first|second|displayId|192\.0\.2/);
+});
+
+test("managed exits use the complete ID set, independent of snapshot and runtime order", () => {
+  const { detail, snapshot } = mix([1, 3], [1], true);
+  snapshot.exits.reverse();
+  detail.egress_runtime.draining_ids.reverse();
+  const controls = proxyExitControls(detail, snapshot);
+  const expected = (draining_ids) => ({ expected_revision: "rev-A", draining_ids });
+  assert.deepEqual(controls.patch(0, "drain"), expected([16, 31, 58]));
+  assert.deepEqual(controls.patch(2, "drain"), expected([7, 16, 58]));
+  assert.deepEqual(controls.patch(1, "cancel"), expected([16]));
+  assert.deepEqual(controls.patch(3, "cancel"), expected([58]));
+  assert.deepEqual(detail.egress_runtime.draining_ids, [16, 58]);
+  detail.egress_runtime.removable_ids = [16];
+  assert.equal(proxyExitControls(detail, snapshot), null);
 });
 
 test("drain and cancel replace the full set of configuration positions, including manual exits", () => {
@@ -365,6 +400,10 @@ test("missing, legacy, incomplete and misaligned samples cannot enable writes", 
     ({ detail }) => delete detail.egress_runtime,
     ({ detail }) => { detail.egress_runtime.revision = " "; },
     ({ detail }) => { detail.multi_proxy.enabled = false; },
+    ({ detail }) => delete detail.egress_runtime.draining_ids,
+    ({ detail }) => delete detail.egress_runtime.removable_ids,
+    ({ detail }) => { detail.egress_runtime.draining_ids = [31]; },
+    ({ detail }) => { detail.egress_runtime.removable_ids = [31]; detail.egress_runtime.removable_indexes = [0]; },
     ({ detail }) => delete detail.egress_runtime.draining_indexes,
     ({ detail }) => { detail.egress_runtime.removable_indexes = [4]; },
     ({ detail }) => { detail.egress_runtime.draining_indexes = [1, 1]; },
@@ -375,6 +414,9 @@ test("missing, legacy, incomplete and misaligned samples cannot enable writes", 
     ({ snapshot }) => { snapshot.exits[2].index = -1; },
     ({ snapshot }) => { snapshot.exits[0].proxy_id = 16; },
     ({ snapshot }) => { snapshot.exits[1].proxy_id = 31; },
+    ({ snapshot }) => delete snapshot.exits[0].proxy_id,
+    ({ detail, snapshot }) => { detail.multi_proxy.proxies[0].proxy_id = snapshot.exits[0].proxy_id = 0; },
+    ({ detail, snapshot }) => { detail.multi_proxy.proxies[0].proxy_id = snapshot.exits[0].proxy_id = 16; },
     ({ snapshot }) => { snapshot.exits[1].endpoint = "other.example:1080"; },
     ({ snapshot }) => { snapshot.exits[1].concurrency = 6; },
     ({ snapshot }) => { snapshot.exits[1].draining = false; },
@@ -453,16 +495,53 @@ test("a failed or wrong-account detail invalidates controls and an aborted read 
   await assert.rejects(old, { name: "AbortError" });
 });
 
-test("only a structured scheduler 409 supplies the monitor conflict message", async (t) => {
+function mockAdminAPI(t) {
   const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } });
   t.after(() => {
     if (storage) Object.defineProperty(globalThis, "localStorage", storage);
     else delete globalThis.localStorage;
   });
+  return t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
+}
+
+test("batch reads scope history to the open account; writes send only public fields", async t => {
+  const responses = mockAdminAPI(t);
+  const { detail, snapshot } = mix([1], [1]);
+  detail.multi_proxy.proxies[0].extra = "not a scheduler field";
+  detail.multi_proxy.proxies[2].country_code = "JP";
+  const signal = new AbortController().signal;
+  for (const id of [undefined, 42]) {
+    responses.mock.mockImplementationOnce(async (path, init) => {
+      assert.equal(path, `/api/admin/accounts/proxy-monitor?ids=41,42&observations=1${id ? "&detail_id=42" : ""}`);
+      assert.equal(init.signal, signal);
+      return Response.json({ accounts: { 42: snapshot } });
+    });
+    assert.deepEqual((await api.getAccountProxyMonitor([41, 42], signal, id)).accounts[42], snapshot);
+  }
+  const controls = proxyExitControls(detail, snapshot);
+  for (const [index, action, payload] of [
+    [3, "drain", { draining_indexes: [1, 3] }],
+    [1, "cancel", { draining_indexes: [] }],
+    [1, "remove", { multi_proxy: { enabled: true, proxies: [
+      { proxy_id: 31, concurrency: 3 }, { proxy_url: "http://other.example:80", concurrency: 4, country_code: "JP" }, { proxy_id: 16, concurrency: 1 },
+    ] } }],
+  ]) {
+    responses.mock.mockImplementationOnce(async (path, init) => {
+      assert.equal(path, "/api/admin/accounts/42/scheduler");
+      assert.equal(init.method, "PATCH");
+      assert.deepEqual(JSON.parse(init.body), { expected_revision: "rev-A", ...payload });
+      return Response.json({});
+    });
+    await api.updateAccountScheduler(42, controls.patch(index, action));
+  }
+  assert.equal(responses.mock.callCount(), 5);
+});
+
+test("only a structured scheduler 409 supplies the monitor conflict message", async (t) => {
+  const responses = mockAdminAPI(t);
   const reason = "出口仍有请求占用，请稍后重试。";
   const body = JSON.stringify({ error: reason });
-  const responses = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected request"); });
   for (const [status, text, expected] of [
     [409, body, { kind: "conflict", message: reason }],
     [409, "", { kind: "conflict" }],
@@ -487,7 +566,11 @@ test("monitor translations have the same keys and interpolation variables", () =
   }
   const [zh, tw, en] = ["zh", "zh-TW", "en"].map((language) => {
     const file = new URL(`../locales/${language}.json`, import.meta.url);
-    const labels = JSON.parse(readFileSync(file, "utf8")).accounts.proxyMonitor;
+    const { accounts, common } = JSON.parse(readFileSync(file, "utf8"));
+    for (const value of [common.cancel, common.refresh, common.loading, accounts.multiProxyRemove, accounts.multiProxyUnknownCountry]) {
+      assert.ok(value?.trim(), language);
+    }
+    const labels = accounts.proxyMonitor;
     for (const key of ["wsHandshakes", "wsHandshakeFailures", "wsReadFailures", "wsIdleFailedFrames",
       "wsPeerCloses", "wsReused", "retryOverloadTrend", "cached", "retries"]) {
       assert.ok(labels[key]?.trim(), `${language} ${key}`);

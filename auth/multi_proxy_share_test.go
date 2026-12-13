@@ -40,9 +40,10 @@ func newMultiProxyShareStore(t *testing.T, engine string, spread bool) (*Store, 
 	store.SetSchedulerMode("round_robin")
 	store.SetSessionAffinitySpread(spread)
 	store.SetMaxConcurrency(84)
+	reloadMultiProxyTestPool(t, store, 1)
 
 	cfg := MultiProxyConfig{Enabled: true, Proxies: []MultiProxyEntry{
-		{ProxyURL: multiProxyTestURL(1), Concurrency: 84},
+		{ProxyID: 1, Concurrency: 84},
 		{ProxyURL: multiProxyTestURL(2), Concurrency: 84},
 	}}
 	accounts := []*Account{
@@ -140,7 +141,7 @@ func TestMultiProxyShareStrictSessionTraffic(t *testing.T) {
 						t.Fatal("missing lease")
 					}
 					url = lease.URL
-					if url == cfg.Proxies[0].ProxyURL {
+					if lease.ProxyID == cfg.Proxies[0].RouteID() {
 						exits[0]++
 					} else {
 						exits[1]++
@@ -185,7 +186,8 @@ func TestMultiProxyShareLegacyStrictSpreadLazy(t *testing.T) {
 
 	const key = "strict-lazy-bound"
 	exit := cfg.Proxies[1]
-	store.BindSessionAffinity(key, multi, exit.ProxyURL)
+	exitURL := multi.MultiProxyURL(exit.RouteID())
+	store.BindSessionAffinity(key, multi, exitURL)
 	cfg.DrainingIDs = []int64{exit.RouteID()}
 	if !store.ApplyAccountMultiProxy(multi.DBID, cfg) {
 		t.Fatal("could not drain the bound exit")
@@ -195,12 +197,12 @@ func TestMultiProxyShareLegacyStrictSpreadLazy(t *testing.T) {
 		t.Fatal("strict continuation lost its bound account during drain")
 	}
 	defer store.Release(selected)
-	if selected != multi || preferred != exit.ProxyURL {
+	if selected != multi || preferred != exitURL {
 		t.Fatal("strict continuation changed account or preferred exit during drain")
 	}
 	lease := selected.AcquireMultiProxy(t.Context(), key, preferred, 0, true, nil)
 	defer lease.Release()
-	if lease == nil || lease.URL != exit.ProxyURL {
+	if lease == nil || lease.ProxyID != exit.RouteID() || lease.URL != exitURL {
 		t.Fatal("strict continuation failed to lease the bound draining exit")
 	}
 }

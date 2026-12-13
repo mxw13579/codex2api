@@ -20,24 +20,46 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth.Store, *auth.Account) {
+func newMultiProxyTestDB(t *testing.T) *database.DB {
 	t.Helper()
 	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "multi.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	insert := func(route *spAcceptanceHarness, limit int64) auth.MultiProxyEntry {
-		t.Helper()
-		id, err := db.InsertProxy(t.Context(), route.proxyURL, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return auth.MultiProxyEntry{ProxyID: id, Concurrency: limit}
+	return db
+}
+
+func registerMultiProxyEntry(t *testing.T, db *database.DB, route string, limit int64) auth.MultiProxyEntry {
+	t.Helper()
+	id, err := db.InsertProxy(t.Context(), route, "")
+	if err != nil {
+		t.Fatal(err)
 	}
+	return auth.MultiProxyEntry{ProxyID: id, Concurrency: limit}
+}
+
+func newMultiProxyTestStore(t *testing.T, settings *database.SystemSettings, limit int64, routes ...string) (*auth.Store, auth.MultiProxyConfig, *database.DB) {
+	t.Helper()
+	db := newMultiProxyTestDB(t)
+	store := auth.NewStore(db, nil, settings)
+	t.Cleanup(store.Stop)
+	cfg := auth.MultiProxyConfig{Enabled: true}
+	for _, route := range routes {
+		cfg.Proxies = append(cfg.Proxies, registerMultiProxyEntry(t, db, route, limit))
+	}
+	if err := store.ReloadProxyPool(); err != nil {
+		t.Fatal(err)
+	}
+	return store, cfg, db
+}
+
+func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth.Store, *auth.Account) {
+	t.Helper()
+	db := newMultiProxyTestDB(t)
 	settings, err := json.Marshal(auth.MultiProxyConfig{
 		Enabled: true,
-		Proxies: []auth.MultiProxyEntry{insert(a, 1), insert(b, 2)},
+		Proxies: []auth.MultiProxyEntry{registerMultiProxyEntry(t, db, a.proxyURL, 1), registerMultiProxyEntry(t, db, b.proxyURL, 2)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +84,12 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		t.Fatal(err)
 	}
 	account := store.FindByID(id)
+	seedMultiProxyTransports(t, account, a, b)
+	return store, account
+}
 
+func seedMultiProxyTransports(t *testing.T, account *auth.Account, routes ...*spAcceptanceHarness) {
+	t.Helper()
 	seed := func(key string, entry *poolEntry) {
 		old, existed := clientPool.Swap(key, entry)
 		t.Cleanup(func() {
@@ -80,7 +107,7 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		return nil, errors.New("direct request denied")
 	})
 	for _, prefix := range []string{"", "account-bound|"} {
-		for _, route := range []*spAcceptanceHarness{a, b} {
+		for _, route := range routes {
 			entry, ok := clientPool.Load(prefix + clientPoolKey(route.account, route.proxyURL, codexTransportModeStandard))
 			if !ok {
 				t.Fatal("missing loopback transport")
@@ -90,9 +117,8 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		entry := &poolEntry{client: &http.Client{Transport: deny}}
 		entry.touch()
 		seed(prefix+clientPoolKey(account, "", codexTransportModeStandard), entry)
-		seed(prefix+clientPoolKey(a.account, "", codexTransportModeStandard), entry)
+		seed(prefix+clientPoolKey(routes[0].account, "", codexTransportModeStandard), entry)
 	}
-	return store, account
 }
 
 func TestMultiProxyOverflowSummary(t *testing.T) {
@@ -207,19 +233,31 @@ func TestMultiProxyStickyTransportRetry(t *testing.T) {
 
 func TestMultiProxyMonitorNativeWS(t *testing.T) {
 	withResin(t, nil)
+	t.Run("pool", func(t *testing.T) {
+		const route = "socks5h://127.0.0.1:1080"
+		store, cfg, _ := newMultiProxyTestStore(t, nil, 2, route)
+		testMultiProxyMonitorNativeWS(t, store, cfg, route)
+	})
+	t.Run("manual", func(t *testing.T) {
+		const route = "socks5h://manual.invalid:1080"
+		store := auth.NewStore(nil, nil, nil)
+		t.Cleanup(store.Stop)
+		cfg := auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{{ProxyURL: route, Concurrency: 2}}}
+		testMultiProxyMonitorNativeWS(t, store, cfg, route)
+	})
+}
+
+func testMultiProxyMonitorNativeWS(t *testing.T, store *auth.Store, cfg auth.MultiProxyConfig, route string) {
 	original := WebsocketExecuteFunc
 	t.Cleanup(func() { WebsocketExecuteFunc = original })
-	const route = "socks5h://manual.invalid:1080"
 	WebsocketExecuteFunc = func(_ context.Context, _ *auth.Account, _ []byte, _, proxyURL, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
 		if proxyURL != route {
 			t.Error("unexpected egress")
 		}
 		return nativeWSResponse("resp_monitor_success"), nil
 	}
-	store := auth.NewStore(nil, nil, nil)
-	t.Cleanup(store.Stop)
 	account := &auth.Account{DBID: 940003, AccessToken: "synthetic", PlanType: "plus"}
-	account.SetMultiProxyConfig(auth.MultiProxyConfig{Enabled: true, Proxies: []auth.MultiProxyEntry{{ProxyURL: route, Concurrency: 2}}})
+	account.SetMultiProxyConfig(cfg)
 	store.AddAccount(account)
 	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
 	router := gin.New()
@@ -232,6 +270,9 @@ func TestMultiProxyMonitorNativeWS(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		exit := store.MultiProxySnapshots([]int64{account.DBID}, time.Now())[account.DBID].Exits[0]
+		if exit.ProxyID != cfg.Proxies[0].ProxyID || exit.RouteURL != route {
+			t.Fatal("WS result attributed to the wrong route")
+		}
 		if exit.TotalDispatches == 1 && exit.TotalSuccess == 1 && exit.Errors60s == 0 && exit.Occupied == 0 {
 			return
 		}
