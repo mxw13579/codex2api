@@ -3045,6 +3045,7 @@
       },
       "actions": {
         "agent_preserved": "Agent signals agree; skipped the default Codex template",
+        "client_prefixed": "Added the default Codex template before existing client instructions",
         "client_preserved": "Kept existing client instructions",
         "developer_added": "Added developer instructions",
         "default_added": "Added the default Codex template",
@@ -5744,7 +5745,7 @@
     "clientCompatModeDesc": "preserve is the default and keeps the client UA; auto upgrades only outdated Codex CLI/TUI UA; force always uses a server-generated UA.",
     "clientCompatAuto": "Auto Compat",
     "clientCompatSmart": "Codex Smart Compatibility",
-    "clientCompatSmartDesc": "When the declared agent matches the request structure, Smart updates the outbound Codex version to the latest synced version without downgrading. Other matched clients keep their original UA. If identification is uncertain, Smart uses the configured minimum CLI version as its baseline. Valid system instructions suppress the default Codex template. Explicit rewrite rules and account headers still take precedence.",
+    "clientCompatSmartDesc": "When the declared agent matches the request structure, Smart skips the default Codex template and updates the outbound Codex version to the latest synced version without downgrading. Other matched clients keep their original UA. If Smart cannot identify the client reliably, it uses the configured minimum CLI version as its baseline and places any matching default Codex template before the client’s existing system or developer instructions without replacing them. Explicit rewrite rules and account headers still take precedence.",
     "clientCompatPreserve": "Preserve Client",
     "clientCompatForce": "Force Simulated",
     "codexMinCliVersion": "Minimum CLI Version",

@@ -34,7 +34,7 @@ test('each locale covers smart mode and all supported audit values', () => {
     kind: ['kinds', ['unknown', 'pi', 'opencode', 'claude_code', 'omp', 'dsh', 'codex', 'sdk']],
     status: ['statuses', ['unknown', 'uncertain', 'consistent', 'conflicting']],
     protocol: ['protocols', ['responses', 'chat_completions', 'messages']],
-    prompt_action: ['actions', ['agent_preserved', 'client_preserved', 'developer_added', 'default_added', 'not_added']],
+    prompt_action: ['actions', ['agent_preserved', 'client_prefixed', 'client_preserved', 'developer_added', 'default_added', 'not_added']],
   }
   for (const lang of ['zh', 'en', 'zh-TW']) {
     const { settings, usage } = JSON.parse(readFileSync(new URL(`../locales/${lang}.json`, import.meta.url), 'utf8'))

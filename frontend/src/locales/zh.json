@@ -3045,6 +3045,7 @@
       },
       "actions": {
         "agent_preserved": "Agent 特征一致，跳过 Codex 默认模板",
+        "client_prefixed": "已在客户端原有指令前加入 Codex 默认模板",
         "client_preserved": "保留客户端已有指令",
         "developer_added": "已添加开发者指令",
         "default_added": "已添加 Codex 默认模板",
@@ -5739,7 +5740,7 @@
     "clientCompatModeDesc": "默认 preserve 保留客户端 UA；auto 只升级过旧 Codex CLI/TUI UA；force 始终使用服务端模拟 UA。",
     "clientCompatAuto": "自动兼容",
     "clientCompatSmart": "Codex 智能兼容",
-    "clientCompatSmartDesc": "Smart：当 Agent 声明与请求结构一致时，Codex 出站版本跟随最新同步版本（只升不降），其他客户端保留原 UA。无法确认时按后台最低 CLI 版本兜底。已有有效系统指令时不追加 Codex 默认模板。显式改写规则和账号头设置仍优先。",
+    "clientCompatSmartDesc": "Smart：当 Agent 声明与请求结构一致时，跳过 Codex 默认模板，Codex 出站版本跟随最新同步版本（只升不降），其他客户端保留原 UA。无法确认客户端身份时，按后台最低 CLI 版本兜底；若匹配到 Codex 默认模板，则将其放在客户端已有的系统或开发者指令之前，保留原指令。显式改写规则和账号头设置仍优先。",
     "clientCompatPreserve": "保留客户端",
     "clientCompatForce": "强制模拟",
     "codexMinCliVersion": "最低 CLI 版本",

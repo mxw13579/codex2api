@@ -818,7 +818,7 @@
     "clientCompatModeDesc": "預設 preserve 保留用戶端 UA；auto 僅升級過舊的 Codex CLI/TUI UA；force 一律使用伺服器模擬的 UA。",
     "clientCompatAuto": "自動相容",
     "clientCompatSmart": "Codex 智慧相容",
-    "clientCompatSmartDesc": "Smart：當 Agent 宣告與請求結構一致時，Codex 出站版本採用最新同步版本（只升級、不降級），其他用戶端保留原 UA。無法確認時以後台最低 CLI 版本為基準。已有有效系統指令時不加入 Codex 預設範本。明確指定的改寫規則和帳號標頭設定仍優先。",
+    "clientCompatSmartDesc": "Smart：當 Agent 宣告與請求結構一致時，略過 Codex 預設範本，Codex 出站版本採用最新同步版本（只升級、不降級），其他用戶端保留原 UA。無法確認用戶端身分時，以後台最低 CLI 版本為基準；若有符合條件的 Codex 預設範本，則將其放在用戶端既有的系統或開發者指令之前，保留原指令。明確指定的改寫規則和帳號標頭設定仍優先。",
     "clientCompatPreserve": "保留用戶端",
     "clientCompatForce": "強制模擬",
     "codexMinCliVersionDesc": "Smart 模式下，未辨識請求的 Codex 備用版本不低於此值。auto 模式下，自動選擇達到門檻的真實應用程式配對，沒有可用配對時回傳 503；手填 CLI 和原始 UA 保持覆寫值。",
@@ -2459,6 +2459,7 @@
       },
       "actions": {
         "agent_preserved": "Agent 特徵一致，略過 Codex 預設範本",
+        "client_prefixed": "已在用戶端原有指令前加入 Codex 預設範本",
         "client_preserved": "保留用戶端既有指令",
         "developer_added": "已加入開發者指令",
         "default_added": "已加入 Codex 預設範本",

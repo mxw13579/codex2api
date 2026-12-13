@@ -1,7 +1,7 @@
 const kinds = ['unknown', 'pi', 'opencode', 'claude_code', 'omp', 'dsh', 'codex', 'sdk'] as const
 const statuses = ['unknown', 'uncertain', 'consistent', 'conflicting'] as const
 const protocols = ['responses', 'chat_completions', 'messages'] as const
-const promptActions = ['agent_preserved', 'client_preserved', 'developer_added', 'default_added', 'not_added'] as const
+const promptActions = ['agent_preserved', 'client_prefixed', 'client_preserved', 'developer_added', 'default_added', 'not_added'] as const
 
 // Only expose the fields used by the UA details. Never infer a decision from the UA.
 export function parseAgentAudit(raw?: string) {
