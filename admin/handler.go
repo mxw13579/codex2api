@@ -13643,10 +13643,6 @@ func (h *Handler) PreviewCodexUserAgent(c *gin.Context) {
 	if minVersion == "" {
 		minVersion = settings.CodexMinCLIVersion
 	}
-	versionFloor := ""
-	if compatMode == proxy.ClientCompatModeAuto {
-		versionFloor = minVersion
-	}
 	var sampleIDs []int64
 	if h.store != nil {
 		for _, acc := range h.store.Accounts() {
@@ -13659,7 +13655,7 @@ func (h *Handler) PreviewCodexUserAgent(c *gin.Context) {
 			}
 		}
 	}
-	preview, err := proxy.PreviewCodexUserAgentConfig(req.Config, versionFloor, sampleIDs)
+	preview, err := proxy.PreviewCodexUserAgentForMode(req.Config, compatMode, minVersion, sampleIDs)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err.Error())
 		return

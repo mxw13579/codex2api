@@ -122,6 +122,14 @@ type CodexUserAgentPreview struct {
 // PreviewCodexUserAgentConfig 按当前配置算出真实出站身份(UA / Originator / Version),
 // 号池模式下对给定账号逐个抽样。versionFloor 与执行链路同义(自动兼容模式下的最低 CLI 版本)。
 func PreviewCodexUserAgentConfig(raw, versionFloor string, sampleAccountIDs []int64) (CodexUserAgentPreview, error) {
+	return PreviewCodexUserAgentForMode(raw, ClientCompatModeAuto, versionFloor, sampleAccountIDs)
+}
+
+// PreviewCodexUserAgentForMode 在 Smart 模式下预览未确认客户端的出站身份。
+func PreviewCodexUserAgentForMode(raw, mode, versionFloor string, sampleAccountIDs []int64) (CodexUserAgentPreview, error) {
+	if mode != ClientCompatModeAuto && mode != ClientCompatModeSmart {
+		versionFloor = ""
+	}
 	normalized, err := NormalizeCodexUserAgentConfigJSON(raw)
 	if err != nil {
 		return CodexUserAgentPreview{}, err
@@ -129,19 +137,17 @@ func PreviewCodexUserAgentConfig(raw, versionFloor string, sampleAccountIDs []in
 	cfg := codexUserAgentConfigFromJSON(normalized)
 	preview := CodexUserAgentPreview{Mode: CodexUserAgentModeSingle, Normalized: normalized}
 	if cfg.Mode == CodexUserAgentModePool && cfg.RawUserAgent == "" {
-		return previewCodexPoolConfig(cfg, codexPoolPreviewInput{normalized: normalized, floor: versionFloor, accounts: sampleAccountIDs})
+		return previewCodexPoolConfig(cfg, codexPoolPreviewInput{normalized: normalized, floor: versionFloor, accounts: sampleAccountIDs, smart: mode == ClientCompatModeSmart})
 	}
 
-	ua, version, ok, err := codexUserAgentFromConfigChecked(normalized, 0, versionFloor)
+	var ua, version string
+	if mode == ClientCompatModeSmart {
+		ua, version, err = smartFallbackHeaders(normalized, 0, versionFloor)
+	} else {
+		ua, version, err = generatedCodexClientHeadersChecked(nil, RuntimeSettings{CodexUserAgentConfig: normalized, CodexMinCLIVersion: versionFloor, ClientCompatMode: ClientCompatModeAuto})
+	}
 	if err != nil {
 		return CodexUserAgentPreview{}, err
-	}
-	if !ok {
-		// 空配置:走内置画像池的默认画像,预览按账号 0 展示。
-		ua, version, err = generatedCodexClientHeadersChecked(nil, RuntimeSettings{CodexUserAgentConfig: normalized, CodexMinCLIVersion: versionFloor, ClientCompatMode: ClientCompatModeAuto})
-		if err != nil {
-			return CodexUserAgentPreview{}, err
-		}
 	}
 	kind := effectiveCodexClientKind(cfg)
 	preview.Kind = string(kind)
@@ -212,6 +218,7 @@ type codexPoolPreviewInput struct {
 	normalized string
 	floor      string
 	accounts   []int64
+	smart      bool
 }
 
 func previewCodexPoolConfig(cfg CodexUserAgentConfig, input codexPoolPreviewInput) (CodexUserAgentPreview, error) {
@@ -221,12 +228,19 @@ func previewCodexPoolConfig(cfg CodexUserAgentConfig, input codexPoolPreviewInpu
 		sampleAccountIDs = []int64{1, 2, 3, 4, 5, 6}
 	}
 	for i, id := range sampleAccountIDs {
-		ua, version, ok, err := codexPoolPersona(cfg, id, input.floor)
+		var ua, version string
+		var err error
+		if input.smart {
+			ua, version, err = smartFallbackHeaders(input.normalized, id, input.floor)
+		} else {
+			var ok bool
+			ua, version, ok, err = codexPoolPersona(cfg, id, input.floor)
+			if err == nil && !ok {
+				return CodexUserAgentPreview{}, errors.New("codex User-Agent pool_mix has no positive weights")
+			}
+		}
 		if err != nil {
 			return CodexUserAgentPreview{}, err
-		}
-		if !ok {
-			return CodexUserAgentPreview{}, errors.New("codex User-Agent pool_mix has no positive weights")
 		}
 		preview.Samples = append(preview.Samples, codexPersonaVersionSource(CodexUserAgentPersona{
 			Label:      fmt.Sprintf("#%d", i+1),

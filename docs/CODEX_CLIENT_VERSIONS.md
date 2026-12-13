@@ -45,8 +45,14 @@ Desktop 和 VSCode 的应用版本与其内置 CLI 版本一起同步、一起�
 - 自动 Desktop / VSCode 根据客户端种类、操作系统和架构选择完整配对，优先最新应用构建。
 - `auto` 兼容模式的最低 CLI 版本仅过滤候选配对，按完整语义版本比较；`0.158.0-alpha.1` 不满足 `0.158.0`。没有满足条件的已知配对时，出站前返回不可重试的 HTTP 503，错误码 `codex_client_version_unavailable`，预览返回 400。
 - 手填 `client_version` 或 `app_version` 分别覆盖对应默认值，不根据手填版本重新配对；手填 CLI 不受最低版本抬升。只填应用版本时，自动 CLI 仍受最低版本过滤。
-- 原始 `user_agent` 保持原样。手动覆盖在预览中标为 `custom`。
+- 原始 `user_agent` 默认保持原样。Smart 的 Codex 兜底版本受下述最低版本约束。手动覆盖在预览中标为 `custom`。
 - HTTP、compact、WebSocket、alpha search、live 和遥测共享身份解析。WebSocket 按最终 UA、Version、Originator 隔离池；配置或配对变化后重新握手，旧身份的续链连接不再被新身份复用。版本变化时旧连接上的 `previous_response_id` 上下文可能需要由客户端重新建立。
+
+## Smart 请求身份
+
+- 仅 Agent 声明与结构一致的 Codex 客户端自动升级。CLI/TUI/exec 使用本机已同步的最新稳定 CLI；Desktop、VS Code 按客户端平台使用已知完整配对。只升级、不降级，`Version` 与出站 UA 中的 CLI 版本保持一致。其他已识别客户端保留原有透传行为。
+- 无法确认客户端时，默认使用后台的 `codex_min_cli_version`，不读取进程内设备画像。手填 Codex CLI 版本比该值旧时抬升至最低版本，已有更高版本不降级。后台预览显示这条兜底路径。账号自定义头和部署显式指定的 UA 仍优先。强制模拟、保留客户端、自动兼容的原有语义不变。
+- 不在请求路径访问版本源。版本更新只影响后续请求和新握手，不修改客户端软件、已建立的 WebSocket 握手或模型目录。
 
 ## 缓存和管理接口
 

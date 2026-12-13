@@ -27,12 +27,25 @@ func ApplyCodexRequestIdentity(ctx context.Context, dst http.Header, input Codex
 	var userAgent, version, originator string
 	if SmartAgentPassthrough(ctx) {
 		userAgent, version, originator = smartCodexRequestIdentity(ctx, input)
-	} else {
-		// Smart must not fall back to the legacy UA-only client allowlist.
-		// Only identity resolution sees this local copy, not request forwarding.
-		if p, ok := RequestAgentProfile(ctx); ok && p.smart {
-			input.Headers = nil
+	} else if p, ok := RequestAgentProfile(ctx); ok && p.smart {
+		// 未确认的请求不读取下游身份或进程内设备画像。冷启动和热更新共用当前最低版本。
+		if cfg := input.DeviceConfig; cfg != nil && strings.TrimSpace(cfg.UserAgent) != "" {
+			userAgent = strings.TrimSpace(cfg.UserAgent)
+			version = codexVersionFromUserAgent(userAgent, cfg.PackageVersion)
+		} else {
+			settings := safePreflightRuntimeSettings()
+			var accountID int64
+			if input.Account != nil {
+				accountID = input.Account.ID()
+			}
+			var err error
+			userAgent, version, err = smartFallbackHeaders(settings.CodexUserAgentConfig, accountID, settings.CodexMinCLIVersion)
+			if err != nil {
+				return err
+			}
 		}
+		originator = CodexOriginatorForGeneratedUserAgent(userAgent)
+	} else {
 		identity, err := ResolveCodexOutboundClientIdentity(input)
 		if err != nil {
 			return err
@@ -72,7 +85,8 @@ func smartCodexRequestIdentity(ctx context.Context, input CodexClientIdentityInp
 	}
 	profile, _ := RequestAgentProfile(ctx)
 	userAgent = smartIdentityHeader(input.Headers, "User-Agent")
-	if kind, _, _ := parseAgentDeclaration(userAgent, ""); kind != profile.Kind {
+	kind, declaredVersion, _ := parseAgentDeclaration(userAgent, "")
+	if kind != profile.Kind {
 		// An Originator alone cannot vouch for an unrelated User-Agent.
 		return "", "", ""
 	}
@@ -80,11 +94,87 @@ func smartCodexRequestIdentity(ctx context.Context, input CodexClientIdentityInp
 	if len(version) > 32 || !agentVersionPattern.MatchString(version) {
 		version = ""
 	}
+	if kind == AgentCodex && declaredVersion != "" {
+		userAgent, version = smartCodexVersion(userAgent, declaredVersion)
+	}
 	originator = smartIdentityHeader(input.Headers, "Originator")
 	if agentDeclarationKind(originator) != profile.Kind {
 		originator = ""
 	}
 	return userAgent, version, originator
+}
+
+// smartFallbackHeaders 用后台最低版本兜底；旧的手填 CLI 版本也不能拉低它。
+func smartFallbackHeaders(raw string, accountID int64, minimum string) (string, string, error) {
+	floor := normalizeCodexClientVersionText(minimum)
+	if !agentVersionPattern.MatchString(floor) || !validCodexClientVersionString(floor) {
+		return "", "", codexClientVersionUnavailable("codex-cli", "", minimum)
+	}
+	ua, version, configured, err := codexUserAgentFromConfigChecked(raw, accountID, floor)
+	if err != nil {
+		return "", "", err
+	}
+	if configured {
+		kind, current, _ := parseAgentDeclaration(ua, "")
+		if kind != AgentCodex || codexVersionAtLeast(current, floor) {
+			return ua, version, nil
+		}
+		if current != "" && smartAppKind(ua) == "" {
+			return replaceSmartCLIVersion(ua, current, floor), floor, nil
+		}
+	}
+	// 没有配置或旧应用配对不满足最低版本时，使用独立 CLI，不拼接虚构配对。
+	return replaceCodexUserAgentVersion(defaultCodexCLIUserAgent, floor), floor, nil
+}
+
+func smartAppKind(ua string) CodexClientKind {
+	switch strings.ToLower(codexUserAgentClientName(ua)) {
+	case "codex desktop", "codex_app", "codex_chatgpt_desktop":
+		return CodexClientKindDesktop
+	case "codex_vscode", "codex vs code":
+		return CodexClientKindVSCode
+	}
+	return ""
+}
+
+func smartCodexVersion(ua, declared string) (string, string) {
+	current := normalizeCodexClientVersionText(declared)
+	floor := normalizeCodexClientVersionText(safePreflightRuntimeSettings().CodexMinCLIVersion)
+	if kind := smartAppKind(ua); kind != "" {
+		// 应用构建和内置 CLI 必须一起升级，不能拼接独立 CLI 版本。
+		platform := codexPreviewPlatformPattern.FindStringSubmatch(ua)
+		app := codexPersonaAppVersionPattern.FindStringSubmatchIndex(ua)
+		if platform == nil || app == nil {
+			return ua, current
+		}
+		spec, _ := codexUAKindSpecFor(kind)
+		if codexVersionAtLeast(current, floor) {
+			floor = current
+		}
+		pair, ok := selectCodexClientPair(spec, codexTargetPlatform(platform[1], platform[2]), floor)
+		if !ok || !codexBuildIsNewer(pair.AppVersion, ua[app[2]:app[3]]) {
+			return ua, current
+		}
+		ua = ua[:app[2]] + pair.AppVersion + ua[app[3]:]
+		return strings.Replace(ua, declared, pair.CLIVersion, 1), pair.CLIVersion
+	}
+	latest := effectiveLatestCodexCLIVersion()
+	if cmp, ok := compareCodexClientVersions(floor, latest); ok && cmp > 0 && agentVersionPattern.MatchString(floor) {
+		latest = floor
+	}
+	if cmp, ok := compareCodexClientVersions(latest, current); ok && cmp > 0 {
+		return replaceSmartCLIVersion(ua, declared, latest), latest
+	}
+	return ua, current
+}
+
+func replaceSmartCLIVersion(ua, declared, target string) string {
+	// 只替换产品版本和同名 CLI 尾标，不碰操作系统或终端版本。
+	ua = strings.Replace(ua, declared, target, 1)
+	if strings.HasSuffix(ua, "("+codexUserAgentClientName(ua)+"; "+declared+")") {
+		ua = strings.TrimSuffix(ua, declared+")") + target + ")"
+	}
+	return ua
 }
 
 func smartIdentityHeader(headers http.Header, name string) string {
