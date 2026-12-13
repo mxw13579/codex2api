@@ -39,6 +39,10 @@ func ParseMultiProxyConfig(raw string) MultiProxyConfig {
 	return cfg
 }
 
+func (cfg MultiProxyConfig) IsDraining(entry MultiProxyEntry) bool {
+	return entry.ProxyID > 0 && slices.Contains(cfg.DrainingIDs, entry.ProxyID)
+}
+
 type multiProxyRoute struct {
 	MultiProxyEntry
 	url      string
@@ -48,11 +52,16 @@ type multiProxyRoute struct {
 // All mutable state belongs to the account mutex. Counts survive a config
 // change, even when a busy proxy is removed and immediately re-added.
 type multiProxyState struct {
-	config   MultiProxyConfig
-	routes   []multiProxyRoute
-	capacity int64
-	occupied map[int64]int64
-	wake     chan struct{}
+	config    MultiProxyConfig
+	routes    []multiProxyRoute
+	capacity  int64
+	occupied  map[int64]int64
+	fixed     map[string]int64 // 切换前的单出口租约按实际地址归还
+	stats     map[int64]*multiProxyStats
+	history   *proxyObservationHistory
+	single    *multiProxyStats
+	singleKey uint64 // Fingerprint of the configured URL, independent of pool selections.
+	wake      chan struct{}
 }
 
 func (m *multiProxyState) notify() {
@@ -136,6 +145,18 @@ func indexEnabledProxies(rows []*database.ProxyRow) enabledProxyIndex {
 	return index
 }
 
+// Promotion and route publication must agree on which pool entries are usable.
+func (index enabledProxyIndex) resolve(entry MultiProxyEntry) string {
+	url := index[entry.ProxyID]
+	if entry.ProxyID <= 0 || entry.Concurrency <= 0 || url == "" {
+		return ""
+	}
+	if _, err := security.ParseProxyURL(url); err != nil {
+		return ""
+	}
+	return url
+}
+
 // Retire only routes that actually disappear. The fixed maintenance route
 // can also carry a live WS binding across a change of business routing mode.
 func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed bool, removed []string, retireAll bool) {
@@ -152,19 +173,20 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 	var capacity int64
 	if index := s.enabledProxies.Load(); cfg.Enabled && index != nil {
 		for _, entry := range cfg.Proxies {
-			url := (*index)[entry.ProxyID]
-			if url == "" || entry.Concurrency <= 0 {
+			url := index.resolve(entry)
+			if url == "" {
 				continue
 			}
-			if _, err := security.ParseProxyURL(url); err != nil {
-				continue
-			}
-			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: slices.Contains(cfg.DrainingIDs, entry.ProxyID)})
+			routes = append(routes, multiProxyRoute{MultiProxyEntry: entry, url: url, draining: cfg.IsDraining(entry)})
 			capacity += entry.Concurrency
 		}
 	}
 	if wasEnabled == cfg.Enabled && slices.Equal(m.routes, routes) {
 		return false, nil, false
+	}
+	now := time.Now()
+	if len(m.fixed) != 0 {
+		m.trackFixed(m.routes, now, -1)
 	}
 	fixed := strings.TrimSpace(a.ProxyURL)
 	if !wasEnabled {
@@ -176,8 +198,15 @@ func (s *Store) setMultiProxyLocked(a *Account, cfg MultiProxyConfig) (changed b
 			}
 			if !slices.ContainsFunc(routes, func(r multiProxyRoute) bool { return old.url == r.url }) {
 				removed = append(removed, old.url)
+				// 同一池 ID 更换地址时，旧请求仍向旧统计对象回报。
+				if slices.ContainsFunc(routes, func(r multiProxyRoute) bool { return old.ProxyID == r.ProxyID }) {
+					delete(m.stats, old.ProxyID)
+				}
 			}
 		}
+	}
+	if len(m.fixed) != 0 {
+		m.trackFixed(routes, now, 1)
 	}
 	m.routes, m.capacity = routes, capacity
 	a.multiProxyEnabled.Store(cfg.Enabled)
@@ -211,6 +240,7 @@ func (s *Store) updateMultiProxy(a *Account, cfg *MultiProxyConfig) bool {
 		s.retireAccountConnections(a.DBID, removed...)
 	}
 	if changed {
+		s.invalidateRoutingSchedulers()
 		s.fastSchedulerUpdate(a)
 	}
 	return changed
@@ -228,14 +258,59 @@ func (s *Store) refreshMultiProxyAccounts() {
 	}
 }
 
+// AcquireFixedProxy 在发布多出口配置的同一把锁下登记单出口请求。
+// 若选号后配置刚好已切换，调用方须重新按多出口规则取得租约。
+func (a *Account) AcquireFixedProxy(url string, guard *SessionAffinityGuard) (*MultiProxyLease, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.MultiProxyEnabled() {
+		return nil, false
+	}
+	if !a.isNativeCodexBearerLocked() {
+		return nil, true
+	}
+	if a.multiProxy == nil {
+		a.multiProxy = &multiProxyState{occupied: make(map[int64]int64)}
+	}
+	m := a.multiProxy
+	if m.fixed == nil {
+		m.fixed = make(map[string]int64)
+	}
+	m.fixed[url]++
+	key := affinityKeyHash(strings.TrimSpace(a.ProxyURL))
+	if m.single == nil || m.singleKey != key {
+		m.singleKey = key
+		m.single = &multiProxyStats{history: &proxyObservationHistory{}}
+	}
+	m.single.dispatch(time.Now())
+	lease := &MultiProxyLease{account: a, URL: url, stats: m.single}
+	lease.refs.Store(1)
+	if guard != nil {
+		guard.proxyLease = lease
+	}
+	return lease, true
+}
+
+func (m *multiProxyState) used(id int64, url string) int64 {
+	return m.occupied[id] + m.fixed[url]
+}
+
 // A lease counts a business attempt, including any worker that is still
 // finishing an abandoned response. HTTP/2 streams count separately.
 type MultiProxyLease struct {
-	URL      string
-	ProxyID  int64
-	account  *Account
-	refs     atomic.Int64
-	released atomic.Bool
+	URL        string
+	ProxyID    int64
+	account    *Account
+	refs       atomic.Int64
+	released   atomic.Bool
+	stats      *multiProxyStats
+	recorded   atomic.Bool
+	overloaded atomic.Bool
+
+	// Protected by account.mu, including callbacks from background workers.
+	accepted, usageRecorded, retry bool
+	sent, ws                       bool
+	beforeContent, committed       bool
 }
 
 func (l *MultiProxyLease) Hold() func() {
@@ -260,9 +335,19 @@ func (l *MultiProxyLease) drop() {
 	a := l.account
 	a.mu.Lock()
 	m := a.multiProxy
-	m.occupied[l.ProxyID]--
-	if m.occupied[l.ProxyID] == 0 {
-		delete(m.occupied, l.ProxyID)
+	if l.stats != nil {
+		l.recordRelease(m, time.Now())
+	}
+	if l.ProxyID == 0 {
+		m.fixed[l.URL]--
+		if m.fixed[l.URL] == 0 {
+			delete(m.fixed, l.URL)
+		}
+	} else {
+		m.occupied[l.ProxyID]--
+		if m.occupied[l.ProxyID] == 0 {
+			delete(m.occupied, l.ProxyID)
+		}
 	}
 	m.notify()
 	a.mu.Unlock()
@@ -277,11 +362,11 @@ func (a *Account) hasFreshEgressCapacity() bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	m := a.multiProxy
-	if len(m.config.DrainingIDs) == 0 {
+	if len(m.config.DrainingIDs) == 0 && len(m.fixed) == 0 {
 		return true
 	}
 	for _, route := range m.routes {
-		if !route.draining && m.occupied[route.ProxyID] < route.Concurrency {
+		if !route.draining && m.used(route.ProxyID, route.url) < route.Concurrency {
 			return true
 		}
 	}
@@ -300,7 +385,7 @@ func (m *multiProxyState) choose(key, preferred string, strict, wait bool) (mult
 		if r.draining && (!strict || r.url != preferred) {
 			continue
 		}
-		used := m.occupied[r.ProxyID]
+		used := m.used(r.ProxyID, r.url)
 		if r.url == preferred {
 			if used < r.Concurrency {
 				return r, false
@@ -332,8 +417,9 @@ func (a *Account) AcquireMultiProxy(ctx context.Context, key, preferred string, 
 		r, busy := m.choose(key, preferred, strict, wait > 0)
 		if r.url != "" {
 			m.occupied[r.ProxyID]++
+			stats := m.recordDispatch(r.ProxyID, time.Now())
 			a.mu.Unlock()
-			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url}
+			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url, stats: stats}
 			lease.refs.Store(1)
 			if guard != nil {
 				guard.proxyLease = lease

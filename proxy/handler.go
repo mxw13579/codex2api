@@ -4919,6 +4919,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				lastUpstreamCancel()
 			}
 			attemptCtx := proxyAttempt.withLease(c.Request.Context())
+			markProxyRetry(attemptCtx, attempt > 0)
 			upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 			readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 			lastUpstreamCancel = upstreamCancel
@@ -4979,6 +4980,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				return ExecuteRelayStyleProtocolRequest(upstreamCtx, account, GrokProtocolResponses, inboundBody, upstreamBody, proxyURL, downstreamHeaders)
 			})
 			durationMs := int(time.Since(start).Milliseconds())
+			recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 
 			if reqErr != nil {
 				proxyAttempt.release()
@@ -5073,6 +5075,9 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				retryAfter := normalizedRetryAfter(resp.Header.Get("Retry-After"))
 				errBody, readErr := readUpstreamErrorBody(readCtx, resp.Body)
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					recordProxyHTTPError(attemptCtx, resp.StatusCode, errBody)
+				}
 				badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL, useWebsocket)
 				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 				resp.Body.Close()
@@ -5227,6 +5232,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				totalDuration := int(time.Since(start).Milliseconds())
 				stopTTFTGuard()
 				resp.Body.Close()
+				recordMultiProxyStream(attemptCtx, outcome)
 				proxyAttempt.release()
 				downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 				if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
@@ -5581,6 +5587,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			}
 			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+			recordMultiProxyStream(attemptCtx, outcome)
 			if wsHTTPFallback.ForceHTTP() {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 			}
@@ -5785,6 +5792,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			lastUpstreamCancel()
 		}
 		attemptCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(attemptCtx, attempt > 0)
 		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
@@ -5818,6 +5826,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		})
 		durationMs := int(time.Since(start).Milliseconds())
 
+		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 		if reqErr != nil {
 			proxyAttempt.release()
 		}
@@ -5998,6 +6007,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			retryAfter := normalizedRetryAfter(resp.Header.Get("Retry-After"))
 			errBody, readErr := readUpstreamErrorBody(readCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(attemptCtx, resp.StatusCode, errBody)
+			}
 			badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL, useWebsocket)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
@@ -6173,6 +6185,9 @@ func (h *Handler) Responses(c *gin.Context) {
 		c.Set("x-reasoning-effort", reasoningEffort)
 		var firstTokenMs int
 		var usage *UsageInfo
+		var foldedRounds []continueRoundStat
+		var hiddenFailureStatus int
+		var observedContent, committedBeforeFailure bool
 		var actualServiceTier string
 		responseModelObserver := &upstreamResponseModelObserver{}
 		ttftRecorded := false
@@ -6416,6 +6431,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					gotTerminal = true
 					preContentErrorCandidate = nil
 				}
+				if eventType == "error" || eventType == "response.failed" {
+					committedBeforeFailure = committedBeforeFailure || streamAttempt.downstreamWrote(wroteAnyBody)
+				}
 				if eventType == "response.failed" {
 					if safePreflight != nil {
 						usage = extractUsageFromResult(parsed.Get("response.usage"))
@@ -6511,6 +6529,7 @@ func (h *Handler) Responses(c *gin.Context) {
 								return false
 							}
 							writeErr = safePreflight.write(c, rawPreflightFrame.wire)
+							committedBeforeFailure = writeErr == nil
 							clientGone = writeErr != nil
 							return true
 						}
@@ -6634,6 +6653,8 @@ func (h *Handler) Responses(c *gin.Context) {
 						if lastUpstreamCancel != nil {
 							lastUpstreamCancel()
 						}
+						// 续想是后续业务轮，即使首轮属于重试也单独计发送。
+						ProxyObservationLease(attemptCtx).SetRetry(false)
 						rctx, rcancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 						// A hidden round gets exactly one request on this account. Failures
 						// stay inside the fold and become a synthetic response.incomplete;
@@ -6654,6 +6675,13 @@ func (h *Handler) Responses(c *gin.Context) {
 					keepaliveInterval: continuousRetryKeepaliveInterval,
 				}
 				foldRes := runContinueThinkingFold(resp, fold)
+				foldedRounds = foldRes.Rounds
+				if failure := foldRes.FailedContinuation; failure != nil && failure.Overloaded {
+					hiddenFailureStatus = failure.StatusCode
+					ProxyObservationLease(attemptCtx).MarkUpstreamOverloaded()
+				} else if len(foldedRounds) > 0 && foldedRounds[len(foldedRounds)-1].Overloaded {
+					ProxyObservationLease(attemptCtx).MarkUpstreamOverloaded()
+				}
 				readErr = foldRes.ReadErr
 				// 折叠可能产出合成/重构的 response.incomplete 终态（续想失败/EOF），
 				// forward 只对 completed/failed 置位 gotTerminal，这里据折叠结果补齐，
@@ -6732,6 +6760,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				parsed := gjson.ParseBytes(data)
 				eventType := normalizedUpstreamSSEEventType(sseEvent, data)
 				ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
+				observedContent = observedContent || isFirstTokenResult(parsed)
 				if eventType == "error" {
 					terminalFailurePayload = terminalUpstreamErrorPayload(data)
 					gotTerminal = true
@@ -6862,6 +6891,27 @@ func (h *Handler) Responses(c *gin.Context) {
 		if safePreflight == nil {
 			outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
 		} // Safe mode already arbitrated local semantics; never overwrite its write-error 499.
+		if len(foldedRounds) > 0 {
+			// 折叠终态的 usage 面向下游重构，出口用量只累加各轮真实上报。
+			var input, output, cached int
+			for _, round := range foldedRounds {
+				if round.Usage != nil {
+					input += round.Usage.InputTokens
+					output += round.Usage.OutputTokens
+					cached += round.Usage.CachedTokens
+				}
+			}
+			if input > 0 || output > 0 {
+				ProxyObservationLease(attemptCtx).RecordUsage(input, output, cached)
+			}
+		} else if usage != nil {
+			recordProxyUsage(attemptCtx, usage)
+		}
+		observedOutcome := outcome
+		if hiddenFailureStatus != 0 && outcome.logStatusCode != logStatusClientClosed {
+			observedOutcome.logStatusCode = hiddenFailureStatus
+		}
+		recordProxyStreamOutcome(attemptCtx, observedOutcome, contentTokenSeen || observedContent, committedBeforeFailure)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/responses", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}
@@ -7447,6 +7497,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		attemptLogEffectiveModel := logEffectiveModel
 
 		upstreamCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(upstreamCtx, attempt > 0)
 		deviceCfg := h.deviceCfg
 		if deviceCfg == nil {
 			deviceCfg = &DeviceProfileConfig{StabilizeDeviceProfile: false}
@@ -7467,6 +7518,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				return ExecuteOpenAIResponsesCompactRequest(upstreamCtx, account, upstreamBody, proxyURL, downstreamHeaders)
 			})
 			durationMs := int(time.Since(start).Milliseconds())
+			recordMultiProxyDispatch(upstreamCtx, resp, reqErr, nil)
 
 			if reqErr != nil {
 				proxyAttempt.release()
@@ -7509,6 +7561,9 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 
 			if resp.StatusCode != http.StatusOK {
 				errBody, readErr := readUpstreamErrorBody(upstreamCtx, resp.Body)
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					recordProxyHTTPError(upstreamCtx, resp.StatusCode, errBody)
+				}
 				badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL)
 				rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 				resp.Body.Close()
@@ -7600,6 +7655,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			resp.Body.Close()
 			proxyAttempt.release()
 			if readErr != nil {
+				recordMultiProxyDispatch(upstreamCtx, nil, readErr, nil)
 				totalDuration := int(time.Since(start).Milliseconds())
 				retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
 				kind := classifyTransportFailure(readErr)
@@ -7701,6 +7757,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 				BillingServiceTier:   usageTiers.BillingServiceTier,
 			}
 			applyUpstreamResponseModelObservation(compactRelayLogInput, compactRelayObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+			recordMultiProxyStatus(upstreamCtx, compactRelayLogInput.StatusCode)
 			h.logUsageForRequest(c, compactRelayLogInput)
 
 			h.store.ReleaseForSessionWithGuard(account, affinityKey, affinityGuard)
@@ -7735,6 +7792,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(upstreamCtx, resp, reqErr, nil)
 
 		if reqErr != nil {
 			proxyAttempt.release()
@@ -7777,6 +7835,9 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 
 		if resp.StatusCode != http.StatusOK {
 			errBody, readErr := readUpstreamErrorBody(upstreamCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(upstreamCtx, resp.StatusCode, errBody)
+			}
 			badRequestDecision := decideBadRequest(resp, errBody, readErr, account, proxyURL)
 			rememberContinuousRetryHTTPFailure(c.Request.Context(), resp, errBody)
 			resp.Body.Close()
@@ -7878,6 +7939,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		}
 		resp.Body.Close()
 		if readErr != nil {
+			recordMultiProxyDispatch(upstreamCtx, nil, readErr, nil)
 			proxyAttempt.release()
 			totalDuration := int(time.Since(start).Milliseconds())
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), readErr, continuousRetryPolicy)
@@ -7940,6 +8002,10 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			proxyAttempt.release()
 			const eventType = "response.failed"
 			failureOutcome := classifyResponseFailedOutcome(compactFailedPayload)
+			if reported := gjson.GetBytes(compactFailedPayload, "response.usage"); reported.IsObject() {
+				recordProxyUsage(upstreamCtx, extractUsageFromResult(reported))
+			}
+			recordMultiProxyStream(upstreamCtx, failureOutcome)
 			failStatus := failureOutcome.logStatusCode
 			errBody := responseFailedErrorBody(compactFailedPayload)
 
@@ -8066,11 +8132,15 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		h.store.ClearModelCooldown(account, effectiveModel)
 
 		// 提取 usage 用于日志
-		promptTokens := int(gjson.GetBytes(respBody, "usage.input_tokens").Int())
-		completionTokens := int(gjson.GetBytes(respBody, "usage.output_tokens").Int())
-		totalTokens := int(gjson.GetBytes(respBody, "usage.total_tokens").Int())
-		reasoningTokens := int(gjson.GetBytes(respBody, "usage.output_tokens_details.reasoning_tokens").Int())
-		cachedTokens := int(gjson.GetBytes(respBody, "usage.input_tokens_details.cached_tokens").Int())
+		reported := gjson.GetBytes(respBody, "usage")
+		promptTokens := int(reported.Get("input_tokens").Int())
+		completionTokens := int(reported.Get("output_tokens").Int())
+		totalTokens := int(reported.Get("total_tokens").Int())
+		reasoningTokens := int(reported.Get("output_tokens_details.reasoning_tokens").Int())
+		cachedTokens := int(reported.Get("input_tokens_details.cached_tokens").Int())
+		if reported.IsObject() {
+			recordProxyUsage(upstreamCtx, newUsageInfo(promptTokens, completionTokens, reasoningTokens, cachedTokens))
+		}
 
 		actualServiceTier := gjson.GetBytes(respBody, "service_tier").String()
 		usageTiers := resolveUsageServiceTiers(actualServiceTier, serviceTier)
@@ -8101,6 +8171,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 			BillingServiceTier:   usageTiers.BillingServiceTier,
 		}
 		applyUpstreamResponseModelObservation(compactLogInput, compactObserver, upstreamSentModelForAudit(attemptEffectiveModel, logModel), account.ID())
+		recordMultiProxyStatus(upstreamCtx, compactLogInput.StatusCode)
 		h.logUsageForRequest(c, compactLogInput)
 
 		h.store.ReportRequestSuccess(account, time.Duration(totalDuration)*time.Millisecond)
@@ -8502,6 +8573,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			lastUpstreamCancel()
 		}
 		attemptCtx := proxyAttempt.withLease(c.Request.Context())
+		markProxyRetry(attemptCtx, attempt > 0)
 		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
 		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
@@ -8552,6 +8624,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			})
 		}
 		durationMs := int(time.Since(start).Milliseconds())
+		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
 
 		if reqErr != nil {
 			proxyAttempt.release()
@@ -8656,6 +8729,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, durationMs, 0, resp.StatusCode)
 			}
 			errBody, readErr := readUpstreamErrorBody(readCtx, resp.Body)
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				recordProxyHTTPError(attemptCtx, resp.StatusCode, errBody)
+			}
 			var badRequestDecision badRequestRetryDecision
 			if pin == nil && badRequestRetryHTTPResponse(resp, useWebsocket) && !account.OpenAIResponsesUsesUpstreamWebsocket() {
 				canRetry := !c.Writer.Written() && (!badRequestRetry.policy.SwitchAccount || !turnContinuationPinned)
@@ -8785,6 +8861,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			totalDuration := int(time.Since(start).Milliseconds())
 			ttftGuard.Stop()
 			resp.Body.Close()
+			recordMultiProxyStream(attemptCtx, outcome)
 			proxyAttempt.release()
 			downstreamWrote := streamAttempt.downstreamWrote(wroteAnyBody)
 			if shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote, c.Request.Context().Err(), nil, continuousRetryPolicy) {
@@ -8887,6 +8964,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		// 不做 transport flush(避免提前提交 200 header),循环外按真实错误码返回 JSON。
 		abortedForHTTPError := false
 		var compactResult []byte
+		var observedContent, committedBeforeFailure bool
 		var terminalFailurePayload []byte
 		var preContentErrorCandidate []byte
 		promptPolicyIncidentID := ""
@@ -8986,6 +9064,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					terminalFailurePayload = append([]byte(nil), data...)
 					gotTerminal = true
 					preContentErrorCandidate = nil
+				}
+				if eventType == "error" || eventType == "response.failed" {
+					committedBeforeFailure = streamAttempt.downstreamWrote(wroteAnyBody)
 				}
 				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
 				if eventType == "error" && continuousRetryBuffersAttempts(continuousRetryPolicy) {
@@ -9124,6 +9205,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					firstTokenMs = int(time.Since(start).Milliseconds())
 					ttftRecorded = true
 				}
+				observedContent = observedContent || isFirstTokenResult(parsed)
 				eventType, data, parsed = rewriteEmptyIncompleteTerminal(emptyIncomplete, eventType, data, parsed)
 				switch eventType {
 				case "response.output_text.delta":
@@ -9219,6 +9301,10 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 		}
 		outcome = overlayContinuousRetryLocalFailure(outcome, readErr, writeErr)
+		if !isRelayAccount && usage != nil {
+			recordProxyUsage(attemptCtx, usage)
+		}
+		recordProxyStreamOutcome(attemptCtx, outcome, contentTokenSeen || observedContent, committedBeforeFailure)
 		if wsHTTPFallback.ForceHTTP() && !useWebsocket {
 			wsHTTPFallback.LogHTTPAttemptCompletion("/v1/chat/completions", account.ID(), attempt+1, totalDuration, firstTokenMs, outcome.logStatusCode)
 		}

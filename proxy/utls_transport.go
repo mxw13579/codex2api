@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -61,8 +62,9 @@ func utlsShutdownTimeout() time.Duration {
 // h2 的 State() 只能反映当前 stream 数，无法区分「刚取出还没发请求」与
 // 「已彻底空闲」，故额外记录时间戳做空闲判定。
 type utlsConn struct {
-	conn     *http2.ClientConn
-	lastUsed atomic.Int64 // UnixNano
+	conn      *http2.ClientConn
+	transport net.Conn
+	lastUsed  atomic.Int64 // UnixNano
 }
 
 func (c *utlsConn) touch() {
@@ -270,14 +272,14 @@ func buildSOCKS5Dialer(u *url.URL) (xproxy.Dialer, error) {
 //
 // 返回前会 touch() 命中的连接：该时间戳是 CloseIdleConnections 的保护窗口依据，
 // 防止连接在“已取出、尚未发 stream”的窗口里被当成空闲连接关掉。
-func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, error) {
+func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, bool, error) {
 	t.mu.Lock()
 
 	// 检查是否已有可用连接
 	if entry, ok := t.connections[host]; ok && entry.conn.CanTakeNewRequest() {
 		entry.touch()
 		t.mu.Unlock()
-		return entry, nil
+		return entry, true, nil
 	}
 
 	// 检查是否有其他 goroutine 正在创建连接
@@ -289,7 +291,7 @@ func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, 
 			if entry, ok := t.connections[host]; ok && entry.conn.CanTakeNewRequest() {
 				entry.touch()
 				t.mu.Unlock()
-				return entry, nil
+				return entry, true, nil
 			}
 			// 如果 pending 已移除，说明创建完成（可能失败），跳出循环自己创建
 			if _, still := t.pending[host]; !still {
@@ -304,7 +306,7 @@ func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, 
 	t.mu.Unlock()
 
 	// 在锁外创建连接
-	h2Conn, err := t.createConnection(host, addr)
+	entry, err := t.createConnection(host, addr)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -314,7 +316,7 @@ func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, 
 	cond.Broadcast()
 
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// 旧连接已不可用（走到这里说明 CanTakeNewRequest()==false），但可能仍有
@@ -325,10 +327,9 @@ func (t *utlsRoundTripper) getOrCreateConnection(host, addr string) (*utlsConn, 
 	}
 
 	// 存储新连接
-	entry := &utlsConn{conn: h2Conn}
 	entry.touch()
 	t.connections[host] = entry
-	return entry, nil
+	return entry, false, nil
 }
 
 // shutdownUTLSConn 异步优雅关闭一条连接：先发 GOAWAY 并等在途 stream 收尾，
@@ -351,7 +352,7 @@ func shutdownUTLSConn(conn *http2.ClientConn) {
 
 // createConnection 创建新的 HTTP/2 连接
 // 使用 utls 的 HelloChrome_Auto 模拟 Chrome 浏览器的 TLS 指纹
-func (t *utlsRoundTripper) createConnection(host, addr string) (*http2.ClientConn, error) {
+func (t *utlsRoundTripper) createConnection(host, addr string) (*utlsConn, error) {
 	// 1. 建立 TCP 连接（通过代理或直连）
 	conn, err := t.dialer.Dial("tcp", addr)
 	if err != nil {
@@ -395,7 +396,7 @@ func (t *utlsRoundTripper) createConnection(host, addr string) (*http2.ClientCon
 		return nil, fmt.Errorf("HTTP/2 连接创建失败: %w", err)
 	}
 
-	return h2Conn, nil
+	return &utlsConn{conn: h2Conn, transport: tlsConn}, nil
 }
 
 // RoundTrip 实现 http.RoundTripper 接口
@@ -409,9 +410,13 @@ func (t *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	// 获取主机名（不含端口）用于 TLS ServerName
 	hostname := req.URL.Hostname()
 
-	entry, err := t.getOrCreateConnection(hostname, addr)
+	entry, reused, err := t.getOrCreateConnection(hostname, addr)
 	if err != nil {
 		return nil, err
+	}
+	// 直调 ClientConn.RoundTrip 绕过 http2.Transport 的取连回调。
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{Conn: entry.transport, Reused: reused, WasIdle: reused && !entry.busy()})
 	}
 
 	resp, err := entry.conn.RoundTrip(req)

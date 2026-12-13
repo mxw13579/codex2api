@@ -8,13 +8,43 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/wsrelay"
 	"github.com/gin-gonic/gin"
 )
+
+func (h *Handler) GetAccountProxyMonitor(c *gin.Context) {
+	ids, err := parseAccountListIDs(c.Query("ids"))
+	if err != nil || len(ids) == 0 || len(ids) > accountListPageMax {
+		writeError(c, http.StatusBadRequest, "请选择 1 至 500 个账号")
+		return
+	}
+	var snapshots map[int64]auth.MultiProxySnapshot
+	now := time.Now()
+	if c.Query("observations") == "1" {
+		var detailID int64
+		if raw := c.Query("detail_id"); raw != "" {
+			detailID, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil || detailID <= 0 || !slices.Contains(ids, detailID) {
+				writeError(c, http.StatusBadRequest, "detail_id 必须是所选账号之一")
+				return
+			}
+		}
+		snapshots = h.store.ProxyObservationSnapshots(ids, now, detailID)
+	} else {
+		snapshots = h.store.MultiProxySnapshots(ids, now)
+	}
+	for id, snapshot := range snapshots {
+		wsrelay.GetManager().FillProxyConnections(id, snapshot.Exits)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"accounts": snapshots})
+}
 
 func supportsMultiProxy(row *database.AccountRow) bool {
 	upstream := strings.TrimSpace(row.GetCredential("upstream_type"))
@@ -22,15 +52,20 @@ func supportsMultiProxy(row *database.AccountRow) bool {
 		(upstream == "" || strings.EqualFold(upstream, database.UpstreamChannelCodex))
 }
 
-func accountMultiProxy(row *database.AccountRow) *auth.MultiProxyConfig {
+// 排空状态只在详情的 egress_runtime 公开，未加载账号仍需用它计算可用容量。
+type accountMultiProxyResponse struct {
+	Enabled     bool                   `json:"enabled"`
+	Proxies     []auth.MultiProxyEntry `json:"proxies"`
+	drainingIDs []int64
+}
+
+func accountMultiProxy(row *database.AccountRow) *accountMultiProxyResponse {
 	raw := row.GetCredential(auth.MultiProxyCredentialKey)
 	if raw == "" || !supportsMultiProxy(row) {
 		return nil
 	}
 	cfg := auth.ParseMultiProxyConfig(raw)
-	// Drain state belongs to detail.egress_runtime, not the legacy form.
-	cfg.DrainingIDs = nil
-	return &cfg
+	return &accountMultiProxyResponse{Enabled: cfg.Enabled, Proxies: cfg.Proxies, drainingIDs: cfg.DrainingIDs}
 }
 
 func multiProxyUnavailable(row *database.ProxyRow) bool {
@@ -62,7 +97,7 @@ func (h *Handler) fillMultiProxyCapacity(ctx context.Context, accounts ...*accou
 	for _, account := range accounts {
 		account.BaseConcurrencyEffective = 0
 		for _, entry := range account.MultiProxy.Proxies {
-			if usable[entry.ProxyID] && entry.Concurrency > 0 {
+			if usable[entry.ProxyID] && entry.Concurrency > 0 && !slices.Contains(account.MultiProxy.drainingIDs, entry.ProxyID) {
 				account.BaseConcurrencyEffective += entry.Concurrency
 			}
 		}
@@ -129,7 +164,7 @@ func prepareProxyDrains(c *gin.Context, row *database.AccountRow, setting *multi
 		return nil, false
 	}
 	for _, id := range draining {
-		if !cfg.Enabled || !ids[id] {
+		if !cfg.Enabled || id <= 0 || !ids[id] {
 			writeError(c, http.StatusBadRequest, "draining_ids 只能包含已配置的代理 ID，不能重复")
 			return nil, false
 		}

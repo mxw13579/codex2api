@@ -40,7 +40,7 @@ func TestHTTPConnStatsScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, nil)
-			traced := stats.trace(req, tc.account)
+			traced, _ := stats.trace(req, tc.account)
 			hook := httptrace.ContextClientTrace(traced.Context())
 			if got := hook != nil && hook.GotConn != nil; got != tc.want {
 				t.Fatalf("GotConn installed = %t, want %t", got, tc.want)
@@ -51,7 +51,7 @@ func TestHTTPConnStatsScope(t *testing.T) {
 		})
 	}
 	req := httptest.NewRequestWithContext(WithCodexDetectorRequest(t.Context()), http.MethodPost, path, nil)
-	if stats.trace(req, codex) != req {
+	if traced, lease := stats.trace(req, codex); traced != req || lease != nil {
 		t.Fatal("detector request was traced")
 	}
 	if stats.accounts != nil {
@@ -85,6 +85,131 @@ func TestHTTPConnStatsNoTransportReport(t *testing.T) {
 	}
 }
 
+func TestHTTPConnStatsObservation(t *testing.T) {
+	withResin(t, nil)
+	const path = "/backend-api/codex/responses"
+	for _, mode := range []string{"single", "multi"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == path {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, "fixture")
+			}))
+			defer server.Close()
+			client := server.Client()
+			client.Timeout = 5 * time.Second
+			var store *auth.Store
+			var cfg auth.MultiProxyConfig
+			account := &auth.Account{DBID: 901234568, ProxyURL: server.URL}
+			if mode == "multi" {
+				store, cfg, _ = newMultiProxyTestStore(t, nil, 1, server.URL)
+				account.SetMultiProxyConfig(cfg)
+			} else {
+				store = auth.NewStore(nil, nil, nil)
+				defer store.Stop()
+			}
+			store.AddAccount(account)
+			var attempt multiProxyAttempt
+			if mode == "multi" {
+				attempt.lease = account.AcquireMultiProxy(t.Context(), "", server.URL, 0, true, nil)
+				if attempt.lease == nil || attempt.lease.ProxyID != cfg.Proxies[0].ProxyID {
+					t.Fatal("missing HTTP lease for the registered proxy")
+				}
+			} else {
+				attempt.single, _ = account.AcquireFixedProxy(server.URL, nil)
+			}
+			defer attempt.release()
+			ctx := attempt.withLease(t.Context())
+			check := func(sent, accepted, fresh, reused int64) {
+				t.Helper()
+				snapshot := store.ProxyObservationSnapshots([]int64{account.ID()}, time.Now(), 0)[account.ID()]
+				if len(snapshot.Exits) != 1 {
+					t.Fatal("missing fixture exit")
+				}
+				exit := snapshot.Exits[0]
+				if exit.HTTPSent60s != sent || exit.Accepted60s != accepted || exit.HTTPNew60s != fresh || exit.HTTPReused60s != reused || exit.WSSent60s != 0 {
+					t.Fatalf("HTTP sent/accepted/new/reused = %d/%d/%d/%d, want %d/%d/%d/%d, WS sent = %d", exit.HTTPSent60s, exit.Accepted60s, exit.HTTPNew60s, exit.HTTPReused60s, sent, accepted, fresh, reused, exit.WSSent60s)
+				}
+			}
+
+			// 模拟复用连接写出失败，随后重新取连接发送。
+			stats := httpConnStats{accounts: make(map[int64]httpConnCounts)}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, nil)
+			traced, lease := stats.trace(req, account)
+			hook := httptrace.ContextClientTrace(traced.Context())
+			if lease == nil || hook == nil || hook.WroteRequest == nil || hook.GotConn == nil {
+				t.Fatal("missing HTTP observation hooks")
+			}
+			hook.GotConn(httptrace.GotConnInfo{Reused: true})
+			hook.WroteRequest(httptrace.WroteRequestInfo{Err: io.ErrClosedPipe})
+			check(0, 0, 0, 1)
+
+			post := func(suffix string, detector bool) *http.Response {
+				t.Helper()
+				requestCtx := ctx
+				if detector {
+					requestCtx = WithCodexDetectorRequest(ctx)
+				}
+				req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, server.URL+path+suffix, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := doTracedUpstreamRequest(client, req, account, server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp
+			}
+			post("", false).Body.Close()
+			check(1, 0, 1, 1)
+			probe := post("/compact", true)
+			_, err := io.Copy(io.Discard, probe.Body)
+			probe.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(1, 0, 1, 1)
+			resp := post("/compact", false)
+			defer resp.Body.Close()
+			check(2, 1, 1, 2)
+		})
+	}
+}
+
+func TestHTTPConnStatsUTLSObservation(t *testing.T) {
+	server, conn := newIdleHTTP2ClientConn(t)
+	defer server.Close()
+	defer conn.Close()
+	transport := NewUTLSTransport("").(*utlsRoundTripper)
+	transport.connections["fixture.invalid"] = &utlsConn{conn: conn}
+	store := auth.NewStore(nil, nil, nil)
+	defer store.Stop()
+	account := &auth.Account{DBID: 777}
+	store.AddAccount(account)
+	lease, _ := account.AcquireFixedProxy("", nil)
+	defer lease.Release()
+	attempt := multiProxyAttempt{single: lease}
+	ctx := attempt.withLease(t.Context())
+	for range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://fixture.invalid/backend-api/codex/responses", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := transport.RoundTrip(observeAuxiliaryHTTP(req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	exit := store.ProxyObservationSnapshots([]int64{777}, time.Now(), 0)[777].Exits[0]
+	if exit.HTTPSent60s != 2 || exit.HTTPReused60s != 2 || exit.HTTPNew60s != 0 {
+		t.Fatalf("preloaded HTTP/2 connection: sent/reused/new = %d/%d/%d", exit.HTTPSent60s, exit.HTTPReused60s, exit.HTTPNew60s)
+	}
+}
+
 func TestHTTPConnStatsHTTP2Reuse(t *testing.T) {
 	resume := make(chan struct{})
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -112,7 +237,8 @@ func TestHTTPConnStatsHTTP2Reuse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := client.Do(stats.trace(req, account))
+		traced, _ := stats.trace(req, account)
+		resp, err := client.Do(traced)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +275,7 @@ func TestHTTPConnStatsWindows(t *testing.T) {
 		ctx := httptrace.WithClientTrace(t.Context(), prior)
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, CodexBaseURL+"/responses?fixture=private", nil)
 		req.Header.Set("X-Fixture", "private")
-		traced := stats.trace(req, &auth.Account{DBID: 11})
+		traced, _ := stats.trace(req, &auth.Account{DBID: 11})
 		if httptrace.ContextClientTrace(req.Context()) != prior {
 			t.Fatal("original request trace changed")
 		}

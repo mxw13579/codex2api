@@ -867,6 +867,15 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 
 终态后到达的连接级配额帧也会更新上述字段。只有通过观测排序门的帧才推进帧时间、credits 和用量；遇到并发观测锁争用时按原始时间排队应用，不等待数据库。用量、credits、套餐与冷却的数据库写入在后台合并执行，因此 live 结果可先于持久化结果可见。
 
+#### GET /api/admin/accounts/proxy-monitor
+
+批量读取当前实例的原生 Codex 出口观测，响应为 `{"accounts":{"101":{"sampled_at":"...","exits":[...]}}}`，禁止缓存。`ids` 必填，逗号分隔，最多 500 个。默认仅返回多出口账号。传 `observations=1` 纳入单出口账号（`single: true`），此时可指定所选账号中的一个 `detail_id`，读取账号和多出口各线路的 `history`。示例：`GET /api/admin/accounts/proxy-monitor?ids=101,102&observations=1&detail_id=101`。
+
+- `occupied` 含在途和预留；`dispatches_60s` 计取得租约；`sent_1s`、`sent_10s`、`sent_60s` 按实际写出计，含重试。`retries_60s` 计业务重试写出。HTTP 2xx 响应头或首次有效 WS 事件会计入 `accepted_60s`，不保证最终成功。
+- `success_60s`、`errors_60s` 计业务终态；`overloaded_60s` 仅统计结构化 `server_is_overloaded`。过载率为过载数除以成功和错误之和，分母为零时无数据。`input_tokens_60s + output_tokens_60s` 为已取得用量的 TPM，`cached_tokens_60s` 已包含在输入中。
+- `ws_busy`、`ws_idle`、`ws_dialing` 是采样时连接数。`ws_idle_failed_frames_60s` 是 `ws_read_failures_60s` 的子集，表示无活动读租约时收到失败帧并关闭连接，不再重复计入业务错误。
+- `history` 包含最近 15 个自然分钟，`minute` 为起始 Unix 秒，当前分钟尚未结束。统计以各事件发生时间为准，连接、峰值和用量的 60 秒汇总包含当前秒。重启后重新累计，不跨实例汇总。
+
 #### PATCH /api/admin/accounts/:id/scheduler
 
 更新账号调度配置。
@@ -874,6 +883,8 @@ Codex 的流式 remote compact v2（`POST /v1/responses`，`stream:true`，`inpu
 **原生 Codex 账号的出口切换**
 
 `GET /api/admin/accounts/:id` 的 `egress_runtime` 包含出口配置版本 `revision`、退出中的 `draining_ids`、当前可移除的 `removable_ids`、切换条件 `can_switch` 和固定线路仍有绑定的标记 `fixed_pinned`。客户端应把版本视为不透明字符串。缺少运行状态时，自动接管应等待服务端升级。
+
+`draining_indexes` 和 `removable_indexes` 是对应线路在同次详情 `multi_proxy.proxies` 中的零基下标，仅供展示；修改时使用代理池 ID。固定代理扩容为多出口时，如果保留实际使用的原代理地址，可继承在途及预留槽位，无需等原请求全部完成。单出口 Live 通话须先结束。
 
 例如从双出口收缩到代理 101，先让 102 退出。`expected_revision` 和 `draining_ids` 位于请求顶层。
 

@@ -1190,6 +1190,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/accounts/analysis", h.GetAccountAnalysis)
 	api.GET("/accounts/page-stats", h.GetAccountPageStats)
 	api.GET("/accounts/live", h.GetAccountLiveState)
+	api.GET("/accounts/proxy-monitor", h.GetAccountProxyMonitor)
 	api.GET("/accounts/:id", h.GetAccount)
 	api.POST("/accounts", h.AddAccount)
 	api.POST("/accounts/at", h.AddATAccount)
@@ -1886,7 +1887,7 @@ type accountResponse struct {
 	BaseConcurrencyOverride       *int64                      `json:"base_concurrency_override"`
 	BaseConcurrencyEffective      int64                       `json:"base_concurrency_effective"`
 	ConcurrencyCap                int64                       `json:"dynamic_concurrency_limit"`
-	MultiProxy                    *auth.MultiProxyConfig      `json:"multi_proxy,omitempty"`
+	MultiProxy                    *accountMultiProxyResponse  `json:"multi_proxy,omitempty"`
 	EgressRuntime                 *auth.EgressRuntime         `json:"egress_runtime,omitempty"`
 	ProxyURL                      string                      `json:"proxy_url"`
 	CreatedAt                     string                      `json:"created_at"`
@@ -2290,7 +2291,7 @@ type accountLiteResponse struct {
 	AgentIdentity      bool   `json:"agent_identity"`
 	GrokAuthKind       string `json:"grok_auth_kind,omitempty"`
 
-	MultiProxy *auth.MultiProxyConfig `json:"multi_proxy,omitempty"`
+	MultiProxy *accountMultiProxyResponse `json:"multi_proxy,omitempty"`
 }
 
 func (h *Handler) listAccountsLite(c *gin.Context, ctx context.Context) {
@@ -3000,7 +3001,8 @@ func (h *Handler) UpdateAccountScheduler(c *gin.Context) {
 		err = h.store.CommitAccountEgress(ctx, egressRow, next, target, guarded, save)
 		update.ProxyURL = database.OptionalString{}
 	} else if guarded {
-		err = database.ErrEgressConflict
+		writeError(c, http.StatusConflict, "调度器尚未就绪，请稍后重试")
+		return
 	} else {
 		err = save()
 	}

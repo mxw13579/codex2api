@@ -68,26 +68,44 @@ func (s *liveCreateState) run() {
 			return
 		}
 		s.excluded[account.ID()] = true
-		var lease *auth.MultiProxyLease
+		var proxyAttempt multiProxyAttempt
 		var proxyURL string
-		if account.MultiProxyEnabled() {
-			lease = account.AcquireMultiProxy(ctx, "", "", 0, false, nil)
-			if lease == nil {
+		releaseFixed := account.HoldFixedLiveCall()
+		if releaseFixed == nil {
+			proxyAttempt.lease = account.AcquireMultiProxy(ctx, "", "", 0, false, nil)
+			if proxyAttempt.lease == nil {
 				s.handler.store.Release(account)
 				continue
 			}
-			proxyURL = lease.URL
+			proxyURL = proxyAttempt.lease.URL
 		} else {
 			proxyURL = s.handler.store.ResolveProxyForAccount(account)
+			var fixed bool
+			proxyAttempt.single, fixed = account.AcquireFixedProxy(proxyURL, nil)
+			if !fixed {
+				releaseFixed()
+				s.handler.store.Release(account)
+				continue
+			}
 		}
-		result := s.handler.createUpstreamLiveCall(ctx, liveCreateInput{
+		releaseRoute := func() {
+			proxyAttempt.release()
+			if releaseFixed != nil {
+				releaseFixed()
+			}
+		}
+		attemptCtx := proxyAttempt.withLease(ctx)
+		markProxyRetry(attemptCtx, attempt > 0)
+		result := s.handler.createUpstreamLiveCall(attemptCtx, liveCreateInput{
 			Account: account, ProxyURL: proxyURL, Request: s.request, Downstream: s.client.Request.Header, APIKey: s.apiKey,
 		})
+		recordMultiProxyLiveCreate(attemptCtx, ProxyObservationLease(attemptCtx), result)
 		if result.created != nil {
-			s.save(account, result.created, lease)
+			// 固定出口租约只用于占用和观测，持久化仍只绑定多代理线路。
+			s.save(account, result.created, proxyAttempt.lease, releaseRoute)
 			return
 		}
-		lease.Release()
+		releaseRoute()
 		s.handler.store.Release(account)
 		if s.handleFailure(result) {
 			return
@@ -130,18 +148,18 @@ func (s *liveCreateState) reply(result liveCreateResult) {
 	s.client.Data(result.status, contentType, result.body)
 }
 
-func (s *liveCreateState) save(account *auth.Account, created *liveCallCreated, lease *auth.MultiProxyLease) {
+func (s *liveCreateState) save(account *auth.Account, created *liveCallCreated, lease *auth.MultiProxyLease, releaseRoute func()) {
 	record := s.record(account, created)
 	if lease != nil {
 		record.MultiProxy = true
 		record.UpstreamProxyID = lease.ProxyID
-		// 保存失败由 releaseUnheldKey 释放，成功后由会话 finalize 释放。
-		releaseKey := s.releaseKey
-		s.releaseKey = func() {
-			lease.Release()
-			if releaseKey != nil {
-				releaseKey()
-			}
+	}
+	// 保存失败由 releaseUnheldKey 释放，成功后由会话 finalize 释放。
+	releaseKey := s.releaseKey
+	s.releaseKey = func() {
+		releaseRoute()
+		if releaseKey != nil {
+			releaseKey()
 		}
 	}
 	if err := s.handler.liveCalls().save(s.client.Request.Context(), record, account, s.releaseKey); err != nil {

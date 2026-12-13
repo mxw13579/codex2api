@@ -15,7 +15,7 @@ import (
 // the mutable holder that the next iteration will reuse.
 type multiProxyAttempt struct {
 	lease       *auth.MultiProxyLease
-	single      *auth.Account
+	single      *auth.MultiProxyLease
 	lastProxyID int64 // survives release during backoff and WS → HTTP fallback
 	sticky      *stickyProxyRetry
 }
@@ -78,8 +78,15 @@ func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Ac
 		if p.lastProxyID != 0 {
 			return "", false
 		}
-		p.single = account
-		return h.resolveProxyForAttempt(account, route.preferred), true
+		url := h.resolveProxyForAttempt(account, route.preferred)
+		if _, bound := AccountBoundEgress(ctx); bound {
+			return url, true
+		}
+		if lease, single := account.AcquireFixedProxy(url, route.guard); single {
+			p.single = lease
+			return url, true
+		}
+		// 解析固定地址期间刚完成扩容，继续从新配置取得出口租约。
 	}
 	boundURL := route.preferred
 	if !route.pinned && len(route.codexBody) > 0 {
@@ -114,6 +121,7 @@ func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Ac
 }
 
 func (p *multiProxyAttempt) release() {
+	p.single.Release()
 	p.single = nil
 	if p.lease != nil {
 		p.lease.Release()

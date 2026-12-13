@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
 )
 
@@ -115,6 +116,48 @@ func (m *Manager) adoptConnectionCapacity(wc *WsConnection) {
 	m.capacityMu.Unlock()
 	if wc.state.Load() == int32(StateDisconnected) {
 		slot.release()
+	}
+}
+
+// FillProxyConnections adds live socket counts to an account snapshot. A reserved
+// slot has no socket until the handshake completes. Pool keys may differ from
+// the actual dial route, so only use the reservation URL while dialing.
+func (m *Manager) FillProxyConnections(accountID int64, exits []auth.MultiProxyExitSnapshot) {
+	byURL := make(map[string]*auth.MultiProxyExitSnapshot, len(exits))
+	for i := range exits {
+		if exits[i].RouteURL != "" {
+			byURL[exits[i].RouteURL] = &exits[i]
+		}
+	}
+	// 单出口没有固定代理时，唯一可用的空路由汇总本账号的所有连接。
+	aggregate := len(exits) == 1 && exits[0].RouteURL == "" && exits[0].Available
+	exitFor := func(route string) *auth.MultiProxyExitSnapshot {
+		if aggregate {
+			return &exits[0]
+		}
+		return byURL[route]
+	}
+	m.capacityMu.Lock()
+	defer m.capacityMu.Unlock()
+	for slot, wc := range m.connectionSlots[accountID] {
+		if slot.released.Load() {
+			continue
+		}
+		if wc == nil {
+			if exit := exitFor(slot.proxyURL); slot.dialing && exit != nil {
+				exit.WSDialing++
+			}
+			continue
+		}
+		exit := exitFor(wc.dialProxyURL)
+		if exit == nil || !wc.IsConnected() {
+			continue
+		}
+		if wc.session.PendingCount() > 0 {
+			exit.WSBusy++
+		} else {
+			exit.WSIdle++
+		}
 	}
 }
 

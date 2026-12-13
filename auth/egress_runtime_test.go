@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,6 +81,40 @@ func TestMultiProxyDrainReloadAndBindingSources(t *testing.T) {
 	}
 }
 
+func TestMultiProxyDrainIndexesAndRevision(t *testing.T) {
+	s, a := newThreeProxyTestStore(t)
+	row := &database.AccountRow{ID: a.ID(), ProxyURL: a.ProxyURL, Credentials: map[string]any{
+		MultiProxyCredentialKey: `{"enabled":true,"proxies":[{"proxy_id":3,"concurrency":1},{"proxy_id":2,"concurrency":1},{"proxy_id":1,"concurrency":1}],"draining_ids":[1,3]}`,
+	}}
+	cfg := ParseMultiProxyConfig(row.GetCredential(MultiProxyCredentialKey))
+	s.ApplyAccountMultiProxy(a.ID(), cfg)
+	lease := a.AcquireMultiProxy(t.Context(), "busy", multiProxyTestURL(3), 0, true, nil)
+	if lease == nil {
+		t.Fatal("missing draining lease")
+	}
+	defer lease.Release()
+	r := s.AccountEgressRuntime(t.Context(), row)
+	if r.Revision != row.EgressRevision() || !slices.Equal(r.DrainingIDs, []int64{1, 3}) || !slices.Equal(r.DrainingIndexes, []int{0, 2}) ||
+		!slices.Equal(r.RemovableIDs, []int64{1}) || !slices.Equal(r.RemovableIndexes, []int{2}) {
+		t.Fatal("drain IDs or display indexes do not match the configuration revision")
+	}
+	lease.Release()
+	// Even a reorder invalidates the old row's display indexes.
+	next := cfg
+	next.Proxies = slices.Clone(cfg.Proxies)
+	next.Proxies[0], next.Proxies[1] = next.Proxies[1], next.Proxies[0]
+	s.ApplyAccountMultiProxy(a.ID(), next)
+	r = s.AccountEgressRuntime(t.Context(), row)
+	if r.CanSwitch || len(r.RemovableIDs) != 0 || len(r.RemovableIndexes) != 0 {
+		t.Fatal("stale configuration advertised a removal or switch")
+	}
+	saved := false
+	err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error { saved = true; return nil })
+	if saved || !errors.Is(err, database.ErrEgressConflict) {
+		t.Fatal("stale guarded configuration was not rejected before saving")
+	}
+}
+
 func TestMultiProxyDrainPreservesContinuationCapacity(t *testing.T) {
 	entries := []MultiProxyEntry{{ProxyID: 1, Concurrency: 1}, {ProxyID: 2, Concurrency: 1}}
 	s, a := newMultiProxyTestStore(t, entries...)
@@ -112,17 +147,78 @@ func TestMultiProxyDrainPreservesContinuationCapacity(t *testing.T) {
 	s.Release(continued)
 }
 
+func TestMultiProxyPromotionKeepsFixedHolds(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		s, a := newThreeProxyTestStore(t)
+		s.ApplyAccountMultiProxy(a.ID(), MultiProxyConfig{})
+		fixed := multiProxyTestURL(1)
+		s.ApplyAccountProxyURL(a.ID(), fixed)
+		s.SetLazyMode(lazy)
+		s.SetSessionSlotBuffer(time.Minute)
+		s.SetSessionSlotBufferEnabled(true)
+		const key = "fixed-owner"
+		selected, _, guard := s.NextForSessionWithDispatchGuard(key, 0, nil, nil, DispatchPolicyStandard)
+		if selected != a {
+			t.Fatal("fixed account unavailable")
+		}
+		lease, ok := a.AcquireFixedProxy(fixed, &guard)
+		if !ok || lease == nil {
+			t.Fatal("missing fixed lease")
+		}
+		s.BindSessionAffinityWithGuard(key, a, fixed, guard)
+		s.ReleaseForSessionWithGuard(a, key, guard)
+		lease.Release()
+		row := &database.AccountRow{ID: a.ID(), ProxyURL: fixed}
+		cfg := MultiProxyConfig{Enabled: true, Proxies: []MultiProxyEntry{{ProxyID: 1, Concurrency: 1}, {ProxyID: 2, Concurrency: 1}}}
+		if !s.AccountEgressRuntime(t.Context(), row).CanSwitch {
+			t.Fatal("fixed reservation should permit expansion retaining its route")
+		}
+		if err := s.CommitAccountEgress(t.Context(), row, cfg, fixed, false, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if _, single := a.AcquireFixedProxy(fixed, nil); single {
+			t.Fatal("stale single-mode selection bypassed the new route limit")
+		}
+		if s.Next() != a {
+			t.Fatal("second route unavailable")
+		}
+		other := a.AcquireMultiProxy(t.Context(), "other", "", 0, false, nil)
+		if other == nil || other.ProxyID != 2 {
+			t.Fatal("new work consumed fixed reservation")
+		}
+		owner, preferred := s.NextForSession(key, 0, nil)
+		if owner != a || preferred != fixed {
+			t.Fatalf("owner lost reservation at full capacity (lazy=%v)", lazy)
+		}
+		resumed := a.AcquireMultiProxy(t.Context(), key, fixed, 0, true, nil)
+		if resumed == nil {
+			t.Fatal("fixed reservation did not transfer to the owner")
+		}
+		resumed.Release()
+		other.Release()
+		s.Release(owner)
+		s.Release(a)
+	}
+}
+
 func TestMultiProxyPromotionAdmissionAndRollback(t *testing.T) {
 	s, a := newThreeProxyTestStore(t)
 	s.ApplyAccountMultiProxy(a.ID(), MultiProxyConfig{})
 	s.ApplyAccountProxyURL(a.ID(), multiProxyTestURL(1))
 	row := &database.AccountRow{ID: a.ID(), ProxyURL: a.ProxyURL}
 	cfg := MultiProxyConfig{Enabled: true, Proxies: []MultiProxyEntry{{ProxyID: 1, Concurrency: 1}}}
-	finished := a.HoldSingleProxyWorker()
-	if err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error { return nil }); !errors.Is(err, database.ErrEgressConflict) {
-		t.Fatal("promoted during abandoned worker")
+	finished := a.HoldFixedLiveCall()
+	if err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error { return nil }); !errors.Is(err, database.ErrEgressConflict) || err != liveConflict {
+		t.Fatal("promoted during a fixed Live call")
 	}
 	finished()
+	lease, _ := a.AcquireFixedProxy(a.ProxyURL, nil)
+	finishWorker := lease.Hold()
+	lease.Release()
+	other := MultiProxyConfig{Enabled: true, Proxies: []MultiProxyEntry{{ProxyID: 2, Concurrency: 1}}}
+	if err := s.CommitAccountEgress(t.Context(), row, other, a.ProxyURL, false, func() error { return nil }); err != busyConflict {
+		t.Fatal("promotion discarded a busy fixed route missing from the new pool entries")
+	}
 	failure := errors.New("fixture rollback")
 	err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error {
 		if reserveOccupiedAccountSlot(a, 1) {
@@ -134,4 +230,16 @@ func TestMultiProxyPromotionAdmissionAndRollback(t *testing.T) {
 		t.Fatal("failed transaction affected routing or admission")
 	}
 	s.Release(a)
+	if err := s.CommitAccountEgress(t.Context(), row, cfg, a.ProxyURL, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if extra := a.AcquireMultiProxy(t.Context(), "", a.ProxyURL, 0, true, nil); extra != nil {
+		t.Fatal("abandoned fixed worker lost its slot after promotion")
+	}
+	finishWorker()
+	resumed := a.AcquireMultiProxy(t.Context(), "", a.ProxyURL, 0, true, nil)
+	if resumed == nil {
+		t.Fatal("worker failed to return its fixed slot")
+	}
+	resumed.Release()
 }

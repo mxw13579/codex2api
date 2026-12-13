@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/codex2api/auth"
@@ -303,7 +304,11 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		e.manager.releaseUnusedChatCapacity(wc)
 		return nil, err
 	}
-	sendErr := e.sendRequest(wc, wsBody, pr.RequestID)
+	var observation wsRequestObservation
+	if lease := proxy.ProxyObservationLease(ctx); lease != nil {
+		observation = lease
+	}
+	sendErr := e.sendRequest(wc, wsBody, pr.RequestID, observation)
 	if sendErr != nil && fields.Get(wsBody, "previous_response_id").String() != "" {
 		wc.session.RemovePendingRequest(pr.RequestID)
 		e.manager.DiscardConnection(wc)
@@ -326,7 +331,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		if wc.upstreamUserAgentKnown {
 			proxy.RecordUpstreamUserAgent(ctx, wc.upstreamUserAgent)
 		}
-		sendErr = e.sendRequest(wc, wsBody, pr.RequestID)
+		sendErr = e.sendRequest(wc, wsBody, pr.RequestID, observation)
 	}
 	if sendErr != nil {
 		wc.session.RemovePendingRequest(pr.RequestID)
@@ -340,6 +345,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	return &WsResponse{
 		conn:              wc,
 		pendingReq:        pr,
+		observation:       observation,
 		sessionID:         poolSessionID,
 		manager:           e.manager,
 		apiKey:            apiKey,
@@ -546,15 +552,25 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	return headers, nil
 }
 
+type wsRequestObservation interface {
+	RecordSend(ws, reused bool)
+	RecordAccepted()
+}
+
 // sendRequest 发送 WebSocket 请求
-func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string) error {
+func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string, observation wsRequestObservation) error {
 	if !wc.IsConnected() {
 		return fmt.Errorf("websocket connection is not connected")
 	}
 	if err := wc.ensureReadLeaseForSend(requestID); err != nil {
 		return err
 	}
-	return wc.WriteMessage(websocket.TextMessage, body)
+	sent, reused, err := wc.writeMessage(websocket.TextMessage, body)
+	// RecordSend 会锁账号，必须等 writeMessage 释放 writeMu。
+	if sent && observation != nil {
+		observation.RecordSend(true, reused)
+	}
+	return err
 }
 
 // ==================== WebSocket 响应处理 ====================
@@ -564,6 +580,8 @@ type WsResponse struct {
 	model       string
 	conn        *WsConnection
 	pendingReq  *PendingRequest
+	observation wsRequestObservation
+	accepted    atomic.Bool
 	sessionID   string
 	manager     *Manager
 	readErrChan chan error
@@ -627,19 +645,7 @@ func (r *WsResponse) ReadStream(callback func(data []byte) bool) error {
 			continue
 		}
 
-		// 解析并处理消息
-		payload = normalizeCompletionEvent(payload)
-		handled, interruptErr := r.handleInterruptMessage(payload, func(data []byte) bool {
-			// A terminal before the interrupt ack bypasses handleMessage. Observe
-			// it before downstream can stop reading, just like the normal path.
-			// Error frames still go through buildErrorEvent in handleMessage.
-			r.cookieTrace.ObserveEvent(data)
-			return callback(data)
-		})
-		if !handled {
-			interruptErr = r.handleMessage(payload, callback)
-		}
-		if err := interruptErr; err != nil {
+		if err := r.handleMessage(payload, callback); err != nil {
 			if err == io.EOF {
 				// 到达终止边界(完成/失败/错误帧)。若中途下游写入失败已标记
 				// connBroken，Close() 仍会销毁连接。
@@ -651,11 +657,37 @@ func (r *WsResponse) ReadStream(callback func(data []byte) bool) error {
 	}
 }
 
+// 只在首个候选事件上检查错误字段，后续帧直接复用消息分发已读取的类型。
+func (r *WsResponse) observeUpstreamResponse(eventType string, payload []byte) {
+	if r.observation == nil || r.accepted.Load() {
+		return
+	}
+	if proxy.IsResponsesBusinessEvent(eventType, payload) && r.accepted.CompareAndSwap(false, true) {
+		r.observation.RecordAccepted()
+	}
+}
+
 // handleMessage 处理单条 WebSocket 消息
 func (r *WsResponse) handleMessage(payload []byte, callback func(data []byte) bool) error {
-	// 上游错误帧：透传给下游(转成 SSE 错误事件)，而不是转成 Go error 后静默关闭 pipe。
-	// 否则下游只会读到一个底层 read error → 表现为空响应，无从得知具体错误。
-	if errEvent, isErr := r.buildErrorEvent(payload); isErr {
+	eventType := gjson.GetBytes(payload, "type").String()
+	terminal := false
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.done":
+		payload = normalizeCompletionEvent(payload)
+		eventType = gjson.GetBytes(payload, "type").String()
+		terminal = true
+	case "response.failed":
+		terminal = true
+	case "error":
+		// 上游错误帧转成 SSE 错误事件，避免下游只读到 pipe 错误。
+		// Preserve a top-level overload for monitoring even when the legacy
+		// SSE conversion below represents a missing error object by HTTP status.
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, "code").String()), "server_is_overloaded") {
+			if lease, ok := r.observation.(*auth.MultiProxyLease); ok {
+				lease.MarkUpstreamOverloaded()
+			}
+		}
+		errEvent, _ := r.buildErrorEvent(payload)
 		r.cookieTrace.ObserveEvent(errEvent)
 		// 连接级寿命限制错误：针对连接而非单个请求，这条连接上的后续
 		// response.create 一律失败，而 Ping 探活仍会成功；归还池会持续毒害
@@ -671,13 +703,19 @@ func (r *WsResponse) handleMessage(payload []byte, callback func(data []byte) bo
 		return io.EOF
 	}
 
-	// 标准化完成事件类型
-	payload = normalizeCompletionEvent(payload)
+	r.observeUpstreamResponse(eventType, payload)
+	if terminal || eventType == "response.interrupt.accepted" || eventType == "response.interrupt.failed" {
+		handled, err := r.handleInterruptMessage(payload, func(data []byte) bool {
+			r.cookieTrace.ObserveEvent(data)
+			return callback(data)
+		})
+		if handled {
+			return err
+		}
+	}
 	r.cookieTrace.ObserveEvent(payload)
 
 	// 终态先记录绑定与完成状态，再交给下游。
-	eventType := gjson.GetBytes(payload, "type").String()
-	terminal := isReadLeaseTerminal(payload)
 	if eventType == "response.completed" || eventType == "response.incomplete" {
 		r.bindCompletedResponse(gjson.GetBytes(payload, "response.id").String())
 	}

@@ -20,24 +20,46 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth.Store, *auth.Account) {
+func newMultiProxyTestDB(t *testing.T) *database.DB {
 	t.Helper()
 	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "multi.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	insert := func(route *spAcceptanceHarness, limit int64) auth.MultiProxyEntry {
-		t.Helper()
-		id, err := db.InsertProxy(t.Context(), route.proxyURL, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return auth.MultiProxyEntry{ProxyID: id, Concurrency: limit}
+	return db
+}
+
+func registerMultiProxyEntry(t *testing.T, db *database.DB, route string, limit int64) auth.MultiProxyEntry {
+	t.Helper()
+	id, err := db.InsertProxy(t.Context(), route, "")
+	if err != nil {
+		t.Fatal(err)
 	}
+	return auth.MultiProxyEntry{ProxyID: id, Concurrency: limit}
+}
+
+func newMultiProxyTestStore(t *testing.T, settings *database.SystemSettings, limit int64, routes ...string) (*auth.Store, auth.MultiProxyConfig, *database.DB) {
+	t.Helper()
+	db := newMultiProxyTestDB(t)
+	store := auth.NewStore(db, nil, settings)
+	t.Cleanup(store.Stop)
+	cfg := auth.MultiProxyConfig{Enabled: true}
+	for _, route := range routes {
+		cfg.Proxies = append(cfg.Proxies, registerMultiProxyEntry(t, db, route, limit))
+	}
+	if err := store.ReloadProxyPool(); err != nil {
+		t.Fatal(err)
+	}
+	return store, cfg, db
+}
+
+func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth.Store, *auth.Account) {
+	t.Helper()
+	db := newMultiProxyTestDB(t)
 	settings, err := json.Marshal(auth.MultiProxyConfig{
 		Enabled: true,
-		Proxies: []auth.MultiProxyEntry{insert(a, 1), insert(b, 2)},
+		Proxies: []auth.MultiProxyEntry{registerMultiProxyEntry(t, db, a.proxyURL, 1), registerMultiProxyEntry(t, db, b.proxyURL, 2)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +84,12 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		t.Fatal(err)
 	}
 	account := store.FindByID(id)
+	seedMultiProxyTransports(t, account, a, b)
+	return store, account
+}
 
+func seedMultiProxyTransports(t *testing.T, account *auth.Account, routes ...*spAcceptanceHarness) {
+	t.Helper()
 	seed := func(key string, entry *poolEntry) {
 		old, existed := clientPool.Swap(key, entry)
 		t.Cleanup(func() {
@@ -80,7 +107,7 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		return nil, errors.New("direct request denied")
 	})
 	for _, prefix := range []string{"", "account-bound|"} {
-		for _, route := range []*spAcceptanceHarness{a, b} {
+		for _, route := range routes {
 			entry, ok := clientPool.Load(prefix + clientPoolKey(route.account, route.proxyURL, codexTransportModeStandard))
 			if !ok {
 				t.Fatal("missing loopback transport")
@@ -90,9 +117,8 @@ func newMultiProxyResponsesStore(t *testing.T, a, b *spAcceptanceHarness) (*auth
 		entry := &poolEntry{client: &http.Client{Transport: deny}}
 		entry.touch()
 		seed(prefix+clientPoolKey(account, "", codexTransportModeStandard), entry)
-		seed(prefix+clientPoolKey(a.account, "", codexTransportModeStandard), entry)
+		seed(prefix+clientPoolKey(routes[0].account, "", codexTransportModeStandard), entry)
 	}
-	return store, account
 }
 
 func TestMultiProxyOverflowSummary(t *testing.T) {
@@ -205,6 +231,45 @@ func TestMultiProxyStickyTransportRetry(t *testing.T) {
 	})
 }
 
+func TestMultiProxyMonitorNativeWS(t *testing.T) {
+	withResin(t, nil)
+	original := WebsocketExecuteFunc
+	t.Cleanup(func() { WebsocketExecuteFunc = original })
+	const route = "socks5h://127.0.0.1:1080"
+	WebsocketExecuteFunc = func(_ context.Context, _ *auth.Account, _ []byte, _, proxyURL, _ string, _ *DeviceProfileConfig, _ http.Header, _ string) (*http.Response, error) {
+		if proxyURL != route {
+			t.Error("unexpected egress")
+		}
+		return nativeWSResponse("resp_monitor_success"), nil
+	}
+	store, cfg, _ := newMultiProxyTestStore(t, nil, 2, route)
+	account := &auth.Account{DBID: 940003, AccessToken: "synthetic", PlanType: "plus"}
+	account.SetMultiProxyConfig(cfg)
+	store.AddAccount(account)
+	handler := NewHandler(store, nil, &config.Config{AllowAnonymousV1: true}, nil)
+	router := gin.New()
+	handler.RegisterRoutes(router)
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	fixture := nativeWSFixture{url: "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"}
+	conn := fixture.connect(t)
+	assertNativeWSSuccess(t, nativeWSTurn(t, conn, `{"input":[{"role":"user","content":"fixture"}]}`))
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		exit := store.MultiProxySnapshots([]int64{account.DBID}, time.Now())[account.DBID].Exits[0]
+		if exit.ProxyID != cfg.Proxies[0].ProxyID || exit.RouteURL != route {
+			t.Fatal("WS result attributed to the wrong pool route")
+		}
+		if exit.TotalDispatches == 1 && exit.TotalSuccess == 1 && exit.Errors60s == 0 && exit.Occupied == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("WS result: dispatched=%d success=%d errors=%d occupied=%d", exit.TotalDispatches, exit.TotalSuccess, exit.Errors60s, exit.Occupied)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestMultiProxyResponses(t *testing.T) {
 	withResin(t, nil)
 	// Each route has its own loopback CONNECT proxy and verified TLS upstream.
@@ -281,9 +346,22 @@ func TestMultiProxyResponses(t *testing.T) {
 			t.Fatal("proxy slot released before stream completion")
 		}
 		unavailable("saturated")
+		before := store.MultiProxySnapshots([]int64{account.ID()}, time.Now())[account.ID()].Exits
+		for i, exit := range before {
+			if exit.Occupied != int64(i+1) || exit.TotalSuccess != int64(round*(i+1)) {
+				t.Fatalf("exit %d: pending streams counted as complete or not occupied", i)
+			}
+		}
 		gate.open()
 		for _, reader := range readers {
 			spAcceptanceTerminal(t, spAcceptanceReadRest(t, reader), "response.completed", "")
+		}
+		after := store.MultiProxySnapshots([]int64{account.ID()}, time.Now())[account.ID()].Exits
+		for i, exit := range after {
+			want := int64((round + 1) * (i + 1))
+			if exit.TotalDispatches != want || exit.Success60s != want || exit.Errors60s != 0 || exit.Occupied != 0 {
+				t.Fatalf("exit %d: incorrect dispatch, success or release count", i)
+			}
 		}
 		if account.GetOccupiedRequests() != 0 || account.GetActiveRequests() != 0 {
 			t.Fatal("account still occupied after stream completion")

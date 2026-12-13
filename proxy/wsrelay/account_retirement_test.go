@@ -11,6 +11,45 @@ import (
 	"github.com/codex2api/proxy"
 )
 
+func TestMultiProxyMonitorConnectionStates(t *testing.T) {
+	m := &Manager{}
+	const first, second = "http://one.invalid", "http://two.invalid"
+	attach := func(id int64, addr string) *WsConnection {
+		wc := NewWsConnection(nil, NewSession(id, m), "wss://example.invalid")
+		wc.dialProxyURL = addr
+		m.adoptConnectionCapacity(wc)
+		return wc
+	}
+	attach(1, first).session.AddPendingRequest("busy")
+	attach(1, first)
+	attach(2, second)
+	dialing := m.newCapacitySlotLocked(1)
+	dialing.proxyURL, dialing.dialing = second, true
+	exits := []auth.MultiProxyExitSnapshot{{RouteURL: first}, {RouteURL: second}}
+	m.FillProxyConnections(1, exits)
+	if exits[0].WSIdle != 1 || exits[0].WSBusy != 1 || exits[0].WSDialing != 0 ||
+		exits[1].WSDialing != 1 || exits[1].WSBusy != 0 || exits[1].WSIdle != 0 {
+		t.Fatal("incorrect per-account connection states")
+	}
+
+	attach(1, "")
+	attach(1, second).SetState(StateDisconnected)
+	aggregate := []auth.MultiProxyExitSnapshot{{Available: true}}
+	m.FillProxyConnections(1, aggregate)
+	if aggregate[0].WSBusy != 1 || aggregate[0].WSIdle != 2 || aggregate[0].WSDialing != 1 {
+		t.Fatal("single exit must include all live routes and pending dials for this account")
+	}
+	for _, entries := range [][]auth.MultiProxyExitSnapshot{
+		{{}},
+		{{Available: true}, {RouteURL: second}},
+	} {
+		m.FillProxyConnections(1, entries)
+		if entries[0].WSBusy != 0 || entries[0].WSIdle != 0 || entries[0].WSDialing != 0 {
+			t.Fatal("unavailable or non-unique empty route collected connections")
+		}
+	}
+}
+
 func TestMultiProxyRetireWebsocketRoute(t *testing.T) {
 	m := GetManager()
 	const id int64 = 790109
