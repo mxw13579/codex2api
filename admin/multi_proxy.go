@@ -21,15 +21,17 @@ import (
 )
 
 func parseProxyCountryCode(c *gin.Context, field, raw string) (string, bool) {
-	code := strings.ToUpper(strings.TrimSpace(raw))
-	if code == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return "", true
 	}
+	// 只接受两个 ASCII 字母，避免 Unicode 转大写把 ſg 等输入误认成 SG。
+	code := strings.ToUpper(trimmed)
 	// Gin 的国家表另含用户自定义代码 XK，控制台只列正式分配的 ISO 代码。
 	country := struct {
 		Code string `binding:"iso3166_1_alpha2"`
 	}{code}
-	if code != "XK" && binding.Validator.ValidateStruct(country) == nil {
+	if len(trimmed) == 2 && code != "XK" && binding.Validator.ValidateStruct(country) == nil {
 		return code, true
 	}
 	writeError(c, http.StatusBadRequest, field+" 必须是有效的 ISO 3166-1 两字母国家或地区代码")

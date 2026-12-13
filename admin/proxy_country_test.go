@@ -139,11 +139,47 @@ func TestProxyCountryMultiPatch(t *testing.T) {
 	}
 }
 
+func TestProxyCountryManagedImportAndReorder(t *testing.T) {
+	h, router, _ := newImportMultiProxyFixture(t)
+	first := insertMultiProxyFixture(t, h.db, manualEgressA)
+	second := insertMultiProxyFixture(t, h.db, manualEgressB)
+	if err := h.store.ReloadProxyPool(); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{`{"refresh_token":"fixture-managed-country"}`}
+	opts := map[string]string{
+		"format":      "json",
+		"multi_proxy": fmt.Sprintf(`{"enabled":true,"proxies":[{"proxy_id":%d,"concurrency":2,"country_code":" jp "},{"proxy_id":%d,"concurrency":7,"country_code":"SG"}]}`, first, second),
+	}
+	result := testFolderImportResult(t, testFolderImportRequest(t, router, h.adminSecretEnv, "", "", 0, files, opts))
+	if result.Success != 1 || len(result.CreatedIDs) != 1 {
+		t.Fatal("expected one imported account")
+	}
+	f := manualEgressFixture{h: h, id: result.CreatedIDs[0]}
+	// A manager may reorder IDs and change limits without resending the original labels.
+	fields := manualProxyFields(
+		fmt.Sprintf(`{"proxy_id":%d,"concurrency":6}`, second),
+		fmt.Sprintf(`{"proxy_id":%d,"concurrency":3}`, first),
+	)
+	f.patch(t, fields+`,"draining_ids":[]`, f.detail(t, manualDrainState{}), http.StatusOK)
+	exits := proxyCountryExits(t, h, f.id)
+	for i, want := range []struct {
+		id, limit int64
+		country   string
+	}{{second, 6, "SG"}, {first, 3, "JP"}} {
+		if exits[i].Get("proxy_id").Int() != want.id || exits[i].Get("concurrency").Int() != want.limit || exits[i].Get("country_code").String() != want.country {
+			t.Errorf("exit %d lost its imported country or limit", i)
+		}
+	}
+}
+
 func TestProxyCountryInvalid(t *testing.T) {
 	f := newManualEgressFixture(t, newTestAdminDB(t))
 	before := f.detail(t, manualDrainState{})
 	f.patch(t, fmt.Sprintf(`"proxy_url":%q,"proxy_country_code":"ZZ"`, manualEgressA), "", 400)
 	f.patch(t, manualProxyFields(manualEntryA, `{"proxy_url":"`+manualEgressB+`","concurrency":1,"country_code":"USA"}`), "", 400)
+	// Unicode case folding must not turn a non-ASCII lookalike into an assigned code.
+	f.patch(t, manualProxyFields(manualEntryA, `{"proxy_url":"`+manualEgressB+`","concurrency":1,"country_code":"ſg"}`), "", 400)
 	if f.detail(t, manualDrainState{}) != before || f.h.store.FindByID(f.id).MultiProxyEnabled() {
 		t.Fatal("invalid country changed egress")
 	}
