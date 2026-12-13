@@ -48,6 +48,7 @@ var errResponsesWSClientGone = errors.New("responses websocket client disconnect
 type responsesWSRetryableStreamError struct {
 	outcome   streamOutcome
 	eventType string
+	readErr   error
 }
 
 func (e *responsesWSRetryableStreamError) Error() string {
@@ -701,7 +702,10 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			// Rotation was admitted only for self-contained, unpinned history.
 			account, stickyProxyURL, affinityGuard = h.nextAccountForSessionWithDispatchGuard(c.Request.Context(), affinityKey, apiKeyID, retryExclusions.ForSelection(), accountFilter, selectionOpts)
 		} else if !sameBadRequestAccount && !retainedHTTPFallback {
-			affinityGuard = auth.SessionAffinityGuard{}
+			account = proxyAttempt.takeAlternate(c.Request.Context(), h, affinityKey, apiKeyID, retryExclusions, accountFilter, dispatchPolicy, &affinityGuard)
+			if account == nil {
+				affinityGuard = auth.SessionAffinityGuard{}
+			}
 			quotaAffinityReleased := false
 			if preserveContinuationBinding() {
 				if boundID, bound := h.store.SessionAffinityAccountID(affinityKey); bound {
@@ -813,7 +817,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 		proxyURL, available := proxyAttempt.acquire(h, c, account, multiProxyRoute{
 			key: affinityKey, preferred: stickyProxyURL, guard: &affinityGuard,
-			pinned: sameBadRequestAccount || retainedHTTPFallback, continuation: preserveContinuationBinding(),
+			pinned: sameBadRequestAccount || retainedHTTPFallback, continuation: preserveContinuationBinding(), fixed: compactionAffinity.Known,
 			codexBody: codexBody, apiKey: apiKey,
 		})
 		if !available {
@@ -1024,7 +1028,8 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				h.store.ReportRequestFailure(account, kind, time.Duration(durationMs)*time.Millisecond)
 			}
 			h.store.Release(account)
-			if retryable && !stickyRetry && !preserveContinuationBinding() {
+			alternate := shouldRetry && !timedOut && !stickyRetry && proxyAttempt.scheduleAlternate(h, account, proxyURL, reqErr, maxRetries, continuousRetryPolicy)
+			if retryable && !stickyRetry && !alternate && !preserveContinuationBinding() {
 				h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
 			}
 			if timedOut && shouldRetry {
@@ -1037,7 +1042,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				}
 				continue
 			}
-			if retryable && !timedOut && !stickyRetry {
+			if retryable && !timedOut && !stickyRetry && !alternate {
 				retryExclusions.MarkRequestFailure(account.ID(), reqErr, maxRetries, continuousRetryPolicy)
 			}
 
@@ -1263,11 +1268,17 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			if errors.As(err, &retryErr) {
 				lastRetryableUpstreamErr = api.NewAPIError(api.ErrCodeUpstreamError, retryErr.outcome.failureMessage, api.ErrorTypeUpstream)
 				eventType := strings.TrimSpace(retryErr.eventType)
-				if retryEnabled && shouldTransparentRetryStreamEventWithBudgets(retryErr.outcome, eventType, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, false, c.Request.Context().Err(), nil, continuousRetryPolicy) {
+				shouldRetry := retryEnabled && shouldTransparentRetryStreamEventWithBudgets(retryErr.outcome, eventType, &generalRetries, &rateLimitRetries, maxRetries, maxRateLimitRetries, false, c.Request.Context().Err(), nil, continuousRetryPolicy)
+				alternate := shouldRetry && !preserveAffinity && retryErr.outcome.isTransportBreak() &&
+					proxyAttempt.scheduleAlternate(h, account, proxyURL, retryErr.readErr, maxRetries, continuousRetryPolicy)
+				if !preserveAffinity && !alternate {
+					h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
+				}
+				if shouldRetry {
 					rememberContinuousRetryStreamFailure(c.Request.Context(), retryErr.outcome, retryErr.outcome.failurePayload)
 					if isFirstTokenTimeoutOutcome(retryErr.outcome) {
 						retryExclusions.MarkSoftFirstTokenTimeout(account.ID())
-					} else {
+					} else if !alternate {
 						retryExclusions.MarkStreamFailureForEvent(account.ID(), retryErr.outcome, eventType, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
 					}
 					retryOrdinal, retryLimit := retryStateForStreamEvent(retryErr.outcome, eventType, generalRetries, rateLimitRetries, maxRetries, maxRateLimitRetries, continuousRetryPolicy)
@@ -1777,10 +1788,8 @@ func (h *Handler) streamResponsesWSUpstream(
 			h.reportStreamOutcomeFailure(account, outcome, time.Duration(totalDuration)*time.Millisecond)
 		}
 		h.store.Release(account)
-		if !preserveAffinity {
-			h.store.UnbindSessionAffinityWithGuard(affinityKey, account.ID(), affinityGuard)
-		}
-		return &responsesWSRetryableStreamError{outcome: outcome, eventType: terminalFailureEventType}
+		// The outer loop owns the remaining retry budget and the route decision.
+		return &responsesWSRetryableStreamError{outcome: outcome, eventType: terminalFailureEventType, readErr: readErr}
 	}
 	if outcome.logStatusCode == http.StatusOK {
 		if !claimContinuousRetrySuccessContext(c.Request.Context()) {
@@ -1835,7 +1844,8 @@ func (h *Handler) streamResponsesWSUpstream(
 	finishContextCommit()
 	finishLineageCommit()
 	_ = wsReplay.Close()
-	if continuousRetryBufferedAttemptCommitted(continuousRetryPolicy, outcome) {
+	if continuousRetryBufferedAttemptCommitted(continuousRetryPolicy, outcome) ||
+		(affinityGuard.IsProxyFailover() && shouldBindProxyResult(c.Request.Context(), affinityGuard, outcome, continuousRetryPolicy)) {
 		h.store.BindSessionAffinityWithGuard(affinityKey, account, proxyURL, affinityGuard)
 	}
 	if outcome.logStatusCode != http.StatusOK {

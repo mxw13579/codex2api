@@ -18,6 +18,11 @@ type multiProxyAttempt struct {
 	single      *auth.MultiProxyLease
 	lastProxyID int64 // survives release during backoff and WS → HTTP fallback
 	sticky      *stickyProxyRetry
+
+	movable      bool
+	retryAccount int64  // consumed on the next selection, after normal backoff
+	failedURL    string // non-empty once the request has used its one alternative
+	unbindOnly   bool   // finite HTTP stream retries historically reselect without hard exclusion
 }
 
 type stickyProxyRetry struct {
@@ -37,6 +42,7 @@ type multiProxyRoute struct {
 	guard          *auth.SessionAffinityGuard
 	pinned         bool // exact URL retained by an earlier attempt
 	continuation   bool
+	fixed          bool // account pin or internal route, not eligible for alternate egress
 	codexBody      []byte
 	apiKey         string
 }
@@ -60,6 +66,12 @@ func (h *Handler) preferredAccountProxy(ctx context.Context, account *auth.Accou
 
 func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Account, route multiProxyRoute) (string, bool) {
 	ctx := c.Request.Context()
+	p.movable = false
+	// takeAlternate already reserved both slots. Never select or count it twice.
+	if p.lease != nil {
+		p.lastProxyID = p.lease.ProxyID
+		return p.lease.URL, true
+	}
 	// Sticky transport retries still run account selection. Only the next
 	// selection can reuse the borrowed route and its affinity guard.
 	sticky := p.sticky
@@ -112,6 +124,7 @@ func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Ac
 		return "", false
 	}
 	p.lastProxyID = p.lease.ProxyID
+	p.movable = !route.fixed && !route.pinned && !route.continuation
 	// A response created on a borrowed connection must continue there without
 	// moving the durable binding away from its original proxy.
 	if route.guard != nil && route.continuation && boundURL != "" && boundURL != p.lease.URL {

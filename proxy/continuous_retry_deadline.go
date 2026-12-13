@@ -216,7 +216,8 @@ func bindContinuousRetrySessionAffinityWithGuard(ctx context.Context, store *aut
 	if store == nil || account == nil {
 		return false
 	}
-	if guard.PreservesExisting() {
+	// Only publish an alternate route after its business terminal succeeds.
+	if guard.PreservesExisting() || guard.IsProxyFailover() {
 		return withContinuousRetryDeadlinePendingCleanup(ctx, func() {}, nil)
 	}
 	preserveExisting := false
