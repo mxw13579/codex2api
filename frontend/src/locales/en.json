@@ -1714,6 +1714,8 @@
       "success": "Success · 10s / 60s",
       "totalAssigned": "Total assigned",
       "totalSuccess": "Total successful",
+      "failoverExits": "Failovers by receiving exit · Successful / assigned since process start (counts, not a rate)",
+      "failoverTotal": "Total",
       "ws": "WS busy / idle",
       "dialing": "WS dialing",
       "scope": "Totals are local to this instance. Network errors include dial timeouts.",

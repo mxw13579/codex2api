@@ -519,6 +519,8 @@
       "success": "成功 · 10 秒 / 60 秒",
       "totalAssigned": "累計分配",
       "totalSuccess": "累計成功",
+      "failoverExits": "容錯移轉接手線路 · 成功 / 分配（程序累計次數，非成功率）",
+      "failoverTotal": "合計",
       "ws": "WS 忙碌 / 閒置",
       "dialing": "WS 撥號中",
       "scope": "累計資料來自目前執行個體，撥號逾時計入網路異常。",

@@ -480,6 +480,8 @@ export interface ProxyMonitorExit {
   success_10s: number
   total_dispatches: number
   total_success: number
+  total_failovers?: number
+  total_failover_success?: number
   total_429: number
   total_5xx: number
   total_transport_errors: number

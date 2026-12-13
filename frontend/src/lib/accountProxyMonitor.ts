@@ -265,6 +265,21 @@ export function retryShare({ retries_60s, sent_60s }: ProxyLoad) {
     ? 100 * retries_60s / sent_60s : undefined;
 }
 
+export function proxyFailoverSummary(rows: MonitorRow[]) {
+  if (rows.length < 2) return;
+  const exits: MonitorRow[] = [];
+  let assigned = 0;
+  let success: number | undefined = 0;
+  for (const row of rows) {
+    if (!row.total_failovers) continue;
+    exits.push(row);
+    assigned += row.total_failovers;
+    if (row.total_failover_success == null) success = undefined;
+    else if (success !== undefined) success += row.total_failover_success;
+  }
+  if (exits.length) return { exits, assigned, success };
+}
+
 export function proxyTrendExits(rows: MonitorRow[]) {
   if (rows.length < 2) return [];
   return rows.flatMap(({ index, history }) => history?.length ? [{ id: `E${index + 1}`, history }] : []);

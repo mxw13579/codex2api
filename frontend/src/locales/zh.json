@@ -1711,6 +1711,8 @@
       "success": "成功 · 10 秒 / 60 秒",
       "totalAssigned": "累计分配",
       "totalSuccess": "累计成功",
+      "failoverExits": "故障转移接手线路 · 成功 / 分配（进程累计次数，非成功率）",
+      "failoverTotal": "合计",
       "ws": "WS 忙 / 闲",
       "dialing": "WS 拨号中",
       "scope": "累计数据来自当前实例，拨号超时计入网络异常。",

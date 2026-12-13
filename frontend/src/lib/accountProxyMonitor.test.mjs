@@ -5,7 +5,7 @@ import { api } from "../api.ts";
 import { isProxyMonitorAccount, proxyMonitorSaveError } from "../hooks/useProxyMonitor.ts";
 import { buildProxyBindingContext } from "./accountProxyBinding.ts";
 import {
-  compactProxyRows, createProxyMonitorReader, overloadRate, proxyExitControls, proxyMinuteScale, proxyMinuteTrend,
+  compactProxyRows, createProxyMonitorReader, overloadRate, proxyExitControls, proxyFailoverSummary, proxyMinuteScale, proxyMinuteTrend,
   proxyMonitorLoad, proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets, proxyTrendExits, retryShare,
 } from "./accountProxyMonitor.ts";
 
@@ -190,6 +190,27 @@ test("WS counters sum across exits without adding idle failed frames to read fai
   const partial = exit(1, { ws_read_failures_60s: 0, ws_peer_closes_60s: 0 });
   assert.deepEqual(proxyMonitorLoad([rows[0], partial]), { ws_read_failures_60s: 5, ws_peer_closes_60s: 0 });
   assert.deepEqual(proxyMonitorLoad([rows[0], exit(1)]), {});
+});
+
+test("process failover counts include only receiving exits and do not inflate recent traffic", () => {
+  const rows = rowsFor([
+    exit(0, { total_transport_errors: 4, total_failovers: 0, total_failover_success: 0 }),
+    exit(1, { proxy_id: 31, dispatches_60s: 2, success_60s: 1, total_failovers: 3, total_failover_success: 2 }),
+    exit(2, { total_failovers: 1, total_failover_success: 0 }),
+  ]);
+  assert.deepEqual(proxyFailoverSummary(rows), { exits: rows.slice(1), assigned: 4, success: 2 });
+  assert.equal(proxyMonitorTotals(rows).assigned, 2);
+  assert.equal(proxyMonitorTotals(rows).success, 1);
+  assert.deepEqual(proxyMonitorLoad(rows), {});
+});
+
+test("failovers hide single, legacy and unused exits and distinguish zero successes from unknown", () => {
+  const receiver = exit(1, { total_failovers: 2, total_failover_success: 0 });
+  assert.equal(proxyFailoverSummary(rowsFor([receiver])), undefined);
+  assert.equal(proxyFailoverSummary(rowsFor([exit(0), exit(1, { total_failovers: 0 })])), undefined);
+  const rows = rowsFor([exit(0), receiver]);
+  assert.deepEqual(proxyFailoverSummary(rows), { exits: [rows[1]], assigned: 2, success: 0 });
+  assert.equal(proxyFailoverSummary(rowsFor([exit(0, { total_failovers: 1 }), receiver])).success, undefined);
 });
 
 test("trend options use only exit numbers and available history, preserving configuration order", () => {
@@ -572,7 +593,7 @@ test("monitor translations have the same keys and interpolation variables", () =
     }
     const labels = accounts.proxyMonitor;
     for (const key of ["wsHandshakes", "wsHandshakeFailures", "wsReadFailures", "wsIdleFailedFrames",
-      "wsPeerCloses", "wsReused", "retryOverloadTrend", "cached", "retries"]) {
+      "wsPeerCloses", "wsReused", "retryOverloadTrend", "cached", "retries", "failoverExits", "failoverTotal"]) {
       assert.ok(labels[key]?.trim(), `${language} ${key}`);
     }
     assert.match(labels.wsIdleFailedNote, /response\.failed/);

@@ -10,8 +10,8 @@ import { proxyExitInfo, type ProxyBindingContext } from "../lib/accountProxyBind
 import { countryName } from "../lib/proxyCountry.ts";
 import ProxyCountryFlag from "./ProxyCountryFlag";
 import {
-  compactProxyRows, overloadRate, proxyMinuteScale, proxyMinuteTrend, proxyMonitorLoad, proxyMonitorRows, proxyMonitorTotals,
-  proxySuccessBuckets, proxyTrendExits, retryShare, type MonitorRow, type ProxyLoad,
+  compactProxyRows, overloadRate, proxyFailoverSummary, proxyMinuteScale, proxyMinuteTrend, proxyMonitorLoad,
+  proxyMonitorRows, proxyMonitorTotals, proxySuccessBuckets, proxyTrendExits, retryShare, type MonitorRow, type ProxyLoad,
 } from "../lib/accountProxyMonitor";
 import { cn } from "../lib/utils";
 import { formatBeijingTime } from "../utils/time";
@@ -386,6 +386,7 @@ function Overview({ rows, history }: { rows: MonitorRow[]; history: ProxyMonitor
   const { t } = useTranslation();
   const totals = proxyMonitorTotals(rows);
   const load = proxyMonitorLoad(rows);
+  const failovers = proxyFailoverSummary(rows);
   const successChart = <SuccessChart rows={rows} traffic={t("accounts.proxyMonitor.traffic", {
     assigned: totals.assigned, success: totals.success,
   })} />;
@@ -411,6 +412,19 @@ function Overview({ rows, history }: { rows: MonitorRow[]; history: ProxyMonitor
         {!!Object.keys(load).length && <div className="border-t px-2 pt-2 pb-1 sm:px-3">
           <LoadMetrics load={load} success={totals.success} errors={totals.errors} />
         </div>}
+        {failovers && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t px-2 py-1.5 text-[11px] sm:px-3">
+            <span className="text-muted-foreground">{t("accounts.proxyMonitor.failoverExits")}</span>
+            {failovers.exits.map(row => (
+              <span key={row.index} className="inline-flex items-center gap-1.5">
+                <ExitMark row={row} /> <b>{counts(row.total_failover_success, row.total_failovers)}</b>
+              </span>
+            ))}
+            {failovers.exits.length > 1 && (
+              <span>{t("accounts.proxyMonitor.failoverTotal")} <b>{counts(failovers.success, failovers.assigned)}</b></span>
+            )}
+          </div>
+        )}
       </div>
       {history?.length ? (
         <>
