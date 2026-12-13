@@ -30,6 +30,8 @@ type MultiProxyExitSnapshot struct {
 	Success10s             int64      `json:"success_10s"`
 	TotalDispatches        int64      `json:"total_dispatches"`
 	TotalSuccess           int64      `json:"total_success"`
+	TotalFailovers         int64      `json:"total_failovers"`
+	TotalFailoverSuccess   int64      `json:"total_failover_success"`
 	Total429               int64      `json:"total_429"`
 	Total5xx               int64      `json:"total_5xx"`
 	TotalTransportErrors   int64      `json:"total_transport_errors"`
@@ -116,6 +118,8 @@ func (times multiProxyTimes) lastMinute(now time.Time) int64 {
 type multiProxyStats struct {
 	dispatches, successes, errors multiProxyTimes
 	totalDispatches, totalSuccess int64
+	totalFailovers                int64
+	totalFailoverSuccess          int64
 	total429, total5xx            int64
 	transportErrors, dialTimeouts int64
 	lastSuccessAt, lastErrorAt    time.Time
@@ -210,6 +214,9 @@ func (l *MultiProxyLease) RecordResult(status int, failure string) {
 			}
 		}
 		stats.totalSuccess++
+		if l.failover {
+			stats.totalFailoverSuccess++
+		}
 		stats.successes.add(now)
 		stats.lastSuccessAt = now
 		return
@@ -272,6 +279,8 @@ func (stats *multiProxyStats) snapshot(exit *MultiProxyExitSnapshot, now time.Ti
 	stats.snapshotObservations(exit, now)
 	exit.TotalDispatches = stats.totalDispatches
 	exit.TotalSuccess = stats.totalSuccess
+	exit.TotalFailovers = stats.totalFailovers
+	exit.TotalFailoverSuccess = stats.totalFailoverSuccess
 	exit.Total429 = stats.total429
 	exit.Total5xx = stats.total5xx
 	exit.TotalTransportErrors = stats.transportErrors

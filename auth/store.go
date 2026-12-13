@@ -4272,6 +4272,7 @@ type sessionAffinity struct {
 type SessionAffinityGuard struct {
 	preserveAccountID int64
 	proxyLease        *MultiProxyLease
+	deferProxyBinding bool // stays set across a fixed WS → HTTP re-lease of the same route
 }
 
 // PreservesExisting reports whether this selection is a temporary capacity

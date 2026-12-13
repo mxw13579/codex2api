@@ -103,6 +103,11 @@ func (a *Account) PreserveSessionAffinity() SessionAffinityGuard {
 	return SessionAffinityGuard{preserveAccountID: a.DBID}
 }
 
+// IsProxyFailover marks attempts whose route must not be published before success.
+func (g SessionAffinityGuard) IsProxyFailover() bool {
+	return g.deferProxyBinding
+}
+
 // A borrowed proxy may share the account ID with the healthy original binding.
 func (s *Store) UnbindSessionAffinityWithGuard(key string, accountID int64, guard SessionAffinityGuard) {
 	if guard.preserveAccountID != accountID {
@@ -328,6 +333,7 @@ type MultiProxyLease struct {
 	refs       atomic.Int64
 	released   atomic.Bool
 	stats      *multiProxyStats
+	failover   bool
 	recorded   atomic.Bool
 	overloaded atomic.Bool
 
@@ -397,15 +403,23 @@ func (a *Account) hasFreshEgressCapacity() bool {
 	return false
 }
 
+type failedProxyRoute struct {
+	id  int64
+	url string
+}
+
 // Fresh sessions prefer the lowest utilization. Stable tie-breaking keeps
 // repeated prefixes on the same route even before affinity is published.
-func (m *multiProxyState) choose(key, preferred string, strict, wait bool) (multiProxyRoute, bool) {
+func (m *multiProxyState) choose(key, preferred string, strict, wait bool, failed *failedProxyRoute) (multiProxyRoute, bool) {
 	start := int(affinityKeyHash(key) % uint64(len(m.routes)))
 	var best multiProxyRoute
 	var preferredBusy bool
 	bestLoad := 1.0
 	for i := range m.routes {
 		r := m.routes[(start+i)%len(m.routes)]
+		if failed != nil && (r.ProxyID == failed.id || r.url == failed.url) {
+			continue
+		}
 		if r.draining && (!strict || r.url != preferred) {
 			continue
 		}
@@ -430,6 +444,17 @@ func (m *multiProxyState) choose(key, preferred string, strict, wait bool) (mult
 }
 
 func (a *Account) AcquireMultiProxy(ctx context.Context, key, preferred string, wait time.Duration, strict bool, guard *SessionAffinityGuard) *MultiProxyLease {
+	return a.acquireMultiProxy(ctx, key, preferred, wait, strict, guard, nil)
+}
+
+// TryAcquireAlternateProxy never waits for capacity. A pool reload can move
+// the failed address to a different ID, so exclude both independently.
+func (a *Account) TryAcquireAlternateProxy(ctx context.Context, key string, failedID int64, failedURL string, guard *SessionAffinityGuard) *MultiProxyLease {
+	failed := failedProxyRoute{id: failedID, url: strings.TrimSpace(failedURL)}
+	return a.acquireMultiProxy(ctx, key, "", 0, false, guard, &failed)
+}
+
+func (a *Account) acquireMultiProxy(ctx context.Context, key, preferred string, wait time.Duration, strict bool, guard *SessionAffinityGuard, failed *failedProxyRoute) *MultiProxyLease {
 	var timer *time.Timer
 	for {
 		a.mu.Lock()
@@ -438,15 +463,21 @@ func (a *Account) AcquireMultiProxy(ctx context.Context, key, preferred string, 
 			a.mu.Unlock()
 			return nil
 		}
-		r, busy := m.choose(key, preferred, strict, wait > 0)
+		r, busy := m.choose(key, preferred, strict, wait > 0, failed)
 		if r.url != "" {
 			m.occupied[r.ProxyID]++
 			stats := m.recordDispatch(r.ProxyID, time.Now())
+			if failed != nil {
+				stats.totalFailovers++
+			}
 			a.mu.Unlock()
-			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url, stats: stats}
+			lease := &MultiProxyLease{account: a, ProxyID: r.ProxyID, URL: r.url, stats: stats, failover: failed != nil}
 			lease.refs.Store(1)
 			if guard != nil {
 				guard.proxyLease = lease
+				if failed != nil {
+					guard.deferProxyBinding = true
+				}
 				// Borrowing another exit during drain must not move a sticky
 				// binding still required by a strict continuation.
 				if preferred != "" && r.url != preferred {
