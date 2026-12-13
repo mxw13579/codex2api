@@ -16,6 +16,7 @@ const (
 	ClientCompatModePreserve = "preserve"
 	ClientCompatModeAuto     = "auto"
 	ClientCompatModeForce    = "force"
+	ClientCompatModeSmart    = "smart"
 
 	StreamFlushPolicyImmediate = "immediate"
 	StreamFlushPolicyCoalesce  = "coalesce"
@@ -265,6 +266,8 @@ func NormalizeClientCompatMode(mode string) string {
 		return ClientCompatModeAuto
 	case ClientCompatModeForce:
 		return ClientCompatModeForce
+	case ClientCompatModeSmart:
+		return ClientCompatModeSmart
 	default:
 		return ClientCompatModePreserve
 	}

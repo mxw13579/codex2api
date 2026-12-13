@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import {
+  ASTRA63_TEMPLATE,
   PAYLOAD_RULE_GROUPS,
   countPayloadRules,
+  isAstra63Candidate,
   parseRuleEntries,
+  prepareAstra63Upgrade,
   readDeveloperPromptParams,
   serializeRuleEntries,
   writeDeveloperPromptParams,
@@ -125,6 +129,90 @@ test('emptying detect_prefixes drops the key so the backend derives the marker',
     { text: PROMPT, detectPrefixes: [], skipWhenClientInstructions: true, codexUserAgentIsCodex: true },
   )
   assert.deepEqual(out, { text: PROMPT, skip_when_client_instructions: true })
+})
+
+const ASTRA = 'gpt-6.3-astra'
+const template = JSON.parse(readFileSync(new URL('./codexAstra63.json', import.meta.url), 'utf8'))
+const newMarker = template.text.trimStart().split('\n', 1)[0].trim()
+const oldMarker = PROMPT.split('\n', 1)[0]
+const [candidate] = parseRuleEntries(JSON.stringify({ developer_prompt: [{
+  ...RULES.developer_prompt[0], models: [ASTRA], not_match: { stream: false }, exist: ['input'],
+  api_key_ids: ['1'], group_ids: ['2'], group_names: ['team'], account_group_ids: ['3'], account_group_names: ['group'],
+}] }))
+
+// Only the synthetic fixture stands in for the old release. Hash the bundled bytes for real.
+function mockOldDigest(t) {
+  const subtle = globalThis.crypto.subtle
+  const digest = subtle.digest.bind(subtle)
+  t.mock.method(subtle, 'digest', async (algorithm, bytes) => {
+    if (algorithm === 'SHA-256' && Buffer.from(bytes).equals(Buffer.from(PROMPT))) {
+      return Uint8Array.from(Buffer.from('aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623', 'hex')).buffer
+    }
+    return digest(algorithm, bytes)
+  })
+}
+
+test('bundled Astra 6.3 template matches the pinned release and raw UTF-8 SHA-256', () => {
+  assert.equal(ASTRA63_TEMPLATE.version, '0.177.4')
+  assert.equal(ASTRA63_TEMPLATE.sha256, '6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655')
+  assert.equal(createHash('sha256').update(template.text).digest('hex'), ASTRA63_TEMPLATE.sha256)
+  assert.ok(newMarker.length >= 16)
+})
+
+test('Astra draft only splits the exact model, preserving gates, switches, order and existing markers', async (t) => {
+  mockOldDigest(t)
+  const models = ['first', ASTRA, 'last', ASTRA]
+  const params = { ...candidate.params, detect_prefixes: ['  ' + oldMarker + '  ', 'another synthetic marker'], extra: 1 }
+  const entry = { ...candidate, models, params }
+  const before = serializeRuleEntries([entry])
+  const draft = await prepareAstra63Upgrade(entry)
+  assert.ok(Array.isArray(draft) && draft.length === 2)
+  assert.equal(serializeRuleEntries([entry]), before)
+  const [remaining, upgraded] = draft
+  assert.deepEqual(remaining, { ...entry, models: ['first', 'last'] })
+  assert.deepEqual({ ...upgraded, params: null }, { ...entry, models: [ASTRA], params: null })
+  assert.ok(upgraded.params.text === template.text)
+  assert.ok(JSON.stringify(upgraded.params.detect_prefixes) === JSON.stringify([...params.detect_prefixes, newMarker]))
+  assert.deepEqual({ ...upgraded.params, text: null, detect_prefixes: null }, { ...params, text: null, detect_prefixes: null })
+  assert.ok(await prepareAstra63Upgrade(upgraded) === 'current')
+})
+
+test('single-model upgrade keeps implicit switches and recognizes both default markers', async (t) => {
+  mockOldDigest(t)
+  const draft = await prepareAstra63Upgrade({ ...candidate, params: { text: PROMPT } })
+  assert.ok(Array.isArray(draft) && draft.length === 1)
+  assert.deepEqual(draft[0].models, [ASTRA])
+  assert.deepEqual(Object.keys(draft[0].params).sort(), ['detect_prefixes', 'text'])
+  assert.ok(JSON.stringify(draft[0].params.detect_prefixes) === JSON.stringify([oldMarker, newMarker]))
+  for (const text of [PROMPT + '\n', PROMPT.replace('\n', '\r\n'), ' ' + PROMPT]) {
+    assert.ok(await prepareAstra63Upgrade({ ...candidate, params: { text } }) === 'custom')
+  }
+})
+
+test('custom text, wildcards, near matches and other groups cannot be upgraded', async () => {
+  assert.ok(await prepareAstra63Upgrade(candidate) === 'custom')
+  for (const models of [[], ['*'], ['gpt-6.3-*'], [ASTRA, 'gpt-*'], ['gpt-6.2-astra'], [ASTRA + ' '], [ASTRA.toUpperCase()]]) {
+    assert.equal(isAstra63Candidate({ ...candidate, models }), false)
+    assert.ok(await prepareAstra63Upgrade({ ...candidate, models }) === null)
+  }
+  assert.ok(await prepareAstra63Upgrade({ ...candidate, group: 'override' }) === null)
+})
+
+test('Astra upgrade fails closed if WebCrypto fails or the target digest differs', async (t) => {
+  const digest = t.mock.method(globalThis.crypto.subtle, 'digest', async () => { throw new Error('unavailable') })
+  assert.ok(await prepareAstra63Upgrade(candidate) === 'cryptoUnavailable')
+  digest.mock.mockImplementation(async () => new ArrayBuffer(32))
+  mockOldDigest(t)
+  assert.ok(await prepareAstra63Upgrade(candidate) === 'invalidTemplate')
+})
+
+test('the Astra upgrade action and its statuses are localized', () => {
+  for (const lang of ['zh', 'zh-TW', 'en']) {
+    const locale = JSON.parse(readFileSync(new URL(`../locales/${lang}.json`, import.meta.url), 'utf8')).payloadRules.astra63
+    for (const key of ['upgrade', 'hint', 'drafted', 'current', 'custom', 'cryptoUnavailable', 'invalidTemplate']) {
+      assert.equal(typeof locale[key], 'string', `${lang}: payloadRules.astra63.${key}`)
+    }
+  }
 })
 
 test('the rules page wires the developer_prompt template, meta and locale text', () => {

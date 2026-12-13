@@ -550,7 +550,7 @@ type payloadRuleApplyOptions struct {
 	// headersAbsent 表示调用方传给 ExecuteRequest 的 headers 是 nil（管理端探测、
 	// 测试连接）：这类请求不加，default 保持现状。
 	headersAbsent bool
-	// ctx 只在配置了 developer_prompt 分组时才读：号池内部请求的跳过标记挂在上面。
+	// 入站 Agent 识别、内部请求标记和本次改写审计。
 	ctx context.Context
 }
 
@@ -565,28 +565,70 @@ func applyPayloadRulesToBodyWithOptions(fields *jsonbody.Fields, body []byte, mo
 	// developer_prompt 的所有权在其它分组之前判定（匹配门看的是进入规则引擎时的请求体）：
 	// 非 Codex 请求命中某条规则时，default/default_raw 这一次不写 instructions。没命中、
 	// Codex 请求、内部请求时 owner 为 nil，行为与原来逐字节一致。
-	var developerPromptOwner *developerPromptRule
+	decision := opts.promptDecision()
+	var owner *developerPromptRule
 	if len(rs.DeveloperPrompt) > 0 && opts.developerPrompt {
-		developerPromptOwner = rs.matchDeveloperPromptOwner(fields, body, model, headers, identity, opts)
+		owner = rs.matchDeveloperPromptOwner(fields, body, model, headers, identity, opts)
+		if owner != nil && decision.skipCodexDefault(owner.text) {
+			owner = nil
+		}
 	}
-	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, developerPromptOwner != nil)
-	if developerPromptOwner == nil {
-		return out
+	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, owner != nil, &decision)
+	if owner != nil {
+		injected, ok := rs.injectDeveloperPrompt(fields, body, out, owner)
+		if !ok {
+			// 无法定位时，按未配置该分组重跑，仍执行客户端默认指令策略。
+			out = rs.applyPayloadRuleGroups(fields, body, model, headers, identity, false, &decision)
+		} else if !sameRequestBodySlice(injected, out) {
+			out = injected
+			decision.action = promptDeveloperAdded
+		}
 	}
-	// 按规定不加（previous_response_id、已有提示词、客户端自带 instructions、input 不是
-	// 非空数组）时所有权照旧生效；判断不了（异常、扫描或定位失败）时所有权作废，按没配
-	// 这个分组重跑一遍，default 照常写 instructions，结果与没配时逐字节相同。
-	if injected, ok := rs.injectDeveloperPrompt(fields, body, out, developerPromptOwner); ok {
-		return injected
+	if opts.developerPrompt && decision.action != "" {
+		recordPromptDecision(opts.ctx, decision.action)
 	}
-	return rs.applyPayloadRuleGroups(fields, body, model, headers, identity, false)
+	return out
 }
 
 // applyPayloadRuleGroups 依次应用 default → default_raw → override → override_raw →
 // append → filter。skipDefaultInstructions 为 true 时 default/default_raw 跳过
 // instructions 路径（developer_prompt 接管）。不改 body 本身，改写结果是新切片。
-func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity, skipDefaultInstructions bool) []byte {
+func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body []byte, model string, headers http.Header, identity *PayloadRuleIdentity, skipDefaultInstructions bool, decision *promptDecision) []byte {
 	out := body
+
+	applyValue := func(path string, value any, onlyIfMissing, raw bool) {
+		codexDefault := false
+		if onlyIfMissing && isInstructionsPayloadPath(path) {
+			if skipDefaultInstructions {
+				return
+			}
+			text, _ := value.(string)
+			if raw {
+				text = gjson.Parse(text).Str
+			}
+			codexDefault = isCodexDefaultPrompt(text)
+			if codexDefault && decision.preserve != "" {
+				decision.action = decision.preserve
+				return
+			}
+		}
+		if onlyIfMissing && fields.Get(out, path).Exists() {
+			return
+		}
+		var updated []byte
+		var err error
+		if raw {
+			updated, err = sjson.SetRawBytes(out, path, []byte(value.(string)))
+		} else {
+			updated, err = sjson.SetBytes(out, path, value)
+		}
+		if err == nil {
+			out = updated
+			if codexDefault {
+				decision.action = promptDefaultAdded
+			}
+		}
+	}
 
 	applyMapRules := func(rules []PayloadRule, onlyIfMissing bool) {
 		for i := range rules {
@@ -602,15 +644,7 @@ func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body [
 				if isProtectedPayloadPath(path) {
 					continue
 				}
-				if onlyIfMissing && skipDefaultInstructions && isInstructionsPayloadPath(path) {
-					continue
-				}
-				if onlyIfMissing && fields.Get(out, path).Exists() {
-					continue
-				}
-				if updated, err := sjson.SetBytes(out, path, value); err == nil {
-					out = updated
-				}
+				applyValue(path, value, onlyIfMissing, false)
 			}
 		}
 	}
@@ -628,15 +662,7 @@ func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body [
 				if isProtectedPayloadPath(path) || !json.Valid([]byte(value)) {
 					continue
 				}
-				if onlyIfMissing && skipDefaultInstructions && isInstructionsPayloadPath(path) {
-					continue
-				}
-				if onlyIfMissing && fields.Get(out, path).Exists() {
-					continue
-				}
-				if updated, err := sjson.SetRawBytes(out, path, []byte(value)); err == nil {
-					out = updated
-				}
+				applyValue(path, value, onlyIfMissing, true)
 			}
 		}
 	}

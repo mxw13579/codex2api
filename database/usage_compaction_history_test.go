@@ -157,8 +157,8 @@ func TestUsageLogInsertColumnCountIncludesCompactionHistory(t *testing.T) {
 	// 2 manual inject/observe turn-state + 2 auto template audit turn-state fields +
 	// 2 upstream response model audit fields (upstream_response_model / upstream_model_mismatch)
 	// + 1 Daybreak program field + 1 video seconds field + 1 upstream cookie trace field
-	// + explicit created_at (issue #857).
-	const want = 73
+	// + explicit created_at (issue #857) + 1 agent audit field.
+	const want = 74
 	if usageLogInsertColumnCount != want {
 		t.Fatalf("usageLogInsertColumnCount = %d, want %d", usageLogInsertColumnCount, want)
 	}

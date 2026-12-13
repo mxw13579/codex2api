@@ -293,7 +293,15 @@ func (rs *PayloadRuleSet) matchDeveloperPromptOwner(fields *jsonbody.Fields, bod
 		if rule.developerPrompt == nil || !payloadRuleMatchesWith(fields, rule, body, model, headers, identity) {
 			continue
 		}
-		if developerPromptCodexRequest(fields, body, headers, rule.developerPrompt.codexUserAgentIsCodex) {
+		// Smart requests use the ingress recognition result, not a second
+		// UA-only decision. Keep protocol-specific exclusions unchanged.
+		checkUA := rule.developerPrompt.codexUserAgentIsCodex
+		if opts.ctx != nil && checkUA && isCodexDefaultPrompt(rule.developerPrompt.text) {
+			if p, ok := RequestAgentProfile(opts.ctx); ok && p.smart {
+				checkUA = false
+			}
+		}
+		if developerPromptCodexRequest(fields, body, headers, checkUA) {
 			return nil
 		}
 		return rule.developerPrompt

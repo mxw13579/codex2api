@@ -1,0 +1,8 @@
+OpenAI Codex
+Copyright 2025 OpenAI
+
+This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers
+
+Codex2API includes the unmodified gpt-6.3-astra model_messages.instructions_template extracted from https://raw.githubusercontent.com/openai/codex/rust-v0.177.4/codex-rs/models-manager/models.json (Apache-2.0).

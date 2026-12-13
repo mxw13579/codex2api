@@ -3013,6 +3013,42 @@
     "userAgentPreserved": "未改写",
     "userAgentNotRecorded": "未记录",
     "userAgentNotSent": "未发送",
+    "agentAudit": {
+      "kind": "Agent 类型（按请求结构）",
+      "declared": "客户端声明",
+      "declaredVersion": "声明版本",
+      "status": "识别状态",
+      "protocol": "入站协议",
+      "promptAction": "提示词决策",
+      "kinds": {
+        "unknown": "未知",
+        "pi": "Pi",
+        "opencode": "OpenCode",
+        "claude_code": "Claude Code",
+        "omp": "OMP",
+        "dsh": "DSH",
+        "codex": "Codex",
+        "sdk": "SDK"
+      },
+      "statuses": {
+        "unknown": "未识别",
+        "uncertain": "不确定",
+        "consistent": "一致",
+        "conflicting": "冲突"
+      },
+      "protocols": {
+        "responses": "Responses",
+        "chat_completions": "Chat Completions",
+        "messages": "Messages"
+      },
+      "actions": {
+        "agent_preserved": "Agent 特征一致，跳过 Codex 默认模板",
+        "client_preserved": "保留客户端已有指令",
+        "developer_added": "已添加开发者指令",
+        "default_added": "已添加 Codex 默认模板",
+        "not_added": "未追加默认模板"
+      }
+    },
     "userAgentWebSocketHint": "WebSocket 请求显示的是实际复用或新建连接在握手时发送给上游的 User-Agent。",
     "injectedTurnState": "注入 Turn State",
     "upstreamTurnState": "回带 Turn State",
@@ -5700,6 +5736,8 @@
     "clientCompatMode": "Codex 客户端兼容",
     "clientCompatModeDesc": "默认 preserve 保留客户端 UA；auto 只升级过旧 Codex CLI/TUI UA；force 始终使用服务端模拟 UA。",
     "clientCompatAuto": "自动兼容",
+    "clientCompatSmart": "Codex 智能兼容",
+    "clientCompatSmartDesc": "Smart：仅当 Agent 声明与请求结构一致时保留客户端 UA，并跳过 Codex 默认模板。其他请求已有有效系统指令时也不追加该模板。显式改写规则和账号头设置仍优先，不影响鉴权和内容审查。",
     "clientCompatPreserve": "保留客户端",
     "clientCompatForce": "强制模拟",
     "codexMinCliVersion": "最低 CLI 版本",
@@ -7590,6 +7628,15 @@
     "disabledDesc": "账号自助门户当前未开启，请联系管理员。"
   },
   "payloadRules": {
+    "astra63": {
+      "upgrade": "生成升级草稿",
+      "hint": "已核对旧版官方模板。仅将 gpt-6.3-astra 单独设为一条规则，检查草稿后点击「保存」才会生效。",
+      "drafted": "已生成 gpt-6.3-astra 升级草稿，点击「保存」后生效。",
+      "current": "此规则已使用内置模板。",
+      "custom": "文本与旧版官方模板不一致，不能自动升级。",
+      "cryptoUnavailable": "WebCrypto 无法校验 SHA-256。请使用支持 WebCrypto 的浏览器，通过 HTTPS 或 localhost 打开此页。",
+      "invalidTemplate": "内置模板未通过 SHA-256 校验，已停用升级。"
+    },
     "editorTitle": "规则配置",
     "unsaved": "有未保存的修改",
     "saved": "规则已保存并即时生效",

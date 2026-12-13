@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 
@@ -17,6 +18,7 @@ type userAgentAudit struct {
 	mu                sync.RWMutex
 	upstreamUserAgent string
 	upstreamKnown     bool
+	promptAction      string
 	attempts          int
 }
 
@@ -44,6 +46,7 @@ func resetUpstreamUserAgentAudit(ctx context.Context) {
 		audit.mu.Lock()
 		audit.upstreamUserAgent = ""
 		audit.upstreamKnown = false
+		audit.promptAction = ""
 		audit.mu.Unlock()
 	}
 }
@@ -77,15 +80,38 @@ func attachUserAgentAudit(c *gin.Context) {
 	c.Request = c.Request.WithContext(withUserAgentAudit(c.Request.Context()))
 }
 
+func recordPromptDecision(ctx context.Context, action string) {
+	if audit := userAgentAuditFromContext(ctx); audit != nil {
+		audit.mu.Lock()
+		audit.promptAction = action
+		audit.mu.Unlock()
+	}
+}
+
 func populateUserAgentMetaFromRequest(c *gin.Context, input *database.UsageLogInput) {
 	if c == nil || c.Request == nil || input == nil {
 		return
 	}
 	clientUserAgent := normalizeUsageLogUserAgent(c.GetHeader("User-Agent"))
 	input.ClientUserAgent = clientUserAgent
-	if upstreamUserAgent, ok := upstreamUserAgentAudit(c.Request.Context()); ok {
-		input.UpstreamUserAgent = upstreamUserAgent
-		input.UserAgentOverridden = clientUserAgent != upstreamUserAgent
+	ctx := c.Request.Context()
+	var action string
+	if audit := userAgentAuditFromContext(ctx); audit != nil {
+		audit.mu.RLock()
+		if audit.upstreamKnown {
+			input.UpstreamUserAgent = audit.upstreamUserAgent
+			input.UserAgentOverridden = clientUserAgent != audit.upstreamUserAgent
+		}
+		action = audit.promptAction
+		audit.mu.RUnlock()
+	}
+	if profile, ok := RequestAgentProfile(ctx); ok {
+		// Only fixed scalar fields, no prompt text, request headers or tools.
+		raw, _ := json.Marshal(struct {
+			AgentProfile
+			PromptAction string `json:"prompt_action,omitempty"`
+		}{profile, action})
+		input.AgentAudit = string(raw)
 	}
 }
 

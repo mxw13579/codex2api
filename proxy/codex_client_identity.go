@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -19,6 +20,79 @@ type CodexOutboundClientIdentity struct {
 	UserAgent string
 	Version   string
 	Generated bool
+}
+
+// ApplyCodexRequestIdentity 仅用于原生 Responses、Compact 和 WS 握手。
+func ApplyCodexRequestIdentity(ctx context.Context, dst http.Header, input CodexClientIdentityInput, sendUserAgent bool) error {
+	var userAgent, version, originator string
+	if SmartAgentPassthrough(ctx) {
+		userAgent, version, originator = smartCodexRequestIdentity(ctx, input)
+	} else {
+		// Smart must not fall back to the legacy UA-only client allowlist.
+		// Only identity resolution sees this local copy, not request forwarding.
+		if p, ok := RequestAgentProfile(ctx); ok && p.smart {
+			input.Headers = nil
+		}
+		identity, err := ResolveCodexOutboundClientIdentity(input)
+		if err != nil {
+			return err
+		}
+		userAgent, version = identity.UserAgent, identity.Version
+		originator = strings.TrimSpace(input.Headers.Get("Originator"))
+		if identity.Generated {
+			originator = CodexOriginatorForGeneratedUserAgent(userAgent)
+		} else if originator == "" || !IsCodexOfficialClientByHeaders("", originator) {
+			originator = Originator
+		}
+	}
+	if !sendUserAgent {
+		userAgent, version = "", ""
+	}
+	// 显式空值抑制 Go 默认 UA。
+	dst.Set("User-Agent", userAgent)
+	if version != "" {
+		dst.Set("Version", version)
+	}
+	if originator != "" {
+		dst.Set("Originator", originator)
+	}
+	return nil
+}
+
+func smartCodexRequestIdentity(ctx context.Context, input CodexClientIdentityInput) (userAgent, version, originator string) {
+	// 账号头仍由调用方最后应用；指定 UA 时不拼接下游客户端的身份字段。
+	for name := range input.Account.GetCustomHeaders() {
+		if strings.EqualFold(strings.TrimSpace(name), "User-Agent") {
+			return "", "", ""
+		}
+	}
+	if cfg := input.DeviceConfig; cfg != nil && strings.TrimSpace(cfg.UserAgent) != "" {
+		userAgent = strings.TrimSpace(cfg.UserAgent)
+		return userAgent, codexVersionFromUserAgent(userAgent, cfg.PackageVersion), ""
+	}
+	profile, _ := RequestAgentProfile(ctx)
+	userAgent = smartIdentityHeader(input.Headers, "User-Agent")
+	if kind, _, _ := parseAgentDeclaration(userAgent, ""); kind != profile.Kind {
+		// An Originator alone cannot vouch for an unrelated User-Agent.
+		return "", "", ""
+	}
+	version = smartIdentityHeader(input.Headers, "Version")
+	if len(version) > 32 || !agentVersionPattern.MatchString(version) {
+		version = ""
+	}
+	originator = smartIdentityHeader(input.Headers, "Originator")
+	if agentDeclarationKind(originator) != profile.Kind {
+		originator = ""
+	}
+	return userAgent, version, originator
+}
+
+func smartIdentityHeader(headers http.Header, name string) string {
+	values := headers.Values(name)
+	if len(values) != 1 || !validHTTPHeaderValue(values[0]) {
+		return ""
+	}
+	return strings.TrimSpace(values[0])
 }
 
 // ResolveCodexOutboundClientIdentity 将版本不可用错误传到出站前的调用者。

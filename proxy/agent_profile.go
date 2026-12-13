@@ -50,6 +50,11 @@ type AgentProfile struct {
 	Status          AgentStatus   `json:"status"`
 	MatchedTools    int           `json:"matched_tools"`
 	CodexStructure  bool          `json:"codex_structure"`
+
+	// Freeze compatibility decisions at ingress, before translation adds
+	// gateway instructions and before attempts can observe a settings reload.
+	smart              bool
+	clientInstructions bool
 }
 
 // RecognizeAgent evaluates a single inbound request before protocol translation.
@@ -92,6 +97,15 @@ func recognizeAgentWith(fields *jsonbody.Fields, protocol AgentProtocol, headers
 	return profile
 }
 
+// SmartAgentPassthrough controls client compatibility only, never authorization.
+func SmartAgentPassthrough(ctx context.Context) bool {
+	if ctx == nil || payloadDeveloperPromptSkipped(ctx) {
+		return false
+	}
+	p, ok := RequestAgentProfile(ctx)
+	return ok && p.smart && p.Status == AgentConsistent
+}
+
 type agentProfileKey struct{}
 
 // RequestAgentProfile returns the original observation across rewrites and retries.
@@ -108,6 +122,11 @@ func attachAgentProfile(c *gin.Context, protocol AgentProtocol, body []byte) {
 		return
 	}
 	// All model entry points install a shared snapshot before recognition.
-	profile := recognizeAgentWith(RequestBodyFields(ctx), protocol, c.Request.Header, body)
+	fields := RequestBodyFields(ctx)
+	profile := recognizeAgentWith(fields, protocol, c.Request.Header, body)
+	profile.smart = safePreflightRuntimeSettings().ClientCompatMode == ClientCompatModeSmart
+	if profile.smart && profile.Status != AgentConsistent && fields.ValidObject(body) {
+		profile.clientInstructions = hasInboundAgentInstructions(fields, protocol, body)
+	}
 	c.Request = c.Request.WithContext(context.WithValue(ctx, agentProfileKey{}, profile))
 }

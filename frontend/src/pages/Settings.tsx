@@ -2770,6 +2770,7 @@ export default function Settings() {
   const clientCompatOptions = [
     { label: t('settings.clientCompatPreserve'), value: 'preserve' },
     { label: t('settings.clientCompatAuto'), value: 'auto' },
+    { label: t('settings.clientCompatSmart'), value: 'smart' },
     { label: t('settings.clientCompatForce'), value: 'force' },
   ]
   const usageLogModeOptions = [
@@ -5096,12 +5097,15 @@ export default function Settings() {
                     <CodexClientVersionsPanel targets={codexClientVersions} />
                   </div>
                   <div className={SETTINGS_FIELD_GRID}>
-                    <SettingField label={t('settings.clientCompatMode')} description={t('settings.clientCompatModeDesc')}>
-                      <SegmentedPillGroup
+                    <SettingField label={t('settings.clientCompatMode')} description={t('settings.clientCompatModeDesc')} help={t('settings.clientCompatSmartDesc')}>
+                      <Select
                         value={settingsForm.client_compat_mode}
-                        onChange={(value) => autoSaveStringField('client_compat_mode', value)}
+                        onValueChange={(value) => autoSaveStringField('client_compat_mode', value)}
                         options={clientCompatOptions}
                       />
+                      {settingsForm.client_compat_mode === 'smart' && (
+                        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{t('settings.clientCompatSmartDesc')}</p>
+                      )}
                     </SettingField>
                     <SettingField label={t('settings.codexMinCliVersion')} description={t('settings.codexMinCliVersionDesc')}>
                       <div className="flex items-center gap-2">

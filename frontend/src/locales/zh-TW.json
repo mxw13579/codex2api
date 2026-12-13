@@ -3,6 +3,17 @@
     "forbidden": "禁止存取",
     "unavailable": "暫不可用"
   },
+  "payloadRules": {
+    "astra63": {
+      "upgrade": "產生升級草稿",
+      "hint": "已核對舊版官方範本。僅將 gpt-6.3-astra 單獨設為一條規則，檢查草稿後按「儲存」才會生效。",
+      "drafted": "已產生 gpt-6.3-astra 升級草稿，按「儲存」後生效。",
+      "current": "此規則已使用內建範本。",
+      "custom": "文字與舊版官方範本不一致，無法自動升級。",
+      "cryptoUnavailable": "WebCrypto 無法驗證 SHA-256。請使用支援 WebCrypto 的瀏覽器，透過 HTTPS 或 localhost 開啟此頁。",
+      "invalidTemplate": "內建範本未通過 SHA-256 驗證，已停用升級。"
+    }
+  },
   "keyUsage": {
     "windowCostExemption": "實際費用 {{actual}}，其中 {{exempted}} 經管理員重置後不計入此視窗費用限額。歷史帳單保留。",
     "views": {
@@ -800,6 +811,13 @@
         "custom": "自訂覆寫"
       }
     },
+    "clientCompatMode": "Codex 用戶端相容性",
+    "clientCompatModeDesc": "預設 preserve 保留用戶端 UA；auto 僅升級過舊的 Codex CLI/TUI UA；force 一律使用伺服器模擬的 UA。",
+    "clientCompatAuto": "自動相容",
+    "clientCompatSmart": "Codex 智慧相容",
+    "clientCompatSmartDesc": "Codex 智慧相容（smart）：當 Agent 的宣告與請求結構一致時，保留用戶端 UA 並略過 Codex 預設範本。辨識結果不確定或有衝突時，不會只憑宣告放行。用戶端已有有效指令時，不再加入 Codex 預設範本。明確指定的規則和帳號設定仍優先。",
+    "clientCompatPreserve": "保留用戶端",
+    "clientCompatForce": "強制模擬",
     "codexMinCliVersionDesc": "僅 auto 模式生效：選擇內建 CLI 達到門檻的真實應用程式配對；沒有可用配對時回傳 503。手填 CLI 和原始 UA 保持覆寫值。",
     "codexCliVersionSyncDesc": "macOS 使用官方 appcast，Windows 使用第三方對應並保留官方 fallback，VSCode 按平台讀取官方擴充套件。同步完整應用程式與 CLI 配對，失敗保留舊值；預設每 12 小時同步。",
     "codexUAClientVersionDesc": "留空時使用所選平台的真實配對 CLI；手填值直接覆寫，不受自動門檻改寫。",
@@ -2400,6 +2418,50 @@
     "cyberRiskSubjectEvents": "{{count}} 筆事件"
   },
   "usage": {
+    "tableUserAgent": "User-Agent",
+    "clientUserAgent": "用戶端 UA",
+    "upstreamUserAgent": "上游 UA",
+    "userAgentOverridden": "已改寫",
+    "userAgentPreserved": "未改寫",
+    "userAgentNotRecorded": "未記錄",
+    "userAgentNotSent": "未傳送",
+    "userAgentWebSocketHint": "WebSocket 請求顯示的是實際重複使用或新建的連線在交握時傳送給上游的 User-Agent。",
+    "agentAudit": {
+      "kind": "Agent 類型（依請求結構）",
+      "declared": "用戶端宣告",
+      "declaredVersion": "宣告版本",
+      "status": "辨識狀態",
+      "protocol": "傳入協定",
+      "promptAction": "提示詞決策",
+      "kinds": {
+        "unknown": "未知",
+        "pi": "Pi",
+        "opencode": "OpenCode",
+        "claude_code": "Claude Code",
+        "omp": "OMP",
+        "dsh": "DSH",
+        "codex": "Codex",
+        "sdk": "SDK"
+      },
+      "statuses": {
+        "unknown": "未辨識",
+        "uncertain": "不確定",
+        "consistent": "一致",
+        "conflicting": "衝突"
+      },
+      "protocols": {
+        "responses": "Responses",
+        "chat_completions": "Chat Completions",
+        "messages": "Messages"
+      },
+      "actions": {
+        "agent_preserved": "Agent 特徵一致，略過 Codex 預設範本",
+        "client_preserved": "保留用戶端既有指令",
+        "developer_added": "已加入開發者指令",
+        "default_added": "已加入 Codex 預設範本",
+        "not_added": "未加入預設範本"
+      }
+    },
     "upstreamCookies": {
       "button": "Cookie",
       "open": "檢視日誌 #{{id}} 的上游 Cookie 詳情",
