@@ -1520,12 +1520,10 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 		account.Mu().RUnlock()
 	}
 
-	identity, err := ResolveCodexOutboundClientIdentity(CodexClientIdentityInput{Account: account, APIKey: apiKey, DeviceConfig: deviceCfg, Headers: downstreamHeaders})
-	if err != nil {
+	input := CodexClientIdentityInput{Account: account, APIKey: apiKey, DeviceConfig: deviceCfg, Headers: downstreamHeaders}
+	if err := ApplyCodexRequestIdentity(req.Context(), req.Header, input, true); err != nil {
 		return err
 	}
-	userAgent, version, usedGeneratedHeaders := identity.UserAgent, identity.Version, identity.Generated
-	req.Header.Set("User-Agent", userAgent)
 
 	// Agent Identity 账号用动态签名的 AgentAssertion 头替代 Bearer（task 已由调用方确保就绪）。
 	if account != nil && account.IsCodexAgentIdentity() {
@@ -1540,18 +1538,6 @@ func applyCodexRequestHeaders(req *http.Request, account *auth.Account, accessTo
 	// 不发 Connection：这是 HTTP/2 明令禁止的 connection-specific 头（RFC 9113 §8.2.2），
 	// 而 Codex 官方上游走的就是 h2——Go 的 http2 transport 会把它剥掉，剥不掉的代理
 	// 链路上它则是个真实客户端不会有的多余头。真实 Codex 用 reqwest，同样不发。
-	if version != "" {
-		req.Header.Set("Version", version)
-	}
-	// Originator 必须与出站 UA 的客户端前缀一致：网关自行生成 UA 时跟随生成结果
-	// （模拟 "Codex Desktop" 就发 "Codex Desktop"），透传官方客户端时沿用下游值。
-	if usedGeneratedHeaders {
-		req.Header.Set("Originator", CodexOriginatorForGeneratedUserAgent(userAgent))
-	} else if originator := strings.TrimSpace(downstreamHeaders.Get("Originator")); originator != "" && IsCodexOfficialClientByHeaders("", originator) {
-		req.Header.Set("Originator", originator)
-	} else {
-		req.Header.Set("Originator", Originator)
-	}
 	applyCodexAllowedForwardHeaders(req, downstreamHeaders)
 	// turn_rate_limit 429 的 turn_id 改法：透传之后、指纹收敛之前覆盖出站 turn metadata
 	// 头里的 turn_id，未发生改写时为空操作。

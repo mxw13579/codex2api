@@ -1,6 +1,8 @@
 // Payload 改写规则的纯数据模型：解析、序列化、计数，以及 developer_prompt 参数的读写。
 // 规则页（PayloadRules.tsx）和系统设置页共用；不依赖 React，node --test 直接测。
 
+import astra63 from './codexAstra63.json' with { type: 'json' }
+
 // 分组顺序与后端 PayloadRuleSet 的字段顺序一致；不在列表里的分组会在解析时被丢掉，
 // 所以新增分组必须加到这里。
 export const PAYLOAD_RULE_GROUPS = [
@@ -158,4 +160,47 @@ export function writeDeveloperPromptParams(
   writeSwitch('skip_when_client_instructions', fields.skipWhenClientInstructions)
   writeSwitch('codex_user_agent_is_codex', fields.codexUserAgentIsCodex)
   return out
+}
+
+const OLD_ASTRA_SHA256 = 'aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623'
+export const ASTRA63_MODEL = 'gpt-6.3-astra'
+export const ASTRA63_TEMPLATE = { version: astra63.version, sha256: astra63.sha256 }
+
+export function isAstra63Candidate(entry: RuleEntry): boolean {
+  // 混有通配符时，拆分后旧规则仍可能命中目标模型。
+  return entry.group === 'developer_prompt' && entry.models.includes(ASTRA63_MODEL) &&
+    !entry.models.some((model) => model.includes('*') || model.includes('?'))
+}
+
+async function sha256(text: string): Promise<string> {
+  const bytes = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function prepareAstra63Upgrade(entry: RuleEntry): Promise<
+  RuleEntry[] | 'current' | 'custom' | 'cryptoUnavailable' | 'invalidTemplate' | null
+> {
+  if (!isAstra63Candidate(entry) || Array.isArray(entry.params)) return null
+  const { text, detectPrefixes } = readDeveloperPromptParams(entry.params)
+  if (text === astra63.text) return 'current'
+  if (!globalThis.crypto?.subtle) return 'cryptoUnavailable'
+  try {
+    if (await sha256(text) !== OLD_ASTRA_SHA256) return 'custom'
+    if (await sha256(astra63.text) !== astra63.sha256) return 'invalidTemplate'
+  } catch {
+    return 'cryptoUnavailable'
+  }
+
+  // 显式标记会取代后端的首行默认值；保留原标记并兼容两版客户端。
+  for (const prompt of [text, astra63.text]) {
+    const marker = prompt.trimStart().split(/\r?\n/, 1)[0].trim()
+    if (!detectPrefixes.some((prefix) => prefix.trim() === marker)) detectPrefixes.push(marker)
+  }
+  const upgraded = {
+    ...entry,
+    models: [ASTRA63_MODEL],
+    params: { ...entry.params, text: astra63.text, detect_prefixes: detectPrefixes },
+  }
+  const others = entry.models.filter((model) => model !== ASTRA63_MODEL)
+  return others.length ? [{ ...entry, models: others }, upgraded] : [upgraded]
 }

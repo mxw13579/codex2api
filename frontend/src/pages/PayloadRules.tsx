@@ -54,8 +54,12 @@ import { getErrorMessage } from '../utils/error'
 import { formatBeijingTime } from '../utils/time'
 import type { ObservedInstructionsSample } from '../types'
 import {
+  ASTRA63_MODEL,
+  ASTRA63_TEMPLATE,
   PAYLOAD_RULE_GROUPS,
+  isAstra63Candidate,
   parseRuleEntries,
+  prepareAstra63Upgrade,
   readDeveloperPromptParams,
   serializeRuleEntries,
   writeDeveloperPromptParams,
@@ -437,6 +441,42 @@ function GateChips({ entry }: { entry: RuleEntry }) {
           {chip.label}
         </span>
       ))}
+    </div>
+  )
+}
+
+function Astra63Upgrade({ entry, saving, onApply }: {
+  entry: RuleEntry
+  saving: boolean
+  onApply: (draft: RuleEntry[]) => void
+}) {
+  const { t } = useTranslation()
+  const [checked, setChecked] = useState<{
+    entry: RuleEntry
+    result: Awaited<ReturnType<typeof prepareAstra63Upgrade>>
+  }>()
+  useEffect(() => {
+    let active = true
+    void prepareAstra63Upgrade(entry).then((result) => {
+      if (active) setChecked({ entry, result })
+    })
+    return () => { active = false }
+  }, [entry])
+
+  const result = checked?.entry === entry ? checked.result : null
+  if (!result) return null
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+      <div className="min-w-0 space-y-1">
+        <p>{ASTRA63_MODEL} · Codex rust-v{ASTRA63_TEMPLATE.version}</p>
+        <p className="break-all font-mono text-[11px]">SHA-256: {ASTRA63_TEMPLATE.sha256}</p>
+        <p>{Array.isArray(result) ? t('payloadRules.astra63.hint') : t(`payloadRules.astra63.${result}`)}</p>
+      </div>
+      {Array.isArray(result) ? (
+        <Button type="button" size="sm" variant="outline" disabled={saving} onClick={() => onApply(result)}>
+          {t('payloadRules.astra63.upgrade')}
+        </Button>
+      ) : null}
     </div>
   )
 }
@@ -869,6 +909,16 @@ export default function PayloadRules() {
                             </div>
                             <RuleParamLines entry={entry} />
                             <GateChips entry={entry} />
+                            {isAstra63Candidate(entry) ? (
+                              <Astra63Upgrade
+                                entry={entry}
+                                saving={saving}
+                                onApply={(draft) => {
+                                  setEntries([...entries.slice(0, index), ...draft, ...entries.slice(index + 1)])
+                                  showToast(t('payloadRules.astra63.drafted'), 'success')
+                                }}
+                              />
+                            ) : null}
                           </div>
                         </div>
                       )

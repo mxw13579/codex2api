@@ -466,19 +466,9 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 	if account == nil {
 		account = &auth.Account{AccountID: accountID}
 	}
-	identity, err := proxy.ResolveCodexOutboundClientIdentity(proxy.CodexClientIdentityInput{Account: account, APIKey: apiKey, DeviceConfig: deviceCfg, Headers: ginHeaders})
-	if err != nil {
+	input := proxy.CodexClientIdentityInput{Account: account, APIKey: apiKey, DeviceConfig: deviceCfg, Headers: ginHeaders}
+	if err := proxy.ApplyCodexRequestIdentity(ctx, headers, input, shouldSendWebsocketUserAgent()); err != nil {
 		return nil, err
-	}
-	usedGeneratedHeaders := identity.Generated
-	if shouldSendWebsocketUserAgent() {
-		headers.Set("User-Agent", identity.UserAgent)
-		if identity.Version != "" {
-			headers.Set("Version", identity.Version)
-		}
-	} else {
-		// 显式空值抑制 Go 默认 UA；版本检查仍在组装前执行。
-		headers["User-Agent"] = []string{""}
 	}
 	if betaFeatures := strings.TrimSpace(ginHeaders.Get("X-Codex-Beta-Features")); betaFeatures != "" {
 		headers.Set("X-Codex-Beta-Features", betaFeatures)
@@ -489,15 +479,6 @@ func (e *Executor) prepareWebsocketHeadersChecked(ctx context.Context, accessTok
 		headers.Set("X-Codex-Beta-Features", "remote_compaction_v2")
 	}
 
-	// Originator：与 HTTP 路径同规则——生成 UA 时跟随生成的客户端前缀，
-	// 透传官方客户端时沿用下游值。
-	if usedGeneratedHeaders {
-		headers.Set("Originator", proxy.CodexOriginatorForGeneratedUserAgent(identity.UserAgent))
-	} else if originator := strings.TrimSpace(ginHeaders.Get("Originator")); originator != "" && proxy.IsCodexOfficialClientByHeaders("", originator) {
-		headers.Set("Originator", originator)
-	} else {
-		headers.Set("Originator", proxy.Originator)
-	}
 	// attestation 由本项目统一生成，不透传下游值。
 	for _, name := range []string{"X-Codex-Turn-State", "X-Codex-Turn-Metadata", "X-Client-Request-Id", "X-Responsesapi-Include-Timing-Metrics"} {
 		if value := strings.TrimSpace(ginHeaders.Get(name)); value != "" {

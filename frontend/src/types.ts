@@ -2538,7 +2538,7 @@ export interface SystemSettings {
   prompt_filter_review_model: string
   prompt_filter_review_timeout_seconds: number
   prompt_filter_review_fail_closed: boolean
-  client_compat_mode: 'preserve' | 'auto' | 'force' | string
+  client_compat_mode: 'preserve' | 'auto' | 'smart' | 'force' | string
   codex_min_cli_version: string
   codex_images_main_model: string
   codex_images_default_main_model?: string
@@ -3988,6 +3988,7 @@ export interface UsageLog {
   client_user_agent: string
   upstream_user_agent: string
   user_agent_overridden: boolean
+  agent_audit?: string
   turn_state_overridden?: boolean
   turn_state_rewrite_note?: string
   internal_reason: string

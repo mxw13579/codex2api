@@ -25,6 +25,7 @@ import { useToast } from '../hooks/useToast'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
 import type { APIKeyRow, OpsErrorSummary, SystemSettings, UsageAPIKeyStat, UsageEndpointStat, UsageFeatureStats, UsageLog, UsageModelStat, UsageStats, PromptFilterLog, PromptPolicyIncidentDetailResponse } from '../types'
 import { cn, formatCompactEmail } from '../lib/utils'
+import { parseAgentAudit } from '../lib/agentAudit'
 import { formatUsageNumber as formatTokens } from '../lib/usageFormat'
 import { buildModelShareData, formatSharePercent, type ModelShareMetric } from '../lib/usageInsights'
 import './usage-insights.css'
@@ -1010,6 +1011,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
   const { t } = useTranslation()
   const clientUserAgent = log.client_user_agent?.trim() || ''
   const upstreamUserAgent = log.upstream_user_agent?.trim() || ''
+  const agent = parseAgentAudit(log.agent_audit)
   const hasAudit = Boolean(clientUserAgent || upstreamUserAgent || log.user_agent_overridden)
   const upstreamLabel = upstreamUserAgent || (hasAudit ? t('usage.userAgentNotSent') : '-')
   const statusLabel = !hasAudit
@@ -1018,13 +1020,34 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
       ? t('usage.userAgentOverridden')
       : t('usage.userAgentPreserved')
 
-  if (!hasAudit && !log.request_id && !log.upstream_request_id) {
+  if (!hasAudit && !agent && !log.request_id && !log.upstream_request_id) {
     return (
       <div className="font-mono text-[11px] text-muted-foreground" title={t('usage.userAgentNotRecorded')}>
         UA: -
       </div>
     )
   }
+
+  const agentDetails = agent && (
+    <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 border-t border-current/20 pt-2 text-xs [&_dt]:opacity-70">
+      <dt>{t('usage.agentAudit.kind')}</dt>
+      <dd>{t(`usage.agentAudit.kinds.${agent.kind}`)}</dd>
+      <dt>{t('usage.agentAudit.declared')}</dt>
+      <dd>{t(`usage.agentAudit.kinds.${agent.declared}`)}</dd>
+      <dt>{t('usage.agentAudit.declaredVersion')}</dt>
+      <dd className="break-all font-mono">{agent.declaredVersion || '-'}</dd>
+      <dt>{t('usage.agentAudit.status')}</dt>
+      <dd className="font-semibold">{t(`usage.agentAudit.statuses.${agent.status}`)}</dd>
+      <dt>{t('usage.agentAudit.protocol')}</dt>
+      <dd>{t(`usage.agentAudit.protocols.${agent.protocol}`)}</dd>
+      {agent.promptAction && (
+        <>
+          <dt>{t('usage.agentAudit.promptAction')}</dt>
+          <dd>{t(`usage.agentAudit.actions.${agent.promptAction}`)}</dd>
+        </>
+      )}
+    </dl>
+  )
 
   const statusChip = hasAudit ? (
     <Badge
@@ -1082,7 +1105,7 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
           {content}
         </div>
       </TooltipTrigger>
-      <TooltipContent side="top" sideOffset={6} className="max-w-[440px] p-3">
+      <TooltipContent side="top" sideOffset={6} className="max-w-[min(440px,95vw)] p-3">
         <div className="space-y-2 text-xs">
           <div>
             <div className="font-semibold text-background/70">{t('usage.clientUserAgent')}</div>
@@ -1099,8 +1122,17 @@ function UserAgentCell({ log, mobile = false }: { log: UsageLog; mobile?: boolea
           {log.via_websocket ? (
             <div className="leading-relaxed text-background/70">{t('usage.userAgentWebSocketHint')}</div>
           ) : null}
+          {!mobile && agentDetails}
         </div>
       </TooltipContent>
+      {mobile && agent && (
+        <details className="mt-1.5 space-y-1.5 text-xs">
+          <summary className="cursor-pointer font-medium">
+            {t('usage.agentAudit.kind')}: {t(`usage.agentAudit.kinds.${agent.kind}`)} · {t(`usage.agentAudit.statuses.${agent.status}`)}
+          </summary>
+          {agentDetails}
+        </details>
+      )}
     </Tooltip>
   )
 }

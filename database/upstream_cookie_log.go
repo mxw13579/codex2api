@@ -79,7 +79,7 @@ func upstreamCookieLogWriteError(batch []usageLogEntry, err error) error {
 		return nil
 	}
 	for _, entry := range batch {
-		if entry.UpstreamCookieTrace == "" {
+		if entry.UpstreamCookieTrace == "" && entry.AgentAudit == "" {
 			continue
 		}
 		var pgErr *pgconn.PgError
