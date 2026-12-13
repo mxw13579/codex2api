@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,8 @@ func TestSmartAgentWireAndAudit(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	if err := proxy.SetPayloadRulesJSON(`{"developer_prompt":[{"params":{"text":"You are Codex, a local test template."}}]}`); err != nil {
+	const template = "You are Codex, a local test template."
+	if err := proxy.SetPayloadRulesJSON(`{"developer_prompt":[{"params":{"text":"` + template + `"}}]}`); err != nil {
 		t.Fatal(err)
 	}
 	settings := proxy.CurrentRuntimeSettings()
@@ -52,45 +54,92 @@ func TestSmartAgentWireAndAudit(t *testing.T) {
 	router := gin.New()
 	h.RegisterRoutes(router)
 	const tools = `[{"type":"function","name":"read","parameters":{"type":"object","properties":{"path":{},"limit":{},"offset":{}},"required":["path"]}},{"type":"function","name":"edit","parameters":{"type":"object","properties":{"path":{},"edits":{}},"required":["edits","path"]}}]`
-	for i, tc := range []struct{ ua, tools, action, kind string }{{"pi/1.9.1", tools, "agent_preserved", "pi"}, {"pi/1.9.1", "[]", "developer_added", "unknown"}} {
-		body := `{"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"fixture text"}],"tools":` + tc.tools + `}`
-		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
-		req.Header.Set("User-Agent", tc.ua)
-		req.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			t.Fatalf("response status=%d body=%.250s", w.Code, w.Body.String())
-		}
-		var upstream scopedWireCapture
-		select {
-		case upstream = <-wire.captures:
-		case <-time.After(3 * time.Second):
-			t.Fatal("no upstream capture")
-		}
-		preserved := tc.kind == "pi"
-		if upstream.transport != "ws" || (upstream.headers.Get("User-Agent") == tc.ua) != preserved || (gjson.GetBytes(upstream.body, "input.0.role").Str == "developer") == preserved {
-			t.Fatalf("unexpected %s handshake or prompt for %s", upstream.transport, tc.kind)
-		}
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			db.FlushUsageLogs()
-			logs, err := db.ListRecentUsageLogs(context.Background(), 5)
-			if err != nil {
-				t.Fatal(err)
+	const ua = "pi/1.9.1"
+	const original = "  fixture instructions  "
+	const user = `{"role":"user","content":"fixture text JSON"}`
+	const system = `{"role":"system","content":"fixture system"},` + user
+	// Codex normalizes Responses system roles to developer before payload rules.
+	const normalizedSystem = `{"role":"developer","content":"fixture system"},` + user
+	const developer = `{"role":"developer","content":[{"type":"input_text","text":"fixture developer"}]},` + user
+	const prefix = `{"type":"message","role":"developer","content":[{"type":"input_text","text":"` + template + `"}]},`
+	var lastID int64
+	for _, tc := range []struct {
+		name, tools, instructions, input string
+		wantInstructions, wantInput      string
+		kind, action                     string
+	}{
+		{"confirmed", tools, "", user, "", user, "pi", "agent_preserved"},
+		{"UA only", "[]", "", user, "", prefix + user, "unknown", "developer_added"},
+		{"top level", "[]", original, user, template + "\n\n" + original, user, "unknown", "client_prefixed"},
+		{"system", "[]", "", system, "", prefix + normalizedSystem, "unknown", "client_prefixed"},
+		{"developer", "[]", "", developer, "", prefix + developer, "unknown", "client_prefixed"},
+		{"confirmed with instructions", tools, original, developer, original, developer, "pi", "agent_preserved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"gpt-5.5","stream":true,"input":[` + tc.input + `],"tools":` + tc.tools
+			if tc.instructions != "" {
+				// Isolate exact whitespace preservation from the image tool bridge,
+				// which normalizes whitespace during its independent insert/remove pass.
+				body += `,"text":{"format":{"type":"json_object"}},"instructions":"` + tc.instructions + `"`
 			}
-			if len(logs) > i {
-				log := logs[0]
-				audit := gjson.Parse(log.AgentAudit)
-				if log.UpstreamUserAgent != upstream.headers.Get("User-Agent") || log.UserAgentOverridden == preserved || audit.Get("kind").Str != tc.kind || audit.Get("prompt_action").Str != tc.action || strings.Contains(log.AgentAudit, "fixture text") {
-					t.Fatalf("audit does not match wire: %s", log.AgentAudit)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body+`}`))
+			req.Header.Set("User-Agent", ua)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("response status=%d", w.Code)
+			}
+			var upstream scopedWireCapture
+			select {
+			case upstream = <-wire.captures:
+			case <-time.After(3 * time.Second):
+				t.Fatal("no upstream capture")
+			}
+			preserved := tc.kind == "pi"
+			wireUA := upstream.headers.Get("User-Agent")
+			frame := gjson.ParseBytes(upstream.body)
+			if upstream.transport != "ws" || frame.Get("type").Str != "response.create" || wireUA == "" || (wireUA == ua) != preserved {
+				t.Error("unexpected WS handshake or frame type")
+			}
+			if got := frame.Get("instructions").Str; got != tc.wantInstructions {
+				t.Errorf("WS instructions mismatch: got %d bytes, want %d (matches after trimming: %t)", len(got), len(tc.wantInstructions), strings.TrimSpace(got) == strings.TrimSpace(tc.wantInstructions))
+			}
+			if !reflect.DeepEqual(frame.Get("input").Value(), gjson.Parse(`[`+tc.wantInput+`]`).Value()) {
+				t.Error("WS input mismatch: check developer prefix and original messages")
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				db.FlushUsageLogs()
+				logs, err := db.ListRecentUsageLogs(context.Background(), 1)
+				if err != nil {
+					t.Fatal(err)
 				}
-				break
+				if len(logs) > 0 && logs[0].ID > lastID {
+					log := logs[0]
+					lastID = log.ID
+					if !log.ViaWebsocket || log.ClientUserAgent != ua || log.UpstreamUserAgent != wireUA || log.UserAgentOverridden == preserved {
+						t.Error("SQLite transport or User-Agent does not match request and WS handshake")
+					}
+					audit := gjson.Parse(log.AgentAudit)
+					if audit.Get("kind").Str != tc.kind {
+						t.Errorf("expected agent_audit kind=%s", tc.kind)
+					}
+					if audit.Get("prompt_action").Str != tc.action {
+						t.Errorf("expected agent_audit prompt_action=%s", tc.action)
+					}
+					for _, marker := range []string{ua, template, "fixture text", "fixture instructions", "fixture system", "fixture developer"} {
+						if strings.Contains(log.AgentAudit, marker) {
+							t.Fatal("agent_audit contains raw UA or prompt text")
+						}
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("missing usage log")
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
-			if time.Now().After(deadline) {
-				t.Fatal("missing usage log")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		})
 	}
 }

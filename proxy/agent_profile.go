@@ -54,7 +54,7 @@ type AgentProfile struct {
 	// Freeze compatibility decisions at ingress, before translation adds
 	// gateway instructions and before attempts can observe a settings reload.
 	smart              bool
-	clientInstructions bool
+	clientInstructions clientInstructionSource
 }
 
 // RecognizeAgent evaluates a single inbound request before protocol translation.
@@ -126,7 +126,7 @@ func attachAgentProfile(c *gin.Context, protocol AgentProtocol, body []byte) {
 	profile := recognizeAgentWith(fields, protocol, c.Request.Header, body)
 	profile.smart = safePreflightRuntimeSettings().ClientCompatMode == ClientCompatModeSmart
 	if profile.smart && profile.Status != AgentConsistent && fields.ValidObject(body) {
-		profile.clientInstructions = hasInboundAgentInstructions(fields, protocol, body)
+		profile.clientInstructions = inboundAgentInstructions(fields, protocol, body)
 	}
 	c.Request = c.Request.WithContext(context.WithValue(ctx, agentProfileKey{}, profile))
 }

@@ -293,11 +293,14 @@ func (rs *PayloadRuleSet) matchDeveloperPromptOwner(fields *jsonbody.Fields, bod
 		if rule.developerPrompt == nil || !payloadRuleMatchesWith(fields, rule, body, model, headers, identity) {
 			continue
 		}
-		// Smart requests use the ingress recognition result, not a second
-		// UA-only decision. Keep protocol-specific exclusions unchanged.
+		// Smart uses the ingress recognition result. Client-declared Lite,
+		// metadata and tools alone do not establish agent consistency.
 		checkUA := rule.developerPrompt.codexUserAgentIsCodex
-		if opts.ctx != nil && checkUA && isCodexDefaultPrompt(rule.developerPrompt.text) {
+		if opts.ctx != nil && isCodexDefaultPrompt(rule.developerPrompt.text) {
 			if p, ok := RequestAgentProfile(opts.ctx); ok && p.smart {
+				if p.clientInstructions != noClientInstructions {
+					return rule.developerPrompt
+				}
 				checkUA = false
 			}
 		}
@@ -361,7 +364,7 @@ func developerPromptInputHasAdditionalTools(fields *jsonbody.Fields, body []byte
 // ok 区分两类"没加"：按规定不加（previous_response_id、已有提示词、客户端自带
 // instructions、input 不是非空数组）返回 (out, true)，所有权照旧；判断不了（异常、
 // 扫描失败、定位失败）返回 (nil, false)，调用方按没配这个分组重跑。
-func (rs *PayloadRuleSet) injectDeveloperPrompt(fields *jsonbody.Fields, original, out []byte, rule *developerPromptRule) (result []byte, ok bool) {
+func (rs *PayloadRuleSet) injectDeveloperPrompt(fields *jsonbody.Fields, original, out []byte, rule *developerPromptRule, prefixClient bool) (result []byte, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[payload-rules] developer_prompt 注入异常，本次不加，按没配这个分组处理: %v", r)
@@ -376,14 +379,21 @@ func (rs *PayloadRuleSet) injectDeveloperPrompt(fields *jsonbody.Fields, origina
 	if !input.IsArray() {
 		return out, true
 	}
-	if rule.skipWhenClientInstructions && developerPromptClientHasInstructions(fields, original) {
-		return out, true
+	var exact string
+	if prefixClient {
+		exact = rule.text
+		if hasCodexTemplatePrefix(fields.Get(out, "instructions").Str, exact) {
+			return out, true
+		}
+	} else {
+		if rule.skipWhenClientInstructions && developerPromptClientHasInstructions(fields, original) {
+			return out, true
+		}
+		if developerPromptInstructionsHaveMarker(fields, out, rs.developerPromptMarkers) {
+			return out, true
+		}
 	}
-	markers := rs.developerPromptMarkers
-	if developerPromptInstructionsHaveMarker(fields, out, markers) {
-		return out, true
-	}
-	scan, scanned := scanDeveloperPromptLeadingItems(input.Raw, markers)
+	scan, scanned := scanDeveloperPromptLeadingItems(input.Raw, rs.developerPromptMarkers, exact)
 	if !scanned {
 		log.Printf("[payload-rules] developer_prompt 扫描 input 失败，本次不加，按没配这个分组处理")
 		return nil, false
@@ -413,7 +423,8 @@ type developerPromptLeadingScan struct {
 
 // scanDeveloperPromptLeadingItems 跳过开头的 additional_tools 项，在随后连续的
 // developer/system 消息里（最多看 32 条）找以标记开头的提示词。
-func scanDeveloperPromptLeadingItems(raw string, markers []string) (developerPromptLeadingScan, bool) {
+// Smart 前置模式只比较首位的完整模板，不接受跨模型的短标记。
+func scanDeveloperPromptLeadingItems(raw string, markers []string, exact string) (developerPromptLeadingScan, bool) {
 	scan := developerPromptLeadingScan{empty: true}
 	if len(raw) < 2 || raw[0] != '[' {
 		return scan, false
@@ -433,6 +444,19 @@ func scanDeveloperPromptLeadingItems(raw string, markers []string) (developerPro
 			pastTools = true
 		}
 		if checked >= developerPromptMaxLeadingMessages || !developerPromptIsSystemMessage(item) {
+			return false
+		}
+		if exact != "" {
+			// Only a complete template in the first instruction position counts.
+			content := item.Get("content")
+			if content.IsArray() {
+				part := content.Get("0")
+				if typ := part.Get("type").Str; typ != "input_text" && typ != "text" {
+					return false
+				}
+				content = part.Get("text")
+			}
+			scan.hasPrompt = hasCodexTemplatePrefix(content.Str, exact)
 			return false
 		}
 		checked++

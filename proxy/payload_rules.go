@@ -567,22 +567,40 @@ func applyPayloadRulesToBodyWithOptions(fields *jsonbody.Fields, body []byte, mo
 	// Codex 请求、内部请求时 owner 为 nil，行为与原来逐字节一致。
 	decision := opts.promptDecision()
 	var owner *developerPromptRule
+	var prefixMessage bool
 	if len(rs.DeveloperPrompt) > 0 && opts.developerPrompt {
 		owner = rs.matchDeveloperPromptOwner(fields, body, model, headers, identity, opts)
-		if owner != nil && decision.skipCodexDefault(owner.text) {
-			owner = nil
+		if owner != nil && isCodexDefaultPrompt(owner.text) {
+			switch {
+			case decision.preserve:
+				decision.action = promptAgentPreserved
+				owner = nil
+			case decision.client == topLevelInstructions:
+				decision.prefix = owner.text
+				owner = nil
+			case decision.client == messageInstructions:
+				prefixMessage = true
+			}
 		}
 	}
-	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, owner != nil, &decision)
+	// Delay the prefix until explicit rules have evaluated the original instructions.
+	// The selected developer template still owns the default instructions slot.
+	out := rs.applyPayloadRuleGroups(fields, body, model, headers, identity, owner != nil || decision.prefix != "", &decision)
 	if owner != nil {
-		injected, ok := rs.injectDeveloperPrompt(fields, body, out, owner)
+		injected, ok := rs.injectDeveloperPrompt(fields, body, out, owner, prefixMessage)
 		if !ok {
 			// 无法定位时，按未配置该分组重跑，仍执行客户端默认指令策略。
 			out = rs.applyPayloadRuleGroups(fields, body, model, headers, identity, false, &decision)
 		} else if !sameRequestBodySlice(injected, out) {
 			out = injected
 			decision.action = promptDeveloperAdded
+			if prefixMessage {
+				decision.action = promptClientPrefixed
+			}
 		}
+	}
+	if decision.prefix != "" {
+		out = decision.prefixInstructions(fields, out)
 	}
 	if opts.developerPrompt && decision.action != "" {
 		recordPromptDecision(opts.ctx, decision.action)
@@ -607,9 +625,21 @@ func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body [
 				text = gjson.Parse(text).Str
 			}
 			codexDefault = isCodexDefaultPrompt(text)
-			if codexDefault && decision.preserve != "" {
-				decision.action = decision.preserve
+			if codexDefault && decision.preserve {
+				decision.action = promptAgentPreserved
 				return
+			}
+			if path == "instructions" && decision.client != noClientInstructions {
+				// Only the first matching default may supply this field. A later
+				// generic Codex template must not prefix a business-specific default.
+				if codexDefault {
+					decision.prefix = text
+					skipDefaultInstructions = true
+					return
+				}
+				if decision.client == messageInstructions {
+					skipDefaultInstructions = true
+				}
 			}
 		}
 		if onlyIfMissing && fields.Get(out, path).Exists() {
@@ -626,6 +656,9 @@ func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body [
 			out = updated
 			if codexDefault {
 				decision.action = promptDefaultAdded
+			}
+			if !onlyIfMissing && decision.prefix != "" && isInstructionsPayloadPath(path) {
+				decision.prefix = ""
 			}
 		}
 	}
@@ -721,6 +754,9 @@ func (rs *PayloadRuleSet) applyPayloadRuleGroups(fields *jsonbody.Fields, body [
 			}
 			if updated, err := sjson.DeleteBytes(out, path); err == nil {
 				out = updated
+				if decision.prefix != "" && isInstructionsPayloadPath(path) {
+					decision.prefix = ""
+				}
 			}
 		}
 	}

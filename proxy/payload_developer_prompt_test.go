@@ -244,7 +244,7 @@ func TestDeveloperPromptInsertsAfterLeadingAdditionalTools(t *testing.T) {
 	rs := mustParseRules(t, devPromptRulesJSON(""))
 	rule := rs.DeveloperPrompt[0].developerPrompt
 	body := []byte(`{"model":"gpt-6.2-sol","input":[{"type":"additional_tools","role":"developer","tools":[]} , {"type":"additional_tools","tools":[{"type":"web_search"}]},{"role":"user","content":"hi"}]}`)
-	out, ok := rs.injectDeveloperPrompt(nil, body, body, rule)
+	out, ok := rs.injectDeveloperPrompt(nil, body, body, rule, false)
 	if !ok {
 		t.Fatal("injection must succeed")
 	}
