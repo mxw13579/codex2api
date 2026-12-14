@@ -2,7 +2,12 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { DocsSearch, GuideArticle } from "./docs/DocsChrome";
-import { buildGuides, type DocsSection } from "./docs/docsGuides";
+import {
+  buildGuides,
+  quickCodexEffort,
+  type DocsSection,
+  type QuickReasoningEffort,
+} from "./docs/docsGuides";
 import { resolveDocsTarget, type DocEntry } from "./docs/docsNavigation";
 import "./docs/docs.css";
 import {
@@ -46,14 +51,6 @@ const DEFAULT_QUICK_START_MODEL = "gpt-5.5";
 type CCSwitchApp = "claude" | "codex" | "gemini";
 type QuickToolTab = "codex-cli" | "claude-code" | "cc-switch" | "cherry-studio";
 type QuickServiceTier = "default" | "fast" | "ultrafast";
-type QuickReasoningEffort =
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "ultra";
 
 const CC_SWITCH_LOGO = "https://ccswitch.io/assets/cc-switch-logo-BPrI77SG.png";
 // Bundled from npm `@lobehub/icons-static-svg`.
@@ -581,9 +578,15 @@ export default function Docs() {
   const siteName = settings?.site_name?.trim() || "CodexProxy";
   const defaultCcSwitchName = `${siteName} ${ccSwitchConfig.suffix}`;
   const defaultCherryProviderId = slugProviderId(siteName);
-  const showQuickCodexOptions =
-    activeToolTab === "codex-cli" ||
-    (activeToolTab === "cc-switch" && ccSwitchApp === "codex");
+  const isCcSwitchCodex =
+    activeToolTab === "cc-switch" && ccSwitchApp === "codex";
+  const showQuickCodexOptions = activeToolTab === "codex-cli" || isCcSwitchCodex;
+  const cliEffort = quickCodexEffort(quickStartModel, quickReasoningEffort);
+  const ccSwitchEffort = quickCodexEffort(
+    ccSwitchModels.model,
+    quickReasoningEffort,
+  );
+  const activeEffort = isCcSwitchCodex ? ccSwitchEffort : cliEffort;
 
   useEffect(() => {
     if (!ccSwitchNameEdited) setCcSwitchName(defaultCcSwitchName);
@@ -891,7 +894,7 @@ export default function Docs() {
   const codexConfigToml = `model_provider = "OpenAI"
 model = "${quickStartModel}"
 review_model = "${quickStartModel}"
-model_reasoning_effort = "${quickReasoningEffort}"${codexServiceTierLine}
+model_reasoning_effort = "${cliEffort.value}"${codexServiceTierLine}
 disable_response_storage = true
 network_access = "enabled"
 
@@ -962,7 +965,7 @@ set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
     models: ccSwitchModels,
     homepage: quickBaseUrl,
     serviceTier: ccSwitchApp === "codex" ? quickServiceTier : "default",
-    reasoningEffort: ccSwitchApp === "codex" ? quickReasoningEffort : undefined,
+    reasoningEffort: ccSwitchApp === "codex" ? ccSwitchEffort.value : undefined,
   });
   const cherryConfig = `cherrystudio://providers/api-keys?v=1&data=${encodeURIComponent(
     encodeBase64(
@@ -1204,9 +1207,7 @@ set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
                         onChange={(event) => {
                           const value = event.target.value;
                           if (
-                            activeToolTab === "cc-switch" &&
-                            ccSwitchApp === "codex" &&
-                            value.endsWith("/v1")
+                            isCcSwitchCodex && value.endsWith("/v1")
                           ) {
                             setQuickBaseUrl(value.slice(0, -3));
                           } else {
@@ -1218,8 +1219,11 @@ set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
                     <FieldBox label={t("docs.clientConfig.defaultModel")}>
                       <Select
                         compact
-                        value={quickStartModel}
-                        onValueChange={setQuickStartModel}
+                        value={isCcSwitchCodex ? ccSwitchModels.model : quickStartModel}
+                        onValueChange={(model) => {
+                          if (isCcSwitchCodex) setCcSwitchModels({ model });
+                          else setQuickStartModel(model);
+                        }}
                         options={modelOptions}
                       />
                     </FieldBox>
@@ -1239,21 +1243,13 @@ set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
                           >
                             <Select
                               compact
-                              value={quickReasoningEffort}
+                              value={activeEffort.value}
                               onValueChange={(value) =>
                                 setQuickReasoningEffort(
                                   value as QuickReasoningEffort,
                                 )
                               }
-                              options={[
-                                { label: "None", value: "none" },
-                                { label: "Minimal", value: "minimal" },
-                                { label: "Low", value: "low" },
-                                { label: "Medium", value: "medium" },
-                                { label: "High", value: "high" },
-                                { label: "xhigh", value: "xhigh" },
-                                { label: "ultra", value: "ultra" },
-                              ]}
+                              options={activeEffort.options}
                             />
                           </FieldBox>
                         ) : null}
@@ -1280,6 +1276,14 @@ set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`;
                           </FieldBox>
                         ) : null}
                       </div>
+                      {activeEffort.value === "persistent" && (
+                        <p className="text-xs text-muted-foreground">
+                          {copy(
+                            "Codex CLI 配置使用 persistent，原生 Codex 请求发送 disabled。任务循环和预算续期由客户端负责。",
+                            "Codex CLI uses persistent in the configuration and sends disabled to native Codex. The client handles task loops and budget renewals.",
+                          )}
+                        </p>
+                      )}
                     </details>
                   )}
                   <div className="space-y-4">

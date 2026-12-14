@@ -59,20 +59,27 @@ export function addEndpointDetails(
       "Conversation history with role and content.",
     ),
   );
+  const persistent = c(
+    "仅原生 Codex 的 gpt-6.3-astra 支持长任务模式：协议值为 disabled，严格模式也接受别名 persistent。",
+    "Only gpt-6.3-astra on native Codex supports Persistent mode. The wire value is disabled; the persistent alias also works in strict mode.",
+  );
+  const reasoning = p(
+    "reasoning.effort",
+    "string",
+    false,
+    c(
+      "none/minimal/low/medium/high/xhigh/ultra；max 按模型支持归一。",
+      "none/minimal/low/medium/high/xhigh/ultra; max is normalized by model capability.",
+    ) + " " + persistent,
+  );
   const params: Record<string, ParameterSpec[]> = {
+    "api-responses-ws": [model, input, reasoning],
+    "api-compact": [model, input, reasoning],
     "api-responses": [
       model,
       input,
       stream,
-      p(
-        "reasoning.effort",
-        "string",
-        false,
-        c(
-          "none/minimal/low/medium/high/xhigh/ultra；max 按模型支持归一。",
-          "none/minimal/low/medium/high/xhigh/ultra; max is normalized by model capability.",
-        ),
-      ),
+      reasoning,
       tier,
       p(
         "previous_response_id",
@@ -113,7 +120,7 @@ export function addEndpointDetails(
         c(
           "Chat 顶层思考强度，按模型支持归一。",
           "Top-level Chat reasoning effort, normalized by model capability.",
-        ),
+        ) + " " + persistent,
       ),
       tier,
       p(
@@ -148,6 +155,7 @@ export function addEndpointDetails(
         ),
       ),
       stream,
+      p("output_config.effort", "string", false, persistent),
       p(
         "system",
         "string | array",

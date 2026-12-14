@@ -128,6 +128,21 @@ Authorization: Bearer your-admin-secret
 
 ## 公共 API
 
+### Codex Persistent 长任务模式
+
+仅当最终模型为 `gpt-6.3-astra` 且走原生 Codex 时适用。官方 Codex CLI 在 `config.toml` 中使用：
+
+```toml
+model = "gpt-6.3-astra"
+model_reasoning_effort = "persistent"
+```
+
+普通 Responses 请求实际发送 `"reasoning": {"effort": "disabled"}`，不是 `none`。直接调用网关时，Responses（HTTP / WebSocket）和 Compact 的 `reasoning.effort`、Chat 的 `reasoning_effort`、Messages 转 Codex 的 `output_config.effort` 均可填 `disabled` 或别名 `persistent`，发往原生 Codex 时统一为 `disabled`。严格兼容模式认可这两个等价值，其他有损转换仍会被拒绝。原生 OpenAI Responses 中转保留嵌套字段原值。
+
+任务循环、预算续期和专用指令由客户端负责。网关保留客户端指令和 `configuration_update` 历史，不模拟这些行为，也不保证上游套餐已开放该模式。
+
+后台模型别名写作 `gpt-6.3-astra(persistent)`。执行 Payload 规则的路径按转换后的 `disabled` 匹配，专用 Compact 上游不执行这些规则。原生 Codex 用量标注请求档位 `persistent`，不反映后续 Payload 覆写；出站诊断记录实际值（未覆写时为 `disabled`）。详见 [Codex Persistent 协议兼容](CODEX_PERSISTENT.md)。
+
 ### 1. Chat Completions
 
 **端点:** `POST /v1/chat/completions`
@@ -156,7 +171,7 @@ Authorization: Bearer your-admin-secret
 | model            | string  | 是   | 模型名称，见 [支持模型](#支持模型)          |
 | messages         | array   | 是   | 消息列表                                    |
 | stream           | boolean | 否   | 是否启用流式响应，默认 false                |
-| reasoning_effort | string  | 否   | Codex 支持 none/minimal/low/medium/high/xhigh/ultra；max 按最终模型能力保留或归一为 xhigh |
+| reasoning_effort | string  | 否   | Codex 支持 none/minimal/low/medium/high/xhigh/ultra；max 按最终模型能力保留或归一为 xhigh。仅原生 Codex 的 `gpt-6.3-astra` 另支持 [disabled / persistent](#codex-persistent-长任务模式) |
 | service_tier     | string  | 否   | Codex 的 fast 映射为 priority，ultrafast 保留；auto/default 不指定上游档位 |
 | max_tokens       | integer | 否   | 最大输出 token 数，本地接受 `1–128000`；Codex 不支持，会被过滤 |
 | max_completion_tokens | integer | 否 | 新版 Chat 输出预算参数，本地接受 `1–128000`；同时提供时优先于 `max_tokens`，`null` 按未提供处理；Codex 同样会过滤 |
@@ -243,7 +258,7 @@ Messages 的 `tool_use.input` 必须使用对象，因此自由文本工具输�
 | model                | string       | 是   | 模型名称                                                                                           |
 | input                | array/string | 是   | 输入内容（支持数组或字符串）                                                                       |
 | stream               | boolean      | 否   | 是否启用流式响应，默认 false。仅当显式传 `stream=true` 时返回 SSE（流式响应），否则返回普通 JSON。 |
-| reasoning.effort     | string       | 否   | Codex 支持 none/minimal/low/medium/high/xhigh/ultra；max 按最终模型能力保留或归一为 xhigh |
+| reasoning.effort     | string       | 否   | Codex 支持 none/minimal/low/medium/high/xhigh/ultra；max 按最终模型能力保留或归一为 xhigh。仅原生 Codex 的 `gpt-6.3-astra` 另支持 [disabled / persistent](#codex-persistent-长任务模式) |
 | service_tier         | string       | 否   | fast 映射为 priority，ultrafast 保留；auto/default 不指定上游档位 |
 | include              | array        | 否   | 包含的额外字段                                                                                     |
 | previous_response_id | string       | 否   | 上一响应 ID，用于上下文连续                                                                        |

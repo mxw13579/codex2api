@@ -1,3 +1,4 @@
+import { supportsPersistentEffort } from "../../lib/persistentEffort";
 import type { DocsLocale } from "./quickStartTools";
 
 export type DocsSection =
@@ -16,6 +17,28 @@ export type GuideSpec = {
   examples?: { label: string; lang: string; content: string }[];
   links?: { label: string; href: string }[];
 };
+
+const CODEX_EFFORTS = [
+  { label: "None", value: "none" },
+  { label: "Minimal", value: "minimal" },
+  { label: "Low", value: "low" },
+  { label: "Medium", value: "medium" },
+  { label: "High", value: "high" },
+  { label: "xhigh", value: "xhigh" },
+  { label: "ultra", value: "ultra" },
+  { label: "persistent", value: "persistent" },
+] as const;
+export type QuickReasoningEffort = (typeof CODEX_EFFORTS)[number]["value"];
+
+export function quickCodexEffort(model: string, selected: QuickReasoningEffort) {
+  const options = CODEX_EFFORTS.filter(
+    ({ value }) => value !== "persistent" || supportsPersistentEffort(model),
+  );
+  return {
+    options,
+    value: options.some(({ value }) => value === selected) ? selected : "xhigh",
+  } as const;
+}
 
 export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
   const c = (zh: string, en: string) => (locale === "zh" ? zh : en);
@@ -126,7 +149,7 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
               "Claude Code / Anthropic 客户端",
               "Claude Code / Anthropic clients",
             ),
-            "messages · max_tokens · tools",
+            "messages · max_tokens · tools · output_config.effort",
           ],
           [
             "Images / Videos",
@@ -146,6 +169,14 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
         c(
           "Codex 路径会转换或清洗部分参数。reasoning.effort 与 Chat 的 reasoning_effort 按最终模型归一；max 仅对支持的较新模型放行，旧模型降为 xhigh。fast 映射为 priority，ultrafast 保留；auto/default 等不强制指定上游档位。具体速度和额度以账号及实际响应为准。",
           "The Codex path transforms or sanitizes some parameters. reasoning.effort and Chat's reasoning_effort are normalized for the final model; max is retained for supported newer models and becomes xhigh on older ones. fast maps to priority, ultrafast is retained, and auto/default do not force a tier. Actual latency and limits depend on the account and response.",
+        ),
+        c(
+          '仅 gpt-6.3-astra 支持 Persistent 长任务模式。官方 Codex CLI 在 config.toml 中使用 model_reasoning_effort = "persistent"，普通 Responses 请求发送 reasoning.effort = "disabled"，不是 none。原生 Codex 路径在严格模式下也接受别名 persistent，但仍会拒绝其他有损转换。',
+          'Only gpt-6.3-astra supports Persistent mode for long tasks. The official Codex CLI uses model_reasoning_effort = "persistent" in config.toml and sends reasoning.effort = "disabled" in ordinary Responses requests, not none. Native Codex also accepts the persistent alias in strict mode, which still rejects other lossy conversions.',
+        ),
+        c(
+          "任务循环、预算续期和专用指令由客户端负责。网关只转发请求，不模拟这些行为，也不保证上游套餐已开放该模式。",
+          "The client manages task loops, budget renewals and special instructions. The gateway forwards requests without simulating these behaviors or guaranteeing access on your upstream plan.",
         ),
         c(
           "Claude 原生 Messages 与 Codex 转换路径的能力不同。temperature、输出长度、内置工具和 JSON Schema 约束不要按所有渠道完全一致来使用；先用目标模型验证最小请求，再逐项增加参数。",
@@ -566,6 +597,10 @@ export function buildGuides(baseUrl: string, locale: DocsLocale): GuideSpec[] {
         c(
           "Claude 映射用于 Messages 转换到 Codex 时选择模型；Codex 模型重定向支持 gpt-*、*-mini、*codex* 等通配规则。在系统设置核对映射，在请求日志核对最终模型；不要仅凭客户端显示的名字判断实际调用。",
           "Claude mappings select the Codex model during Messages translation. Codex redirects support wildcards such as gpt-*, *-mini and *codex*. Check mappings in Settings and the final model in request logs rather than relying only on the client's displayed name.",
+        ),
+        c(
+          "原生 Codex 的模型别名写作 gpt-6.3-astra(persistent)。用量显示请求档位 persistent，而非 Payload 覆写后的值。执行 Payload 规则的路径按转换后的 disabled 匹配，专用 Compact 路径不执行 Payload 规则。实际发送的值可在出站诊断中核对。",
+          "For native Codex, use the model alias gpt-6.3-astra(persistent). Usage shows the requested effort (persistent), not the value after a Payload override. Routes that apply Payload rules match the converted value disabled. The dedicated Compact route skips Payload rules. Check outbound diagnostics for the value sent upstream.",
         ),
         c(
           "账号刷新、批量测试、代理池、统计、设置和生图资产等完整管理接口见仓库 API 文档。下面保留最常用的账号、密钥和分组接口，按需展开。",
