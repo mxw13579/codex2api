@@ -15,6 +15,7 @@ import { ANTIGRAVITY_DEFAULT_MODELS, isAntigravityDisabledModel } from '../lib/a
 import { countPayloadRules, PAYLOAD_RULE_GROUPS } from './PayloadRules'
 import { getErrorMessage } from '../utils/error'
 import { DEFAULT_CLAUDE_MODEL_MAP } from '../lib/modelMapping'
+import { supportsPersistentEffort } from '../lib/persistentEffort'
 import {
   CLAUDE_TIMEZONE_CUSTOM,
   CLAUDE_TIMEZONE_OPTIONS,
@@ -221,6 +222,8 @@ const REASONING_EFFORT_OPTIONS = ['none', 'minimal', 'low', 'medium', 'high', 'x
   label: effort,
   value: effort,
 }))
+const ASTRA_EFFORT_OPTIONS = [...REASONING_EFFORT_OPTIONS, { label: 'persistent', value: 'persistent' }]
+const reasoningEffortOptions = (model: string) => supportsPersistentEffort(model) ? ASTRA_EFFORT_OPTIONS : REASONING_EFFORT_OPTIONS
 const AUTO_SAVE_STATUS_RESET_MS = 1800
 const AUTO_SAVE_TOAST_MS = 2000
 const DEFAULT_RESPONSE_CACHE_TOTAL_BYTES = 64 * MIB
@@ -353,10 +356,10 @@ const serializeModelMappingEntries = (entries: ModelMappingEntry[]) => {
   return JSON.stringify(obj)
 }
 
-const normalizeReasoningEffortValue = (effort: string) => {
+const normalizeReasoningEntry = ({ model, effort }: ReasoningEffortModelEntry) => {
   const value = effort.trim().toLowerCase()
-  // max 仅 gpt-5.6+ 上游支持,后端会按模型钳位,前端保留原值让用户可配
-  return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'].includes(value) ? value : 'xhigh'
+  const alias = value === 'disabled' && supportsPersistentEffort(model) ? 'persistent' : value
+  return { model: model.trim(), effort: reasoningEffortOptions(model).some((opt) => opt.value === alias) ? alias : 'xhigh' }
 }
 
 const normalizeTurnIDScopeMode = (value?: string | null): 'off' | 'consistent' | 'turn_only' =>
@@ -426,11 +429,11 @@ const parseReasoningEffortModelEntries = (value: string): ReasoningEffortModelEn
     const parsed = JSON.parse(value || '[]')
     if (!Array.isArray(parsed)) return EMPTY_REASONING_EFFORT_MODEL_ENTRIES
     return parsed
-      .map((entry) => ({
+      .map((entry) => normalizeReasoningEntry({
         model: typeof entry?.model === 'string' ? entry.model : '',
-        effort: normalizeReasoningEffortValue(typeof entry?.effort === 'string' ? entry.effort : 'xhigh'),
+        effort: typeof entry?.effort === 'string' ? entry.effort : 'xhigh',
       }))
-      .filter((entry) => entry.model.trim())
+      .filter((entry) => entry.model)
   } catch {
     return EMPTY_REASONING_EFFORT_MODEL_ENTRIES
   }
@@ -439,9 +442,7 @@ const parseReasoningEffortModelEntries = (value: string): ReasoningEffortModelEn
 const serializeReasoningEffortModelEntries = (entries: ReasoningEffortModelEntry[]) => {
   const seen = new Set<string>()
   const normalized: ReasoningEffortModelEntry[] = []
-  for (const entry of entries) {
-    const model = entry.model.trim()
-    const effort = normalizeReasoningEffortValue(entry.effort)
+  for (const { model, effort } of entries) {
     if (!model) continue
     const key = `${model.toLowerCase()}(${effort})`
     if (seen.has(key)) continue
@@ -451,11 +452,7 @@ const serializeReasoningEffortModelEntries = (entries: ReasoningEffortModelEntry
   return JSON.stringify(normalized)
 }
 
-const reasoningEffortAlias = (entry: ReasoningEffortModelEntry) => {
-  const model = entry.model.trim()
-  const effort = normalizeReasoningEffortValue(entry.effort)
-  return model ? `${model}(${effort})` : ''
-}
+const reasoningEffortAlias = ({ model, effort }: ReasoningEffortModelEntry) => model ? `${model}(${effort})` : ''
 
 const parseCodexUserAgentConfig = (value?: string): CodexUserAgentConfig => {
   try {
@@ -710,7 +707,7 @@ function ReasoningEffortModelsEditor({
   }
 
   const handleChange = (index: number, patch: Partial<ReasoningEffortModelEntry>) => {
-    const next = entries.map((entry, i) => (i === index ? { ...entry, ...patch } : entry))
+    const next = entries.map((entry, i) => (i === index ? normalizeReasoningEntry({ ...entry, ...patch }) : entry))
     updateEntries(next)
   }
 
@@ -764,8 +761,8 @@ function ReasoningEffortModelsEditor({
                 </span>
                 <Select
                   compact
-                  value={normalizeReasoningEffortValue(entry.effort)}
-                  options={REASONING_EFFORT_OPTIONS}
+                  value={entry.effort}
+                  options={reasoningEffortOptions(entry.model)}
                   onValueChange={(effort) => handleChange(i, { effort })}
                 />
               </div>
@@ -806,8 +803,8 @@ function ReasoningEffortModelsEditor({
               />
               <Select
                 compact
-                value={normalizeReasoningEffortValue(entry.effort)}
-                options={REASONING_EFFORT_OPTIONS}
+                value={entry.effort}
+                options={reasoningEffortOptions(entry.model)}
                 onValueChange={(effort) => handleChange(i, { effort })}
               />
               <div className="flex min-w-0">

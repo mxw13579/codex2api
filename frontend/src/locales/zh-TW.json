@@ -3,7 +3,11 @@
     "forbidden": "禁止存取",
     "unavailable": "暫不可用"
   },
+  "settings2": {
+    "reasoningEffortModelsDesc": "為 Codex 模型產生帶思考強度的別名，例如 gpt-5.5(xhigh)。長任務模式僅支援 gpt-6.3-astra(persistent)。"
+  },
   "payloadRules": {
+    "persistentEffortHint": "僅選擇 gpt-6.3-astra 時可用 persistent。規則使用 disabled 比對和改寫。若要更換模型，請先取消 persistent。",
     "astra63": {
       "upgrade": "產生升級草稿",
       "hint": "已核對舊版官方範本。僅將 gpt-6.3-astra 單獨設為一條規則，檢查草稿後按「儲存」才會生效。",

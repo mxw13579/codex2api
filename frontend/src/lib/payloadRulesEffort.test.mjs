@@ -19,5 +19,6 @@ test('payload rule effort mapping offers the same levels as settings, including 
   assert.deepEqual(payloadLevels, settingsLevels)
   assert.equal(payloadLevels.includes('max'), true)
   assert.equal(payloadRulesSource.includes("form.template === 'effortMap'"), true)
-  assert.equal(payloadRulesSource.includes('options={EFFORT_LEVELS}'), true)
+  assert.match(payloadRulesSource, /const effortOptions = effortLevelsForModels\(form\.models\)/)
+  assert.equal(payloadRulesSource.match(/options=\{effortOptions\}/g)?.length, 2)
 })

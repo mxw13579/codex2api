@@ -65,6 +65,7 @@ import {
   writeDeveloperPromptParams,
 } from '@/lib/payloadRulesModel'
 import type { RuleEntry, RuleGroup } from '@/lib/payloadRulesModel'
+import { persistentPayloadOption } from '@/lib/persistentEffort'
 
 // ==================== 规则模型 ====================
 // 解析/序列化放在 lib/payloadRulesModel.ts（node --test 直接测）；这里转导出给 Settings.tsx。
@@ -147,8 +148,17 @@ const TEMPLATES: Array<{ key: TemplateKey; icon: typeof Wand2; titleKey: string;
   { key: 'custom', icon: Braces, titleKey: 'payloadRules.tplCustomTitle', descKey: 'payloadRules.tplCustomDesc' },
 ]
 
-// 与系统设置思考强度别名、后端 normalizeReasoningEffort 对齐；max 仅 gpt-5.6+ 上游接受，旧模型会被钳到 xhigh。
 const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'max'].map((v) => ({ label: v, value: v }))
+
+function effortLevelsForModels(models: string[]) {
+  const persistent = persistentPayloadOption(models)
+  return persistent ? [...EFFORT_LEVELS, persistent] : EFFORT_LEVELS
+}
+
+function validEffortMapping(models: string[], from: unknown, to: unknown) {
+  const levels = effortLevelsForModels(models)
+  return levels.some((opt) => opt.value === from) && levels.some((opt) => opt.value === to)
+}
 
 // 上游实际只接受 priority（fast 会映射为 priority），其余值会在发往上游前被剔除
 const SERVICE_TIER_OPTIONS = ['priority', 'fast', 'auto', 'default', 'flex', 'scale'].map((v) => ({ label: v, value: v }))
@@ -234,13 +244,24 @@ function detectTemplate(entry: RuleEntry): TemplateKey {
   if (Array.isArray(entry.params)) return 'custom'
   const params = entry.params
   const hasConditions =
-    Object.keys(entry.match).length > 0 ||
     Object.keys(entry.notMatch).length > 0 ||
     Object.keys(entry.headers).length > 0 ||
     entry.exist.length > 0 ||
     entry.notExist.length > 0
   if (hasConditions) return 'custom'
   const keys = Object.keys(params)
+  const matchCount = Object.keys(entry.match).length
+  if (matchCount > 0) {
+    // persistent 快捷表单不展示 ID 条件，带此类限制的规则仍走自定义表单。
+    if (entry.apiKeyIds.length > 0 || entry.groupIds.length > 0 || entry.accountGroupIds.length > 0) return 'custom'
+    const from = entry.match['reasoning.effort']
+    const to = params['reasoning.effort']
+    if (
+      entry.group === 'override' && matchCount === 1 && keys.length === 1 &&
+      (from === 'disabled' || to === 'disabled') && validEffortMapping(entry.models, from, to)
+    ) return 'effortMap'
+    return 'custom'
+  }
   if (keys.length === 1 && keys[0] === 'instructions' && typeof params.instructions === 'string') {
     if (entry.group === 'append') return 'appendPrompt'
     if (entry.group === 'override') return 'overridePrompt'
@@ -266,8 +287,8 @@ function formStateFromEntry(entry: RuleEntry): RuleFormState {
     models: entry.models,
     promptText: template === 'developerPrompt' ? devPrompt.text : typeof params.instructions === 'string' ? params.instructions : '',
     tierValue: typeof params.service_tier === 'string' ? params.service_tier : 'priority',
-    effortFrom: 'medium',
-    effortTo: 'high',
+    effortFrom: template === 'effortMap' ? String(entry.match['reasoning.effort']) : 'medium',
+    effortTo: template === 'effortMap' ? String(params['reasoning.effort']) : 'high',
     paramRows: Array.isArray(entry.params)
       ? [{ path: '', value: '' }]
       : Object.entries(entry.params).map(([path, value]) => ({ path, value: formatParamValue(value) })),
@@ -335,6 +356,7 @@ function formStateToEntry(form: RuleFormState): RuleEntry | null {
       return { ...base, group: 'override', params: { service_tier: form.tierValue.trim() } }
     }
     case 'effortMap': {
+      if (!validEffortMapping(models, form.effortFrom, form.effortTo)) return null
       return {
         ...base,
         group: 'override',
@@ -778,6 +800,8 @@ export default function PayloadRules() {
   }
 
   const formValid = formStateToEntry(form) !== null
+  const effortOptions = effortLevelsForModels(form.models)
+  const lockEffortModel = form.template === 'effortMap' && (form.effortFrom === 'disabled' || form.effortTo === 'disabled')
 
   return (
     <div className="w-full min-w-0">
@@ -1136,12 +1160,13 @@ export default function PayloadRules() {
                 <div className="grid gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-foreground">{t('payloadRules.formEffortFrom')}</label>
-                    <Select compact value={form.effortFrom} options={EFFORT_LEVELS} onValueChange={(v) => setForm({ ...form, effortFrom: v })} />
+                    <Select compact value={form.effortFrom} options={effortOptions} onValueChange={(v) => setForm({ ...form, effortFrom: v })} />
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-foreground">{t('payloadRules.formEffortTo')}</label>
-                    <Select compact value={form.effortTo} options={EFFORT_LEVELS} onValueChange={(v) => setForm({ ...form, effortTo: v })} />
+                    <Select compact value={form.effortTo} options={effortOptions} onValueChange={(v) => setForm({ ...form, effortTo: v })} />
                   </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground sm:col-span-2">{t('payloadRules.persistentEffortHint')}</p>
                 </div>
               ) : null}
 
@@ -1361,6 +1386,7 @@ export default function PayloadRules() {
                   </div>
                   <ChipInput
                     value={form.models}
+                    disabled={lockEffortModel}
                     onChange={(models) => setForm({ ...form, models })}
                     options={modelOptions}
                     placeholder={t('payloadRules.formModelsPlaceholder')}

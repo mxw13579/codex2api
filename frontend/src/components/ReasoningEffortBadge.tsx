@@ -8,6 +8,7 @@ const EFFORT_STYLES: Record<string, string> = {
   high: 'border-transparent bg-orange-500/14 text-orange-600 dark:bg-orange-500/22 dark:text-orange-400',
   xhigh: 'border-transparent bg-rose-500/14 text-rose-600 dark:bg-rose-500/22 dark:text-rose-400',
   ultra: 'border-transparent bg-violet-500/14 text-violet-600 dark:bg-violet-500/22 dark:text-violet-300',
+  persistent: 'border-transparent bg-teal-500/14 text-teal-700 dark:bg-teal-500/22 dark:text-teal-300',
 }
 const EFFORT_ALIASES: Record<string, string> = { off: 'none', min: 'minimal', med: 'medium', max: 'xhigh' }
 
