@@ -1701,6 +1701,9 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 					input.Channel = database.UpstreamChannelKiro
 				case acc.IsOpenCode():
 					input.Channel = database.UpstreamChannelOpenCode
+				case isPersistentEffort(input.ReasoningEffort) && !acc.IsRelayStyle() && modelSupportsPersistentReasoningEffort(upstreamSentModelForAudit(input.EffectiveModel, input.Model)):
+					// OpenAI Responses relays share the Codex channel label, not its wire semantics.
+					input.ReasoningEffort = "persistent"
 				}
 			}
 		}
@@ -8617,6 +8620,9 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			})
 		} else if isRelayAccount {
 			upstreamBody := codexBody
+			if modelSupportsPersistentReasoningEffort(effectiveModel) {
+				upstreamBody = translatedBodyForRelay(upstreamBody)
+			}
 			if mappedBody, mappedModel, ok := h.applyAccountModelMappingToBodyForModels(upstreamBody, account, logModel, effectiveModel); ok {
 				upstreamBody = mappedBody
 				attemptEffectiveModel = mappedModel

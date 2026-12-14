@@ -1019,7 +1019,10 @@ func capReasoningEffort(effort, cap string) string {
 //
 // 客户端显式写了更低的 effort 时不往上抬。
 func resolveGrokReasoningControls(req anthropicRequest, rawJSON []byte, model string) (effort, summary string) {
-	effort = resolveReasoningEffort(req.OutputConfig, model)
+	effort = "high"
+	if req.OutputConfig != nil && strings.TrimSpace(req.OutputConfig.Effort) != "" {
+		effort = normalizeLegacyReasoningEffort(req.OutputConfig.Effort, model)
+	}
 	policy := currentGrokFollowUpEffortConfig()
 	if !policy.Enabled {
 		return effort, "detailed"

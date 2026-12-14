@@ -1880,7 +1880,7 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req)
+	out := buildChatResponsesRequest(req, normalizeReasoningEffortForModel(req.ReasoningEffort, req.Model))
 	if access := gjson.GetBytes(rawJSON, "access_programs"); access.Exists() {
 		out["access_programs"] = json.RawMessage(access.Raw)
 	}
@@ -1901,7 +1901,7 @@ func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req)
+	out := buildChatResponsesRequest(req, normalizeLegacyReasoningEffort(req.ReasoningEffort, req.Model))
 	// Rebuild tools and structured output without Codex-only schema cleanup.
 	if len(req.Tools) > 0 {
 		if tools := convertChatToolsToResponsesForGrok(req.Tools); len(tools) > 0 {
@@ -1999,7 +1999,7 @@ func sanitizeChatCompletionToolHistory(req openAIRequest) openAIRequest {
 	return req
 }
 
-func buildChatResponsesRequest(req openAIRequest) map[string]any {
+func buildChatResponsesRequest(req openAIRequest, effort string) map[string]any {
 	// 构建输出 map（只包含 Codex 需要的字段）
 	out := map[string]any{
 		"model":   req.Model,
@@ -2018,7 +2018,7 @@ func buildChatResponsesRequest(req openAIRequest) map[string]any {
 	// 2. reasoning effort + summary
 	// 显式向 Codex 请求 summary,否则上游不会发 response.reasoning_summary_text.delta,
 	// chat/completions 客户端就拿不到思考内容(issue #156)。
-	if effort := normalizeReasoningEffortForModel(req.ReasoningEffort, req.Model); effort != "" {
+	if effort != "" {
 		out["reasoning"] = map[string]any{
 			"effort":  effort,
 			"summary": "auto",
@@ -2753,7 +2753,7 @@ func PrepareOpenAIResponsesBody(rawBody []byte) []byte {
 
 	effortModel := firstNonEmptyAnyString(body["model"])
 	if re, ok := body["reasoning_effort"].(string); ok {
-		if normalized := normalizeReasoningEffortForModel(re, effortModel); normalized != "" {
+		if normalized := normalizeLegacyReasoningEffort(re, effortModel); normalized != "" {
 			reasoning, _ := body["reasoning"].(map[string]any)
 			if reasoning == nil {
 				reasoning = map[string]any{}
@@ -2849,11 +2849,38 @@ func normalizeReasoningEffort(effort string) string {
 	}
 }
 
-// normalizeReasoningEffortForModel 在通用钳位基础上按模型放行 max：
-// gpt-5.6 起上游接受 effort=max 并原样回显；旧模型返回
-// "Invalid value: 'max'"，一律钳到 xhigh。
+// Codex 0.177.4 lists Persistent only for this exact model. A newer
+// version number or a similarly named variant is not a capability signal.
+func modelSupportsPersistentReasoningEffort(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), "gpt-6.3-astra")
+}
+
+func isPersistentEffort(effort string) bool {
+	effort = strings.TrimSpace(effort)
+	return strings.EqualFold(effort, "persistent") || strings.EqualFold(effort, "disabled")
+}
+
+// Codex calls the local Persistent preset "disabled" on the wire. Do not
+// confuse it with none or interpret a different provider's native fields.
 func normalizeReasoningEffortForModel(effort, model string) string {
-	if strings.ToLower(strings.TrimSpace(effort)) == "max" && modelSupportsMaxReasoningEffort(model) {
+	if isPersistentEffort(effort) && modelSupportsPersistentReasoningEffort(model) {
+		return "disabled"
+	}
+	return normalizeLegacyReasoningEffort(effort, model)
+}
+
+// Chat and Messages are translated before the account is known. Keep the
+// previous fallback for those translations on relays, never native Responses.
+func translatedBodyForRelay(body []byte) []byte {
+	if gjson.GetBytes(body, "reasoning.effort").Str == "disabled" {
+		body, _ = sjson.SetBytes(body, "reasoning.effort", "high")
+	}
+	return body
+}
+
+// Shared conversion for legacy aliases, including OpenAI Responses relays.
+func normalizeLegacyReasoningEffort(effort, model string) string {
+	if strings.EqualFold(strings.TrimSpace(effort), "max") && modelSupportsMaxReasoningEffort(model) {
 		return "max"
 	}
 	return normalizeReasoningEffort(effort)

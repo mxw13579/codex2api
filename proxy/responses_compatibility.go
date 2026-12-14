@@ -135,7 +135,10 @@ func validateCodexRelayResponsesCompatibility(rawBody []byte) *api.APIError {
 	_ = json.Unmarshal(body["model"], &model)
 	checkEffort := func(field string, value json.RawMessage) {
 		var requested string
-		if json.Unmarshal(value, &requested) != nil || normalizeReasoningEffortForModel(requested, model) != strings.ToLower(strings.TrimSpace(requested)) {
+		err := json.Unmarshal(value, &requested)
+		requested = strings.ToLower(strings.TrimSpace(requested))
+		normalized := normalizeReasoningEffortForModel(requested, model)
+		if err != nil || (normalized != requested && !(requested == "persistent" && normalized == "disabled")) {
 			addIssue(field, "Codex relay would change the requested reasoning effort")
 		}
 	}

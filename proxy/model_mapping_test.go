@@ -149,7 +149,7 @@ func TestApplyMessagesModelMappingStripsTopLevelReasoningEffort(t *testing.T) {
 	handler := NewHandler(store, nil, nil, nil)
 
 	body := handler.applyMessagesModelMapping(
-		[]byte(`{"model":"gpt-5.5(xhigh)","input":[],"reasoning":{"effort":"medium","summary":"auto"}}`),
+		[]byte(`{"model":"gpt-5.5(xhigh)","input":[],"reasoning":{"effort":"medium","summary":"auto"}}`), nil,
 		[]string{"gpt-5.5", "gpt-5.5(xhigh)"},
 	)
 	if got := gjson.GetBytes(body, "model").String(); got != "gpt-5.5" {

@@ -240,8 +240,19 @@ func mapHTTPStatusToAnthropicError(statusCode int) string {
 // 别名注入会同时写入顶层 reasoning_effort（Chat 形态字段）与 reasoning.effort；
 // 本路径的 codexBody 已是 Responses 形态且不再经过 PrepareResponsesBody 净化，
 // 顶层字段原样发到上游会触发 400 Unsupported parameter（issue #412），在此剥离。
-func (h *Handler) applyMessagesModelMapping(codexBody []byte, supportedModels []string) []byte {
-	codexBody, _, _, _ = h.applyConfiguredModelMappingToBody(codexBody, supportedModels)
+func (h *Handler) applyMessagesModelMapping(codexBody, original []byte, supportedModels []string) []byte {
+	codexBody, _, finalModel, mapped := h.applyConfiguredModelMappingToBody(codexBody, supportedModels)
+	if mapped {
+		// Aliases set both fields and take precedence. For a plain redirect,
+		// the first translation may have clamped Persistent on the source model.
+		effort := gjson.GetBytes(codexBody, "reasoning_effort").Str
+		if effort == "" {
+			effort = gjson.GetBytes(original, "output_config.effort").Str
+		}
+		if isPersistentEffort(effort) {
+			codexBody, _ = sjson.SetBytes(codexBody, "reasoning.effort", normalizeReasoningEffortForModel(effort, finalModel))
+		}
+	}
 	codexBody, _ = sjson.DeleteBytes(codexBody, "reasoning_effort")
 	return codexBody
 }
@@ -520,7 +531,7 @@ func (h *Handler) resolveMessagesRoutingBodyForRequest(c *gin.Context, rawBody [
 		stub, _ = sjson.DeleteBytes(stub, "reasoning_effort")
 		return stub
 	}
-	return h.applyMessagesModelMapping(stub, supportedModels)
+	return h.applyMessagesModelMapping(stub, rawBody, supportedModels)
 }
 
 type anthropicCodexTranslation struct {
@@ -541,7 +552,7 @@ func (h *Handler) translateAnthropicMessagesToCodexOnce(c *gin.Context, state *a
 	// 归一的 effort）才与选号时一致。
 	body, _, err := translateAnthropicToCodexForRoute(rawBody, mappingJSON, supportedModels, h.messagesDirectModelCheck(c))
 	if err == nil {
-		body = h.applyMessagesModelMapping(body, supportedModels)
+		body = h.applyMessagesModelMapping(body, rawBody, supportedModels)
 	} else {
 		body = nil
 	}
@@ -1101,6 +1112,9 @@ func (h *Handler) Messages(c *gin.Context) {
 					sendAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "Request translation failed: "+translateErr.Error())
 					return
 				}
+			}
+			if reasoningEffort == "disabled" {
+				upstreamBody = translatedBodyForRelay(upstreamBody)
 			}
 			if account.IsAntigravityAPI() {
 				if foldAntigravityLogical {

@@ -109,7 +109,7 @@ func summarizeUpstreamRequest(body []byte) upstreamRequestSummary {
 		s.ServiceTier = tier
 	}
 	switch effort := gjson.GetBytes(body, "reasoning.effort").String(); effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "disabled", "persistent":
 		s.ReasoningEffort = effort
 	}
 	s.Stream = gjson.GetBytes(body, "stream").Bool()

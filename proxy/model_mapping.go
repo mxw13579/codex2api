@@ -183,7 +183,8 @@ func (h *Handler) applyBaseModelMappingToBody(rawBody []byte, supportedModels []
 
 	// 别名与映射的判定只取决于模型名与配置，与请求体无关，先算出来。两者都不改写
 	// 时结果与请求体是否为合法 JSON 无关（都原样返回），可以省掉全文 ValidBytes。
-	entry, aliasOK := resolveReasoningEffortModelAlias(originalModel, h.store.GetReasoningEffortModels(), supportedModels)
+	aliases := h.store.GetReasoningEffortModels()
+	entry, aliasOK := resolveReasoningEffortModelAlias(originalModel, aliases, supportedModels)
 	modelForMapping := originalModel
 	if aliasOK {
 		modelForMapping = entry.Model
@@ -197,6 +198,13 @@ func (h *Handler) applyBaseModelMappingToBody(rawBody []byte, supportedModels []
 		return rawBody, originalModel, effectiveModel, false
 	}
 
+	// A redirect to the Persistent preset must set the effort even when its
+	// base model is the original model. Do not reapply wildcard rules to it.
+	if remap && strings.HasSuffix(mappedModel, ")") {
+		if target, ok := resolveReasoningEffortModelAlias(mappedModel, aliases, supportedModels); ok && target.Effort == "persistent" {
+			entry, aliasOK, remap = target, true, false
+		}
+	}
 	updatedBody := rawBody
 	mappingApplied := false
 	if aliasOK {
@@ -206,7 +214,7 @@ func (h *Handler) applyBaseModelMappingToBody(rawBody []byte, supportedModels []
 			return rawBody, originalModel, effectiveModel, false
 		}
 		effectiveModel = entry.Model
-		mappingApplied = !strings.EqualFold(originalModel, entry.Model)
+		mappingApplied = true
 	}
 
 	if remap {

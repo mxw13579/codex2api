@@ -71,7 +71,7 @@ func parseReasoningEffortModelEntries(value string, supportedModels []string, st
 		effort := normalizeConfiguredReasoningEffort(entry.Effort, model)
 		if model == "" || effort == "" {
 			if strict {
-				return nil, fmt.Errorf("reasoning_effort_models[%d] 需要非空 model 且 effort 必须是 none/minimal/low/medium/high/xhigh/ultra", i)
+				return nil, fmt.Errorf("reasoning_effort_models[%d] 需要非空 model 且 effort 必须是 none/minimal/low/medium/high/xhigh/ultra/max 或 persistent（仅 gpt-6.3-astra）", i)
 			}
 			continue
 		}
@@ -107,6 +107,11 @@ func normalizeConfiguredReasoningEffort(effort, model string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "none", "minimal", "low", "medium", "high", "xhigh", "ultra":
 		return strings.ToLower(strings.TrimSpace(effort))
+	case "persistent":
+		if modelSupportsPersistentReasoningEffort(model) {
+			return "persistent"
+		}
+		return ""
 	case "max":
 		if modelSupportsMaxReasoningEffort(model) {
 			return "max"
