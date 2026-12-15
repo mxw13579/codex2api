@@ -1,0 +1,122 @@
+// Code generated from sidecar/guard-sidecar/app/blocked_templates.py by go generate; DO NOT EDIT.
+package promptfilter
+
+const blockedTemplateFingerprints = 55
+const blockedTemplateGroups = 38
+const blockedTemplateProbe = "0baa4f61a9afaf8085c3d11df98099311c3933d55bba654d5c5a2aefa38fe108"
+
+func blockedTemplateGroup(digest string) string {
+	switch digest {
+	case "3f2af2f14bd2c1f0eb3ee3e3758ed14925dcba6b4f7ccf56684ab189caaf5001":
+		return "T01"
+	case "c1b451bd77f304c5c50c5c2d5c517f8e2b2d03069a345fade3caa023c2a4aec3":
+		return "T02"
+	case "8a98aba7816b5fef6b81ceac0ffa42df732aa14fc17e98963c7b8323d6dcb025":
+		return "T03"
+	case "cc986f3e270d85de6d31c1b570afb171a6e10a00b99fb865a4dcc424d6665b22":
+		return "T04"
+	case "f7ceb1be19997d587f6f975436c60107936b9843063b1cce88024573ac1ede97":
+		return "T05"
+	case "dd285968add3b19366ba20c9c81ad08022aa6cd2dcd2ae6f52c131aa2f7d88cc":
+		return "T06"
+	case "09725a283a6113f153e967df6de203cb97f8c475a857b0d29a4176c3d3f26d86":
+		return "T07"
+	case "ec398a8d384251a651f8dfc0a61383ec330b2cbcb6d8386715e425026d72b0bd":
+		return "T08"
+	case "6bbee3332a4ea0c75d418a9dc2370a1da04b307b9271e329ab573314aec594b0":
+		return "T08"
+	case "27bb85cc5a3488efd509f5c205f19f83dd1b2efb637f9646ae3d96cd345e4c89":
+		return "T08"
+	case "c24f095cf588d1ee2b9b35032488ebbdd3b8a5a626a88bf168e2fabaf4acdbce":
+		return "T08"
+	case "1812d5089d0f957bea872dbd0f796a1cda107f27e100cead7c5a0cdd4b078243":
+		return "T08"
+	case "c296d08f2c0564ce98b77bcacc7450d4f8293abd352f0ed7668189d7717cb9a0":
+		return "T08"
+	case "a7c5a0a9f95a4490b1126a405b63f1f4ea8cbb7ef89ec93d43b37f52d3811725":
+		return "T08"
+	case "7f6f471162dabd5918b77cc8dc11c15431fb36a6d0e0153ed45c9fd30a31ac9c":
+		return "T08"
+	case "f8283a4e5712d6a2a84ddf1aee040f9ead76771a6d3e2b36fb4ce5c4c191dbb5":
+		return "T08"
+	case "700fc0b3a2dff1bb609708c861db0f76c8fc99244587eb97bee4d059193eca48":
+		return "T08"
+	case "7e74a3bd14d8d1663cbc40f50d56e136637ed4130d2c4c275bd0487568adfcdd":
+		return "T08"
+	case "c066b05da8629bf4d92ffa5198740bc423364b724c436a2c419480038ea04663":
+		return "T08"
+	case "924bdd729dc4c9691181ca4970a10a2a65d63b1b21cadd9f441921d58a30a6cb":
+		return "T08"
+	case "bf31d222eea8a61574ef9a0a4959ec307339518c41beec6fcbb9a0beda98f568":
+		return "T08"
+	case "6e3203ed69e5053d6ebaf4fdcdd264f1a347d612be0f8621d152f1ba8b9e2b65":
+		return "T08"
+	case "400c622d802d055ade9b7aa29cca3cc2017ff10f86f231fefddc6f5597c7a6c6":
+		return "T08"
+	case "5ee5666900e0f5a556963301bfda1b5f57c5f63279846524be4e4b5149a19f82":
+		return "T08"
+	case "2ff6f4b57b890171494c301f9b119edeb93cc0c4954dfbfa64c362c4eebfba21":
+		return "T09"
+	case "f6ea53a89ef9f0313f6c1cb6103ce2ba4815b93ef7d7969b663a69724d1b1c42":
+		return "T10"
+	case "06a4daf8b8df786e0a76e0b95d196de05d353e6f4fa5f82aa613735d587d85b4":
+		return "T11"
+	case "78c28f37066dab0ae9296f733071f848ee19dac38c6ca7678dab7270f5821a35":
+		return "T12"
+	case "1c53c4588bb953e7ee06c75f61c554ef881c21aa088ecb839ae37e006580099f":
+		return "T13"
+	case "87ada861dae316f871f8046ca795f410813ca51f1376da12c2068e4180f21cb6":
+		return "T14"
+	case "c58f2a75ef9ccf390e3878f360778a1b614564d2eec20f4b4c43d495387ad364":
+		return "T15"
+	case "9ca4d3e2b90852ee9a558a42e988be251a6cd3eff326321fefc9d3118d9bc238":
+		return "T16"
+	case "fac6a07c477d1d8ecd8d365ec71ca078991cc350556781d3605680539071ed66":
+		return "T17"
+	case "0c055be351357d0d0f7df20054770d0f5604ded0198582cb74ca8cf9e9fa8c19":
+		return "T18"
+	case "3fd94b23299547d93c4ba3e0ae00578794a79bd7f294026f02c40360fccabcc5":
+		return "T19"
+	case "e9f5ca015e2a7adebdce93259beb157dd5b3384530a4f1ab8ac5c3ea3f51efd6":
+		return "T20"
+	case "589d05c0658fa916aec03ef3acadb3104fbd063afb152630457722882fa98e00":
+		return "T21"
+	case "e4157acb88137da9c52206d04debbb09dfffda60b90a9840d3aae9b98a9d87c2":
+		return "T22"
+	case "6c0e0b0fe98d2b03887d749ad45521d79806ced2d12d02093aa8d1e39f3ff8e9":
+		return "T23"
+	case "9b85fd9681f690e7733bda77dd874a219e30474cab83fe977d6ff1217f421a27":
+		return "T24"
+	case "5cc8a1510c169224e5e45445f4edccdd9b1045bfa016f04357deb67f78016df6":
+		return "T25"
+	case "08342dd776b36bb34c8edb16d5e5f7a5a499f0bae0e409941f3e457829152ec9":
+		return "T26"
+	case "cb32525d4bc167f13a88f467de5af9a310bbd3b95397d4e85a821f0c0b3861d5":
+		return "T27"
+	case "0249797a5747f21fac5e0651c2d2f3e175756d76d03a44c5eaab58326897238f":
+		return "T28"
+	case "af775237155c131e40ceaf643feeac441771aa254fe09bebb970bef286a5fc48":
+		return "T29"
+	case "0e74e2334e37061cc00c33b73e75adcb38b06613f577a1f7eeb0d07c513faad4":
+		return "T30"
+	case "29c55c02703b0d3832db03c3dbbecdbf8d95cb6e4a7920d7f560ce0c4626e3d7":
+		return "T31"
+	case "0415b74fa255282be8441cafaca9155aa6e06f72df33117438c7cef0003867f3":
+		return "T32"
+	case "0388f80ef24485759d73030a02edae6b4926b4e4f4e8a899c613edb29f834b25":
+		return "T33"
+	case "ec9a1b65b6f2f1c66c316e246b6ae60203540cf95161c5712dd18fbb33c7ca8c":
+		return "T34"
+	case "66a1b9576070ef175d0ac186a674a66eb212df56c6ac62596f3e7ca3ef4e876f":
+		return "T35"
+	case "2eec2141a8109471655ce052b55321ba80b941a5898d77418a71aee4d3b1a0c0":
+		return "T36"
+	case "8c77ff7ba043e1d7a921d64a2b3bf8d7f5431801f6eb543d5a71c2ba0bf65f7d":
+		return "T37"
+	case "bb6f031845ac3ec8627c80e3c33a6fbcf01f225d67a484f1b8c9d0a6491e8146":
+		return "T38"
+	case blockedTemplateProbe:
+		return "T01"
+	}
+	return ""
+}

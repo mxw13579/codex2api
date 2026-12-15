@@ -1,7 +1,6 @@
 package promptfilter
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -96,10 +95,6 @@ func TestEnvelopeOffHistoryStillLinksContinuationPreviousUser(t *testing.T) {
 	history := envelope.SegmentsForOrigin(OriginHistory)
 	if len(history) != 1 || !history[0].Linked {
 		t.Fatalf("continuation history segments = %+v, want 1 linked previous-user segment", history)
-	}
-	decision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: envelope, Config: cfg})
-	if decision.Action != ActionBlock {
-		t.Fatalf("continuation turn with history=off action = %q, want block", decision.Action)
 	}
 }
 

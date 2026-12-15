@@ -1,136 +1,163 @@
 package admin
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/codex2api/auth"
-	"github.com/codex2api/database"
+	"github.com/codex2api/cache"
+	"github.com/codex2api/proxy"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
 
-func TestPromptFilterSidecarStatusTemplateOnly(t *testing.T) {
-	t.Setenv("PROMPT_FILTER_SIDECAR_API_KEY", "")
-	for _, tc := range []struct {
-		name          string
-		modelsEnabled bool
-		healthCode    int
-		healthBody    string
-		wantHealthy   bool
-	}{
-		{"template ready", false, 200, `{"templates_ready":true,"models_loaded":false}`, true},
-		{"models required", true, 200, `{"templates_ready":true,"models_loaded":false}`, false},
-		{"legacy health", false, 200, `{"models_loaded":true}`, true},
-		{"templates unavailable", false, 200, `{"templates_ready":false,"models_loaded":true}`, false},
-		{"failed probe", false, 503, `{"templates_ready":true}`, false},
-		{"undecodable health", false, 503, "model health unavailable", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/health":
-					w.WriteHeader(tc.healthCode)
-					_, _ = w.Write([]byte(tc.healthBody))
-				case "/metrics":
-					_, _ = w.Write([]byte(`{"template_checks":7}`))
-				default:
-					t.Error("unexpected sidecar path")
-					w.WriteHeader(http.StatusNotFound)
-				}
-			}))
-			defer server.Close()
+const templateStatusPath = "/api/admin/prompt-filter/sidecar/status"
 
-			cfg := promptfilter.DefaultConfig()
-			cfg.Enabled = true
-			cfg.Advanced.TemplateBlockEnabled = true
-			cfg.Advanced.Sidecar.Enabled = tc.modelsEnabled
-			cfg.Advanced.Sidecar.BaseURL = server.URL
-			store := auth.NewStore(nil, nil, nil)
-			t.Cleanup(store.Stop)
-			store.SetPromptFilterConfig(cfg)
-			h := &Handler{store: store}
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodGet, "/api/admin/prompt-filter/sidecar/status", nil)
-			h.GetPromptFilterSidecarStatus(c)
-
-			var status promptFilterSidecarStatusResponse
-			if err := json.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
-				t.Fatal(err)
-			}
-			if recorder.Code != http.StatusOK || status.Enabled != tc.modelsEnabled || status.Healthy != tc.wantHealthy {
-				t.Fatalf("code=%d enabled=%t healthy=%t", recorder.Code, status.Enabled, status.Healthy)
-			}
-			if status.Sidecar["template_checks"] != float64(7) {
-				t.Fatal("template metrics must remain available independently of model health")
-			}
-		})
+func assertLocalTemplateStatus(t *testing.T, r http.Handler, enabled bool) {
+	t.Helper()
+	before := promptfilter.LocalTemplateStats()
+	req := httptest.NewRequest(http.MethodGet, templateStatusPath, nil)
+	req.Header.Set("X-Admin-Key", "fixture-admin")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var got map[string]any
+	want := map[string]any{
+		"source": "local", "enabled": enabled, "healthy": true,
+		"sidecar": map[string]any{
+			"template_checks": float64(before.Checks), "template_blocks": float64(before.Blocks),
+			"template_groups": float64(38), "template_fingerprints": float64(55),
+		},
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected only local template status and counters (enabled=%t), status=%d", enabled, w.Code)
+	}
+	if before != promptfilter.LocalTemplateStats() {
+		t.Fatal("status probe changed template statistics")
 	}
 }
 
-func TestPromptFilterSidecarStatusAndCacheClear(t *testing.T) {
-	t.Setenv("PROMPT_FILTER_SIDECAR_API_KEY", "")
+func TestPromptFilterSidecarStatusTemplateOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	clearCalled := 0
-	mockSidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/health":
-			_, _ = w.Write([]byte(`{"status":"ok","models_loaded":true,"version":"1.1.0"}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/metrics":
-			_, _ = w.Write([]byte(`{"total_requests":42,"cache_hits":10,"resources":{"rss_mb":1620.5,"l1a_model_mb":82.1,"l1b_model_mb":1500.2,"cpu_percent":125.0,"cpu_cores_used":1.25}}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/guard/cache/clear":
-			clearCalled++
-			_, _ = w.Write([]byte(`{"ok":true,"cleared_entries":17}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	defer mockSidecar.Close()
-
-	adv := promptfilter.DefaultAdvancedConfig()
-	adv.Sidecar.Enabled = true
-	adv.Sidecar.Mode = promptfilter.GuardModeShadow
-	adv.Sidecar.BaseURL = mockSidecar.URL
-	adv.Sidecar.MaxConcurrent = 24
-	store := auth.NewStore(nil, nil, &database.SystemSettings{
-		PromptFilterEnabled:        true,
-		PromptFilterMode:           "monitor",
-		PromptFilterAdvancedConfig: promptfilter.MarshalAdvancedConfig(adv),
-	})
-
-	h := &Handler{store: store}
-	router := gin.New()
-	router.GET("/api/admin/prompt-filter/sidecar/status", h.GetPromptFilterSidecarStatus)
-	router.POST("/api/admin/prompt-filter/sidecar/cache/clear", h.ClearPromptFilterSidecarCache)
-
+	defer server.Close()
+	t.Setenv("PROMPT_GUARD_V2_SIDECAR_URL", server.URL)
+	t.Setenv("PROMPT_FILTER_SIDECAR_API_KEY", "synthetic-internal-token")
+	store := auth.NewStore(nil, nil, nil)
+	t.Cleanup(store.Stop)
+	h := &Handler{store: store, adminSecretEnv: "fixture-admin", adminAuthThrottle: newAdminAuthThrottle()}
+	r := gin.New()
+	h.RegisterRoutes(r)
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/admin/prompt-filter/sidecar/status", nil)
-	router.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200, body=%s", w.Code, w.Body.String())
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, templateStatusPath, nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatal("template status must require admin authentication")
 	}
-	var statusResp promptFilterSidecarStatusResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &statusResp); err != nil {
-		t.Fatalf("unmarshal status: %v", err)
+	before := proxy.GuardV2DegradedCount()
+	cfg := promptfilter.DefaultConfig()
+	cfg.Enabled, cfg.Advanced.TemplateBlockEnabled = true, true
+	cfg.Advanced.Sidecar.Enabled, cfg.Advanced.Sidecar.BaseURL = true, server.URL
+	store.SetPromptFilterConfig(cfg)
+	assertLocalTemplateStatus(t, r, true)
+	// Exercise a real check so neither counter can be a fixed zero.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/admin/images/jobs", nil)
+	if !h.inspectImageStudioPromptFilter(c, imageTemplateFixture(), "", "image-model", 0, "", "") {
+		t.Fatal("synthetic template did not reach the local matcher")
 	}
-	if !statusResp.Healthy || !statusResp.ModelsLoaded || statusResp.Version != "1.1.0" {
-		t.Fatalf("unexpected health status: %+v", statusResp)
+	assertLocalTemplateStatus(t, r, true)
+	cfg.Enabled = false
+	store.SetPromptFilterConfig(cfg)
+	assertLocalTemplateStatus(t, r, false)
+	cfg.Enabled, cfg.Advanced.TemplateBlockEnabled = true, false
+	store.SetPromptFilterConfig(cfg)
+	assertLocalTemplateStatus(t, r, false)
+	if calls.Load() != 0 || proxy.GuardV2DegradedCount() != before {
+		t.Fatal("local status or check contacted Sidecar or recorded degradation")
 	}
-	if statusResp.Sidecar == nil || statusResp.Sidecar["total_requests"] != float64(42) {
-		t.Fatalf("unexpected sidecar metrics: %+v", statusResp.Sidecar)
-	}
+}
 
-	w2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodPost, "/api/admin/prompt-filter/sidecar/cache/clear", nil)
-	router.ServeHTTP(w2, req2)
-	if w2.Code != http.StatusOK {
-		t.Fatalf("cache clear status = %d, want 200, body=%s", w2.Code, w2.Body.String())
+func TestLocalTemplateSettingsUpgradeAndReload(t *testing.T) {
+	t.Setenv("PROMPT_GUARD_V2_ENABLED", "false")
+	t.Setenv("PROMPT_GUARD_V2_SIDECAR_URL", "invalid-override")
+	t.Setenv("PROMPT_FILTER_SIDECAR_API_KEY", "")
+	db := newTestAdminDB(t)
+	mem := cache.NewMemory(1)
+	t.Cleanup(func() { _ = mem.Close() })
+	settings := defaultBootstrapSettings()
+	settings.PromptFilterEnabled = false
+	settings.PromptFilterAdvancedConfig = `{"template_block_enabled":false,"sidecar":{"enabled":true,"base_url":"invalid-old-origin","fail_closed":true},"future":{"v":1}}`
+	if err := db.UpdateSystemSettings(t.Context(), settings); err != nil {
+		t.Fatal(err)
 	}
-	if clearCalled != 1 {
-		t.Fatalf("clearCalled = %d, want 1", clearCalled)
+	store := auth.NewStore(db, mem, settings)
+	t.Cleanup(store.Stop)
+	h := NewHandler(store, db, mem, proxy.NewRateLimiter(settings.GlobalRPM), "fixture-admin")
+	r := gin.New()
+	h.RegisterRoutes(r)
+	assertLocalTemplateStatus(t, r, false)
+	before := proxy.GuardV2DegradedCount()
+	for _, tc := range []struct {
+		patch            gin.H
+		master, template bool
+	}{
+		{gin.H{"prompt_filter_advanced_config": `{"keyword_preblock":{"mode":"block","phrases":["orchid poster demo"]}}`}, false, false},
+		{gin.H{"prompt_filter_enabled": true}, true, false},
+		{gin.H{"prompt_filter_advanced_config": `{"template_block_enabled":true}`}, true, true},
+		{gin.H{"prompt_filter_enabled": false}, false, true},
+		{gin.H{"prompt_filter_enabled": true}, true, true},
+		{gin.H{"prompt_filter_advanced_config": `{"template_block_enabled":false}`}, true, false},
+	} {
+		body, _ := json.Marshal(tc.patch)
+		req := httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
+		req.Header.Set("X-Admin-Key", "fixture-admin")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("saving local switches depended on legacy origin: status=%d", w.Code)
+		}
+		assertLocalTemplateStatus(t, r, tc.master && tc.template)
+		saved, err := db.GetSystemSettings(t.Context())
+		if err != nil || !strings.Contains(saved.PromptFilterAdvancedConfig, `"future":{"v":1}`) {
+			t.Fatal("lost legacy settings on save")
+		}
+		reloaded := auth.NewStore(db, mem, saved)
+		for _, s := range []*auth.Store{store, reloaded} {
+			cfg := s.GetPromptFilterConfigSnapshot()
+			sc, ac := cfg.Advanced.Sidecar, cfg.Advanced.KeywordPreblock
+			if cfg.Enabled != tc.master || cfg.Advanced.TemplateBlockEnabled != tc.template || !sc.Enabled || !sc.FailClosed || sc.BaseURL != "invalid-old-origin" || ac.Mode != "block" || len(ac.Phrases) != 1 || ac.Phrases[0] != "orchid poster demo" {
+				t.Error("runtime or reload changed explicit policy or dormant settings")
+			}
+		}
+		reloaded.Stop()
+		for _, input := range []struct {
+			text string
+			stop bool
+		}{
+			{imageTemplateFixture(), tc.master && tc.template},
+			{"orchid poster demo", tc.master},
+			{imageTemplateFixture() + "y", false},
+		} {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/admin/images/jobs", nil)
+			stop := h.inspectImageStudioPromptFilter(c, input.text, "", "image-model", 0, "", "")
+			if stop != input.stop || c.Writer.Written() != stop || (stop && w.Code != http.StatusBadRequest) || w.Header().Get("Retry-After") != "" {
+				t.Fatalf("unexpected local decision: stopped=%t status=%d", stop, w.Code)
+			}
+		}
+	}
+	if proxy.GuardV2DegradedCount() != before {
+		t.Fatal("invalid old origin produced false degradation")
 	}
 }

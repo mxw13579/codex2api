@@ -1,0 +1,24 @@
+// Virtual test file tail for 134bab9e only. No code is installed in that tree.
+func benchmarkGuardLocalModes(b *testing.B, s guardLocalSample) {
+	b.Run(fmt.Sprintf("%s/Legacy", s.name), func(b *testing.B) {
+		cfg := promptGuardTestConfig()
+		cfg.LogMatches = false
+		cfg.Advanced.TemplateBlockEnabled = false // the legacy check is a network RPC
+		cfg.Advanced.Guard.Mode = promptfilter.GuardModeEnforce
+		cfg.Advanced.Guard.Performance.ExactSegmentCacheEnabled = false
+		cfg.Advanced.Guard.Performance.AsyncShadowAuxiliaryEnabled = false
+		cfg.Advanced.Sidecar.Enabled = false
+		cfg.Review.Enabled = false
+		h := newPromptGuardTestHandler(cfg)
+		defer h.store.Stop()
+		live := h.store.GetPromptFilterConfigSnapshot()
+		if !live.Enabled || live.Mode != promptfilter.ModeBlock || live.Advanced.Guard.Mode != promptfilter.GuardModeEnforce ||
+			live.Advanced.TemplateBlockEnabled || live.Advanced.Guard.Performance.ExactSegmentCacheEnabled ||
+			live.Advanced.Sidecar.Enabled || live.Review.Enabled || !promptfilter.RequiresRequestText(live) {
+			b.Fatal("legacy local enforcement not isolated")
+		}
+		s.measure(b, h, false, 1)
+		b.ReportMetric(0, "ac-phrases")
+		b.ReportMetric(0, "digests/op")
+	})
+}

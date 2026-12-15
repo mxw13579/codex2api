@@ -57,7 +57,7 @@ func TestPromptFilterConfigFromInvalidAdvancedSettingsUsesSafeDefaultDocument(t 
 	}
 }
 
-func TestPromptFilterConfigLoadsReviewAdapterFromAdvancedSettings(t *testing.T) {
+func TestPromptFilterConfigKeepsLegacyReviewOnlyInStorage(t *testing.T) {
 	settings := &database.SystemSettings{
 		PromptFilterReviewEnabled:        true,
 		PromptFilterReviewAPIKey:         "stored-key",
@@ -75,10 +75,44 @@ func TestPromptFilterConfigLoadsReviewAdapterFromAdvancedSettings(t *testing.T) 
 			"max_text_length":12000
 		}}`,
 	}
-	cfg, _ := promptFilterConfigFromSettings(settings)
-	adapter := cfg.Review.Adapter
+	cfg, raw := promptFilterConfigFromSettings(settings)
+	if cfg.Review.Enabled || cfg.Review.APIKey != "" || cfg.Review.BaseURL == settings.PromptFilterReviewBaseURL || cfg.Review.Model == settings.PromptFilterReviewModel {
+		t.Fatal("legacy review settings reached runtime config")
+	}
+	store := &Store{}
+	cfg.Review.Enabled, cfg.Review.APIKey = true, "synthetic-only"
+	if err := store.SetPromptFilterConfigWithAdvancedRaw(cfg, raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetPromptFilterConfigSnapshot(); got.Review.Enabled || got.Review.APIKey != "" {
+		t.Fatal("legacy credentials published with raw config")
+	}
+	store.SetPromptFilterConfig(cfg)
+	if got := store.GetPromptFilterConfigSnapshot(); got.Review.Enabled || got.Review.APIKey != "" {
+		t.Fatal("legacy credentials published")
+	}
+	doc, err := promptfilter.ParseAdvancedConfigDocument(store.GetPromptFilterAdvancedConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := doc.Effective.ReviewAdapter
 	if adapter.RequestMode != promptfilter.ReviewRequestModeChatCompletions || adapter.Scope != promptfilter.ReviewScopeLocalCandidates || adapter.ConfidenceThreshold != 0.76 || adapter.MaxConcurrent != 19 || adapter.MaxTextLength != 12000 {
 		t.Fatalf("review adapter = %+v", adapter)
+	}
+}
+
+func TestPromptFilterDigestIgnoresRetiredCredentialsNotOutputVocabulary(t *testing.T) {
+	settings := &database.SystemSettings{PromptFilterEnabled: true}
+	before := promptFilterSettingsDBDigest(settings)
+	settings.PromptFilterReviewEnabled = true
+	settings.PromptFilterReviewAPIKey = "synthetic-only"
+	settings.PromptFilterReviewBaseURL = "https://review.invalid"
+	if promptFilterSettingsDBDigest(settings) != before {
+		t.Fatal("legacy review changes triggered runtime publication")
+	}
+	settings.PromptFilterSensitiveWords = "synthetic-output-token"
+	if promptFilterSettingsDBDigest(settings) == before {
+		t.Fatal("output vocabulary change did not trigger runtime publication")
 	}
 }
 

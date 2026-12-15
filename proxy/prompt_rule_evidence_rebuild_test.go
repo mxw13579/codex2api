@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/codex2api/database"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -55,11 +56,23 @@ func openPromptFingerprintGate(t *testing.T, handler *Handler) {
 	}
 }
 
-// Production layers keep tool and history layers on (shadow). Only the
-// attachment layers are off, and attachment_refs is reported as skipped on
-// every request. That must not re-extract the envelope: neither the
-// post-evaluation fingerprint cooldown check (gate open, TriggerCount 2), nor
-// the incident, nor the first-hit cooldown record, nor the replay check.
+func assertPromptEvidenceBuilds(t *testing.T, c *gin.Context, want int) {
+	t.Helper()
+	if raw, _ := c.Get(promptRuleLearningEvidenceContextKey); raw != nil {
+		t.Fatal("unexpected local evaluation snapshot")
+	}
+	if total, cached := promptRequestEnvelopeBuildCount(c), promptRequestEvidenceEnvelopeRebuildCount(c); total != want || cached != want {
+		t.Fatalf("envelope builds: total=%d evidence=%d, want %d", total, cached, want)
+	}
+}
+
+// Check the historical layer selection separately from the request path.
+func historicalEvidenceEnvelope(handler *Handler, body []byte) promptfilter.RequestEnvelope {
+	return promptfilter.BuildEnvelopeWithModelsAndConfig(body, "/v1/responses", "gpt-5.5", "gpt-5.5", promptfilter.TransportHTTP, handler.store.GetPromptFilterConfig())
+}
+
+// Opening the fingerprint gate requires one extraction, not a local score.
+// The incident and cooldown must reuse it even with historical layer settings.
 func TestPromptPolicyEvidenceProductionLayersToolTurnNeverRebuildsEnvelope(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler, _ := newPromptConversationLockTestHandler(t)
@@ -77,19 +90,10 @@ func TestPromptPolicyEvidenceProductionLayersToolTurnNeverRebuildsEnvelope(t *te
 	if code := promptLockInspect(t, handler, c, recorder, body); code != "" {
 		t.Fatalf("benign tool-result round was rejected locally: %q", code)
 	}
-	captured, ok := c.MustGet(promptRuleLearningEvidenceContextKey).(promptRuleLearningEvidence)
-	if !ok {
-		t.Fatal("local evaluation captured no learning evidence")
-	}
-	// The reported trigger: attachment_refs is skipped, the evidence layers are not.
-	if !captured.Envelope.SkippedOffOrigins.Has(promptfilter.OriginAttachmentRefs) {
-		t.Fatalf("precondition: attachment_refs not reported as skipped (set %b)", captured.Envelope.SkippedOffOrigins)
-	}
-	if promptPolicyEvidenceLayersSkipped(captured.Envelope) {
-		t.Fatalf("production layers reported a skipped evidence layer (set %b)", captured.Envelope.SkippedOffOrigins)
-	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 0 {
-		t.Fatalf("post-evaluation fingerprint cooldown check rebuilt the envelope %d times, want 0", n)
+	assertPromptEvidenceBuilds(t, c, 1)
+	historical := historicalEvidenceEnvelope(handler, body)
+	if !historical.SkippedOffOrigins.Has(promptfilter.OriginAttachmentRefs) || promptPolicyEvidenceLayersSkipped(historical) {
+		t.Fatalf("unexpected historical skipped origins: %b", historical.SkippedOffOrigins)
 	}
 
 	handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
@@ -97,25 +101,20 @@ func TestPromptPolicyEvidenceProductionLayersToolTurnNeverRebuildsEnvelope(t *te
 	if want := promptEvidenceToolTurnFingerprint("synthetic tool output gamma"); recorded != want {
 		t.Fatalf("recorded cooldown fingerprint = %q, want the tool-text fingerprint %q", recorded, want)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 0 {
-		t.Fatalf("incident and first-hit cooldown rebuilt the envelope %d times, want 0", n)
-	}
+	assertPromptEvidenceBuilds(t, c, 1)
 
 	replay, replayRecorder := promptLockSigned(t, "production-tool-turn-replay", promptLockSessionA, body)
 	if code := promptLockInspect(t, handler, replay, replayRecorder, body); code != promptFingerprintReplayReasonCode {
 		t.Fatalf("replayed tool-result round code = %q body=%s", code, replayRecorder.Body.String())
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(replay); n != 0 {
-		t.Fatalf("replay check rebuilt the envelope %d times, want 0", n)
+	assertPromptEvidenceBuilds(t, replay, 1)
+	if strings.Contains(replayRecorder.Body.String(), "synthetic tool output gamma") {
+		t.Fatal("replay response exposed tool evidence")
 	}
 }
 
-// With the balanced profile and inherited layers the tool layers resolve to
-// off, so the evaluated envelope of a pure tool-result round carries no tool
-// text. The evidence envelope is then re-extracted exactly once per request
-// and shared by the post-evaluation cooldown check, the incident and the
-// first-hit cooldown record; the next request with the same content compares
-// the same fingerprint and is cooled.
+// Historical off layers must not suppress tool evidence. A degradation after
+// the cooldown check changes the incident state, not the cached fingerprint.
 func TestPromptPolicyEvidenceOffToolLayersRebuildOncePerRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler, db := newPromptConversationLockTestHandler(t)
@@ -129,13 +128,11 @@ func TestPromptPolicyEvidenceOffToolLayersRebuildOncePerRequest(t *testing.T) {
 	if code := promptLockInspect(t, handler, c, recorder, body); code != "" {
 		t.Fatalf("benign tool-result round was rejected locally: %q", code)
 	}
-	captured, _ := c.MustGet(promptRuleLearningEvidenceContextKey).(promptRuleLearningEvidence)
-	if !promptPolicyEvidenceLayersSkipped(captured.Envelope) || promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
-		t.Fatalf("precondition: off tool layers were extracted (set %b, segments %+v)", captured.Envelope.SkippedOffOrigins, captured.Envelope.Segments)
+	assertPromptEvidenceBuilds(t, c, 1)
+	if historical := historicalEvidenceEnvelope(handler, body); !promptPolicyEvidenceLayersSkipped(historical) || promptPolicyEnvelopeHasAuxiliaryText(historical) {
+		t.Fatal("precondition: historical tool layers were not off")
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
-		t.Fatalf("post-evaluation fingerprint cooldown check rebuilt the envelope %d times, want 1", n)
-	}
+	RecordGuardV2Degraded(c)
 	incidentID, accepted := handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
 	if !accepted || incidentID == "" {
 		t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)
@@ -144,13 +141,14 @@ func TestPromptPolicyEvidenceOffToolLayersRebuildOncePerRequest(t *testing.T) {
 	if recorded != want {
 		t.Fatalf("recorded cooldown fingerprint = %q, want the tool-text fingerprint %q", recorded, want)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
-		t.Fatalf("request rebuilt the envelope %d times across check, incident and cooldown record, want 1", n)
-	}
+	assertPromptEvidenceBuilds(t, c, 1)
 	waitPromptFilterAuditIdle(t, db)
 	incident, err := db.GetPromptPolicyIncident(context.Background(), incidentID)
 	if err != nil {
 		t.Fatalf("GetPromptPolicyIncident: %v", err)
+	}
+	if incident.LocalEvaluationState != database.PromptPolicyEvaluationUnavailable || incident.LocalReasonCode != guardV2DegradedReasonCode || incident.LocalComparison != database.PromptPolicyComparisonNotComparable || incident.LocalScore != nil || incident.LocalAction != "" {
+		t.Fatal("degraded incident was not recorded as unavailable and non-comparable")
 	}
 	if incident.PromptFingerprint != recorded {
 		t.Fatalf("incident fingerprint = %q, cooldown fingerprint = %q", incident.PromptFingerprint, recorded)
@@ -163,9 +161,7 @@ func TestPromptPolicyEvidenceOffToolLayersRebuildOncePerRequest(t *testing.T) {
 	if compared := handler.promptConversationCooldownFingerprint(replay, body, "/v1/responses", "gpt-5.5"); compared != recorded {
 		t.Fatalf("pre-forwarding fingerprint = %q, recorded = %q", compared, recorded)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(replay); n != 1 {
-		t.Fatalf("replay request rebuilt the envelope %d times, want 1", n)
-	}
+	assertPromptEvidenceBuilds(t, replay, 1)
 	free, freeRecorder := promptLockSigned(t, "off-tool-turn-other", promptLockSessionA, other)
 	if code := promptLockInspect(t, handler, free, freeRecorder, other); code != "" {
 		t.Fatalf("different tool-result round code = %q", code)
@@ -197,6 +193,7 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 		resetPromptPolicyRequestCorrelationID(c)
 		c.Set("raw_body", body)
 		blocked, _ := handler.inspectPromptFilterOpenAIForWebSocket(c, nil, body, "/v1/responses", "gpt-5.5", eventID)
+		assertPromptEvidenceBuilds(t, c, 0)
 		return blocked
 	}
 
@@ -207,9 +204,7 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	if got, want := handler.promptConversationCooldownFingerprint(c, nil, "/v1/responses", "gpt-5.5"), promptEvidenceToolTurnFingerprint("synthetic websocket tool output alpha"); got != want {
 		t.Fatalf("first frame fingerprint = %q, want %q", got, want)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
-		t.Fatalf("first frame rebuilt the envelope %d times, want 1", n)
-	}
+	assertPromptEvidenceBuilds(t, c, 1)
 
 	if frame(second, "ws-evidence-2") {
 		t.Fatal("a different tool-result frame was rejected with the previous frame's fingerprint")
@@ -217,24 +212,18 @@ func TestPromptPolicyEvidenceRebuildIsFrameLocalOnWebSocket(t *testing.T) {
 	if got, want := handler.promptConversationCooldownFingerprint(c, nil, "/v1/responses", "gpt-5.5"), promptEvidenceToolTurnFingerprint("synthetic websocket tool output beta"); got != want {
 		t.Fatalf("second frame fingerprint = %q, want its own tool-text fingerprint %q", got, want)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
-		t.Fatalf("second frame rebuilt the envelope %d times, want 1", n)
-	}
+	assertPromptEvidenceBuilds(t, c, 1)
 	if frame(first, "ws-evidence-3") {
 		t.Fatal("replaying the rejected tool-result frame was cooled by content on an unsigned connection")
 	}
 }
 
-// With the tool layers off (balanced + inherit) a turn that carries both a
-// current-user prompt and tool content is fingerprinted from the prompt alone,
-// as in d482b408, so the post-evaluation cooldown check keeps the evaluated
-// envelope. Only the rare upstream-CYB path re-extracts, once, so the learning
-// context of the incident keeps the skipped tool content.
+// With the gate closed, only a real upstream rejection needs evidence.
+// Tool context is retained, but the direct prompt determines the fingerprint.
 func TestUpstreamCyberPolicyLearningContextKeepsOffToolLayersWithPrompt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler, db := newPromptConversationLockTestHandler(t)
 	setPromptLockConfig(handler, func(cfg *promptfilter.Config) { cfg.Advanced.Enforcement.ConversationLockTriggerCount = 2 })
-	openPromptFingerprintGate(t, handler)
 	const prompt = "Please summarize the synthetic notes in two sentences."
 	const toolOutput = "synthetic tool output zeta"
 	body, err := json.Marshal(map[string]any{
@@ -253,12 +242,9 @@ func TestUpstreamCyberPolicyLearningContextKeepsOffToolLayersWithPrompt(t *testi
 	if code := promptLockInspect(t, handler, c, recorder, body); code != "" {
 		t.Fatalf("benign prompt with tool content was rejected locally: %q", code)
 	}
-	captured, _ := c.MustGet(promptRuleLearningEvidenceContextKey).(promptRuleLearningEvidence)
-	if !promptPolicyEvidenceLayersSkipped(captured.Envelope) || promptPolicyEnvelopeHasAuxiliaryText(captured.Envelope) {
-		t.Fatalf("precondition: off tool layers were extracted (set %b, segments %+v)", captured.Envelope.SkippedOffOrigins, captured.Envelope.Segments)
-	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 0 {
-		t.Fatalf("post-evaluation cooldown check rebuilt the envelope %d times for a turn with a prompt, want 0", n)
+	assertPromptEvidenceBuilds(t, c, 0)
+	if historical := historicalEvidenceEnvelope(handler, body); !promptPolicyEvidenceLayersSkipped(historical) || promptPolicyEnvelopeHasAuxiliaryText(historical) {
+		t.Fatal("precondition: historical tool layers were not off")
 	}
 
 	incidentID, accepted := handler.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
@@ -269,13 +255,22 @@ func TestUpstreamCyberPolicyLearningContextKeepsOffToolLayersWithPrompt(t *testi
 	if recorded := handler.promptConversationCooldownFingerprint(c, body, "/v1/responses", "gpt-5.5"); recorded != want {
 		t.Fatalf("cooldown fingerprint = %q, want the d482b408 prompt fingerprint %q", recorded, want)
 	}
-	if n := promptRequestEvidenceEnvelopeRebuildCount(c); n != 1 {
-		t.Fatalf("upstream-CYB path rebuilt the envelope %d times, want 1", n)
+	assertPromptEvidenceBuilds(t, c, 1)
+	replay, replayRecorder := promptLockSigned(t, "prompt-with-off-tools-replay", promptLockSessionA, body)
+	if code := promptLockInspect(t, handler, replay, replayRecorder, body); code != promptFingerprintReplayReasonCode {
+		t.Fatalf("mixed turn replay code = %q", code)
 	}
+	if strings.Contains(replayRecorder.Body.String(), prompt) || strings.Contains(replayRecorder.Body.String(), toolOutput) {
+		t.Fatal("mixed turn replay response exposed evidence")
+	}
+	assertPromptEvidenceBuilds(t, replay, 1)
 	waitPromptFilterAuditIdle(t, db)
 	incident, err := db.GetPromptPolicyIncident(context.Background(), incidentID)
 	if err != nil {
 		t.Fatalf("GetPromptPolicyIncident: %v", err)
+	}
+	if incident.LocalEvaluationState != database.PromptPolicyEvaluationNotRun || incident.LocalComparison != database.PromptPolicyComparisonNotComparable || incident.LocalScore != nil || incident.LocalAction != "" {
+		t.Fatal("unevaluated incident was not recorded as not-run and non-comparable")
 	}
 	if !incident.PromptAvailable || incident.PromptFingerprint != want {
 		t.Fatalf("incident available=%t fingerprint=%q, want available with %q", incident.PromptAvailable, incident.PromptFingerprint, want)

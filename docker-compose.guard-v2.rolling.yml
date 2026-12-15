@@ -1,0 +1,23 @@
+# Sidecar only. Use --env-file /dev/null and a distinct, stable -p per slot
+# (e.g. guard-v2-blue / guard-v2-green) to keep profile volumes separate.
+# Start the gateway first with V2 control, http://127.0.0.1:18081 and the same
+# internal token. Use its full container ID, not a name. Recreate the Sidecar
+# with the new ID whenever the gateway is replaced; Compose does not track it.
+# In the shared namespace, the Sidecar serves templates and V2 on loopback only.
+services:
+  guard-sidecar:
+    image: codex2api-guard-v2-sidecar:${BUILD_VERSION:?Set the locally built fixed release tag}
+    pull_policy: never
+    network_mode: "container:${GUARD_V2_GATEWAY_CONTAINER_ID:?Set the full running gateway container ID for this slot}"
+    environment:
+      GUARD_RUNTIME_MODE: v2
+      GUARD_TEMPLATE_ONLY: "false"
+      PROMPT_FILTER_SIDECAR_API_KEY: "${PROMPT_FILTER_SIDECAR_API_KEY:?Set an internal gateway-to-sidecar token}"
+      GUARD_V2_PROFILE_DB: /var/lib/guard-v2/profile.sqlite3
+      GUARD_V2_EXTERNAL_ENABLED: "false"
+    volumes:
+      - guard-v2-data:/var/lib/guard-v2
+    restart: unless-stopped
+
+volumes:
+  guard-v2-data:

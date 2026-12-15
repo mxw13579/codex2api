@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -113,57 +114,66 @@ func TestPromptPolicyAuditHealthAPI(t *testing.T) {
 		t.Fatalf("database.New: %v", err)
 	}
 	defer db.Close()
-	store := auth.NewStore(db, nil, &database.SystemSettings{})
+	const legacyKey = "health-test-key"
+	settings := &database.SystemSettings{PromptFilterReviewEnabled: true, PromptFilterReviewAPIKey: legacyKey}
+	if err := db.UpdateSystemSettings(t.Context(), settings); err != nil {
+		t.Fatalf("seed legacy settings: %v", err)
+	}
+	store := auth.NewStore(db, nil, settings)
 	t.Cleanup(store.Stop)
 	cfg := promptfilter.DefaultConfig()
 	cfg.Enabled = true
-	cfg.Review.Enabled = true
-	cfg.Review.APIKey = "health-test-key"
-	cfg.Advanced.Enforcement.ConversationLockEnabled = true
-	store.SetPromptFilterConfig(cfg)
 	h := &Handler{db: db, store: store}
 	router := gin.New()
 	router.GET("/api/admin/prompt-policy/incidents/health", h.GetPromptPolicyAuditHealth)
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/incidents/health", nil))
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("health status=%d body=%s", recorder.Code, recorder.Body.String())
+	requestHealth := func(wantStatus int) map[string]any {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/incidents/health", nil))
+		if bytes.Contains(recorder.Body.Bytes(), []byte(legacyKey)) {
+			t.Fatal("health exposed legacy review credential")
+		}
+		if recorder.Code != wantStatus {
+			t.Fatalf("health status=%d, want %d", recorder.Code, wantStatus)
+		}
+		var response map[string]any
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || response == nil {
+			t.Fatalf("invalid health response: %v", err)
+		}
+		for _, field := range []string{"review_pool", "review_enabled", "review_fail_closed", "review_api_key", "api_key"} {
+			if _, exists := response[field]; exists {
+				t.Fatalf("health exposed retired field %q", field)
+			}
+		}
+		return response
 	}
-	var response struct {
-		StorageReady  bool   `json:"storage_ready"`
-		Status        string `json:"status"`
-		IncidentCount int    `json:"incident_count"`
-		ReviewPool    struct {
-			Configured int `json:"configured"`
-			Available  int `json:"available"`
-		} `json:"review_pool"`
-		Queue struct {
-			DroppedHigh uint64 `json:"dropped_high"`
-			Failed      uint64 `json:"failed"`
-		} `json:"queue"`
+	checkHealthy := func(lock bool) {
+		t.Helper()
+		cfg.Advanced.Enforcement.ConversationLockEnabled = lock
+		store.SetPromptFilterConfig(cfg)
+		response := requestHealth(http.StatusOK)
+		if response["ok"] != true || response["storage_ready"] != true || response["status"] != "healthy" || response["incident_count"] != float64(0) || response["prompt_filter_enabled"] != true || response["conversation_lock_enabled"] != lock {
+			t.Fatalf("unexpected audit health: %v", response)
+		}
+		queue, _ := response["queue"].(map[string]any)
+		for _, field := range []string{"enqueued", "completed", "dropped_high", "dropped_low", "failed", "pending_high", "pending_low", "retained_bytes"} {
+			if queue[field] != float64(0) {
+				t.Fatalf("expected zero queue counter %q, got %v", field, queue[field])
+			}
+		}
 	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || !response.StorageReady || response.Status != "healthy" || response.IncidentCount != 0 || response.ReviewPool.Configured != 1 || response.ReviewPool.Available != 1 || response.Queue.DroppedHigh != 0 || response.Queue.Failed != 0 {
-		t.Fatalf("health response=%s err=%v", recorder.Body.String(), err)
-	}
+	checkHealthy(true)
+	checkHealthy(false)
 
-	// 管理员主动关闭审查/会话锁属于配置选择,不应报 degraded。
-	cfg.Review.Enabled = false
-	cfg.Advanced.Enforcement.ConversationLockEnabled = false
-	store.SetPromptFilterConfig(cfg)
-	recorder = httptest.NewRecorder()
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/incidents/health", nil))
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || response.Status != "healthy" {
-		t.Fatalf("disabled-feature health response=%s err=%v", recorder.Body.String(), err)
+	// 旧配置仅供版本回退，旧 Key 池为空不影响审计健康。
+	if err := db.UpdateSystemSettings(t.Context(), &database.SystemSettings{PromptFilterReviewEnabled: true}); err != nil {
+		t.Fatalf("seed empty legacy pool: %v", err)
 	}
+	checkHealthy(false)
 
-	// 审查启用但 key 池为空才是真实故障。
-	cfg.Review.Enabled = true
-	cfg.Review.APIKey = ""
-	store.SetPromptFilterConfig(cfg)
-	recorder = httptest.NewRecorder()
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/incidents/health", nil))
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || response.Status != "degraded" {
-		t.Fatalf("empty-pool health response=%s err=%v", recorder.Body.String(), err)
+	h.db = nil
+	if response := requestHealth(http.StatusServiceUnavailable); response["ok"] == true || response["status"] == "healthy" || response["storage_ready"] == true {
+		t.Fatal("missing audit storage reported healthy")
 	}
 }
 

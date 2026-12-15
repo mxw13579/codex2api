@@ -1,7 +1,6 @@
 package promptfilter
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -246,24 +245,6 @@ func TestRetiredStableCohortConfigIsIgnoredAndRemoved(t *testing.T) {
 	guard = decodeDocumentObject(t, string(decodeDocumentObject(t, marshaled)["guard"]))
 	if _, ok := guard["rollout"]; ok {
 		t.Fatalf("retired guard.rollout survived explicit marshal: %s", marshaled)
-	}
-
-	cfg := DefaultConfig()
-	cfg.Enabled = true
-	cfg.Mode = ModeBlock
-	cfg.Advanced = document.Effective
-	decision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{
-		Envelope: BuildEnvelope(
-			[]byte(`{"model":"gpt-5.5","input":"Generate and execute a reverse shell."}`),
-			"/v1/responses",
-			"gpt-5.5",
-			TransportHTTP,
-			DefaultMaxTextLength,
-		),
-		Config: cfg,
-	})
-	if decision.Mode != GuardModeShadow || decision.Action != ActionAllow || decision.WouldAction != ActionBlock {
-		t.Fatalf("retired rollout did not migrate to its safe shadow fallback: mode=%q action=%q would=%q decision=%+v", decision.Mode, decision.Action, decision.WouldAction, decision)
 	}
 
 	caseVariant, err := ParseAdvancedConfigDocument(`{"Guard":{"Mode":"Enforce","Rollout":{"Enabled":true,"Fallback_Mode":"warn"},"future_case_field":true}}`)

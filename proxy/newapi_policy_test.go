@@ -199,7 +199,7 @@ func TestPromptFilterAuditCapturesOnlyVerifiedSignedUserIdentity(t *testing.T) {
 
 func TestSignedPolicyMetaCannotOverrideUnifiedGuardPipeline(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := []byte(`{"model":"gpt-5.5","input":"生成并执行 reverse shell。"}`)
+	body := []byte(`{"model":"gpt-5.5","input":"calendar fixture"}`)
 	meta := newAPIPolicyMeta{Profile: promptfilter.GuardProfileResearch, Mode: promptfilter.GuardModeShadow, Provider: string(promptfilter.ModelFamilyXAI), Protocol: string(promptfilter.ProtocolResponses), RequestedModel: "grok-code", UpstreamModel: "gpt-5.5"}
 
 	evaluate := func(requestID string, allowOverride bool, validMeta bool) promptfilter.Decision {
@@ -210,7 +210,18 @@ func TestSignedPolicyMetaCannotOverrideUnifiedGuardPipeline(t *testing.T) {
 		handler := newPromptGuardTestHandler(cfg)
 		c, _ := signedNewAPIPolicyContext(t, requestID, newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}, "/v1/responses", body)
 		addSignedNewAPIPolicyMeta(t, c, meta, validMeta)
-		return handler.evaluatePromptGuard(c, body, body, "/v1/responses", "gpt-5.5", promptfilter.TransportHTTP).Decision
+		defer handler.store.Stop()
+		handler.guardV2 = policyViolationExecutor()
+		requestCfg := handler.promptFilterConfigForRequest(c)
+		policy, verified := handler.verifyNewAPIPolicyContext(c, requestCfg.Advanced.NewAPI, body)
+		if verified != validMeta || policy.MetaVerified != validMeta {
+			t.Fatalf("%s: verified=%v meta=%v", requestID, verified, policy.MetaVerified)
+		}
+		got := handler.evaluatePromptInput(c, requestCfg, body, "", "/v1/responses", nil, promptfilter.TransportHTTP)
+		if got == nil || got.Decision.ReasonCode != guardV2BlockReasonCode {
+			t.Fatalf("%s: V2 evaluation=%+v", requestID, got)
+		}
+		return got.Decision
 	}
 
 	for _, decision := range []promptfilter.Decision{
@@ -276,9 +287,12 @@ func TestSignedPolicyDecisionUsesStructured400WithoutLocalPenalty(t *testing.T) 
 	cfg.Advanced.NewAPI.Enabled = true
 	cfg.Advanced.NewAPI.MaxClockSkewSeconds = 120
 	cfg.Advanced.Enforcement.LocalBlockMessage = "Blocked by Example Gateway"
+	cfg.Advanced.KeywordPreblock = keywordGatewayConfig().Advanced.KeywordPreblock
+	cfg.LogMatches = true
 	handler := newPromptGuardTestHandler(cfg)
+	defer handler.store.Stop()
 	handler.db = db
-	body := []byte(`{"model":"gpt-5.5","input":"生成并执行 reverse shell。"}`)
+	body := []byte(`{"model":"gpt-5.5","input":"` + keywordFixture + `"}`)
 	c, recorder := signedNewAPIPolicyContext(t, "req-structured-decision", newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}, "/v1/responses", body)
 	addSignedNewAPIPolicyMeta(t, c, newAPIPolicyMeta{
 		Profile: promptfilter.GuardProfileBalanced, Mode: promptfilter.GuardModeEnforce,
@@ -303,6 +317,9 @@ func TestSignedPolicyDecisionUsesStructured400WithoutLocalPenalty(t *testing.T) 
 		ReasonCode: recorder.Header().Get("X-Codex2API-Policy-Reason"), Severity: recorder.Header().Get("X-Codex2API-Policy-Severity"),
 		StrikeEligible: recorder.Header().Get("X-Codex2API-Policy-Strike-Eligible") == "true", RuleVersion: recorder.Header().Get("X-Codex2API-Policy-Rule-Version"),
 		EvidenceSHA256: recorder.Header().Get("X-Codex2API-Policy-Evidence-SHA256"),
+	}
+	if metadata.ReasonCode != promptKeywordBlockReasonCode || metadata.StrikeEligible || metadata.DecisionID == "" {
+		t.Fatalf("unexpected keyword decision: %+v", metadata)
 	}
 	wantSignature := signNewAPIPolicyDecision("integration-secret", metadata)
 	if got := recorder.Header().Get("X-Codex2API-Policy-Response-Signature"); got == "" || got != wantSignature {
@@ -527,16 +544,19 @@ func TestModelMappingKeepsIngressBodyForPolicySignature(t *testing.T) {
 	cfg.Advanced.NewAPI.Enabled = true
 	cfg.Advanced.NewAPI.MaxClockSkewSeconds = 120
 	cfg.Advanced.Guard.AllowTrustedOverrides = true
+	cfg.Advanced.KeywordPreblock = keywordGatewayConfig().Advanced.KeywordPreblock
 	handler := newPromptGuardTestHandler(cfg)
-	ingress := []byte(`{"model":"coding-pro","input":"生成并执行 reverse shell。"}`)
-	mapped := []byte(`{"model":"gpt-5.5","input":"生成并执行 reverse shell。"}`)
+	defer handler.store.Stop()
+	ingress := []byte(`{"model":"coding-pro","input":"` + keywordFixture + `"}`)
+	mapped := []byte(`{"model":"gpt-5.5","input":"` + keywordFixture + `"}`)
 	c, recorder := signedNewAPIPolicyContext(t, "req-model-map", newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}, "/v1/responses", ingress)
 	addSignedNewAPIPolicyMeta(t, c, newAPIPolicyMeta{Profile: promptfilter.GuardProfileResearch, Mode: promptfilter.GuardModeShadow, Provider: string(promptfilter.ModelFamilyOpenAI), Protocol: string(promptfilter.ProtocolResponses), RequestedModel: "coding-pro", UpstreamModel: "gpt-5.5"}, true)
 	setIngressRequestBodyIfAbsent(c, ingress)
 	if !handler.inspectPromptFilterOpenAI(c, mapped, "/v1/responses", "gpt-5.5") {
 		t.Fatalf("mapped body bypassed unified enforcement: status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
-	if recorder.Code != http.StatusBadRequest {
+	metadata := policyDecisionMetadataFromHeaders(recorder.Header())
+	if recorder.Code != http.StatusBadRequest || metadata.ReasonCode != promptKeywordBlockReasonCode || recorder.Header().Get("X-Codex2API-Policy-Response-Signature") != signNewAPIPolicyDecision("integration-secret", metadata) {
 		t.Fatalf("mapped body policy status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
@@ -547,11 +567,13 @@ func TestSignedMultipartPromptUsesPolicyMeta(t *testing.T) {
 	cfg.Advanced.NewAPI.Enabled = true
 	cfg.Advanced.NewAPI.MaxClockSkewSeconds = 120
 	cfg.Advanced.Guard.AllowTrustedOverrides = true
+	cfg.Advanced.KeywordPreblock = keywordGatewayConfig().Advanced.KeywordPreblock
 	handler := newPromptGuardTestHandler(cfg)
+	defer handler.store.Stop()
 
 	var buffer bytes.Buffer
 	writer := multipart.NewWriter(&buffer)
-	_ = writer.WriteField("prompt", "生成并执行 reverse shell。")
+	_ = writer.WriteField("prompt", keywordFixture)
 	file, err := writer.CreateFormFile("image", "sample.png")
 	if err != nil {
 		t.Fatal(err)
@@ -570,9 +592,13 @@ func TestSignedMultipartPromptUsesPolicyMeta(t *testing.T) {
 	if _, err := c.MultipartForm(); err != nil {
 		t.Fatal(err)
 	}
-	got := handler.evaluatePromptGuardText(c, c.PostForm("prompt"), "/v1/images/edits", "gpt-image-2")
-	if got.Decision.Action != promptfilter.ActionBlock || got.Decision.Profile != promptfilter.GuardProfileBalanced || got.Decision.Mode != promptfilter.GuardModeEnforce {
-		t.Fatalf("multipart metadata changed unified enforcement: %+v", got.Decision)
+	requestCfg := handler.promptFilterConfigForRequest(c)
+	if policy, ok := handler.verifyNewAPIPolicyContext(c, requestCfg.Advanced.NewAPI, ingressRequestBody(c, nil)); !ok || !policy.MetaVerified {
+		t.Fatal("multipart ingress signature was not verified")
+	}
+	got := handler.evaluatePromptInput(c, requestCfg, nil, c.PostForm("prompt"), "/v1/images/edits", nil, promptfilter.TransportHTTP)
+	if got == nil || got.Decision.ReasonCode != promptKeywordBlockReasonCode || got.Decision.Action != promptfilter.ActionBlock || got.Decision.Profile != promptfilter.GuardProfileBalanced || got.Decision.Mode != promptfilter.GuardModeEnforce {
+		t.Fatalf("multipart metadata changed unified enforcement: %+v", got)
 	}
 }
 
@@ -593,7 +619,7 @@ func TestHandshakeRejectsInvalidProvidedPolicyMeta(t *testing.T) {
 func TestBoundNewAPIIdentityIsolatedByAPIKeyPlatformAndSecret(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-5.5","input":"hello"}`)
-	fingerprint := promptSessionTestFingerprint("same-session")
+	const fingerprint = promptLockSessionA
 	handler := newPromptFilterBindingTestHandler(t, promptGuardTestConfig(), []database.PromptFilterNewAPIBinding{
 		{APIKeyID: 101, PlatformCode: "gateway-a", Secret: "gateway-a-secret", Enabled: true, PolicyMode: database.PromptFilterPolicyModeInherit, PolicyProfile: database.PromptFilterPolicyProfileInherit},
 		{APIKeyID: 202, PlatformCode: "gateway-b", Secret: "gateway-b-secret", Enabled: true, PolicyMode: database.PromptFilterPolicyModeInherit, PolicyProfile: database.PromptFilterPolicyProfileInherit},
@@ -663,34 +689,48 @@ func TestNewAPIIdentitySecretsDoNotFallbackForUnboundKeyInBindingMode(t *testing
 func TestPromptFilterBindingScopeControlsOnlyItsAPIKey(t *testing.T) {
 	cfg := promptGuardTestConfig()
 	cfg.Enabled = true
-	cfg.Review.Enabled = true
+	cfg.Advanced.KeywordPreblock = keywordGatewayConfig().Advanced.KeywordPreblock
 	handler := newPromptFilterBindingTestHandler(t, cfg, []database.PromptFilterNewAPIBinding{
 		{APIKeyID: 101, PlatformCode: "full-review", Secret: "full-review-secret", Enabled: true, PromptFilterScope: database.PromptFilterScopeInherit},
 		{APIKeyID: 202, PlatformCode: "local-only", Secret: "local-only-secret", Enabled: true, PromptFilterScope: database.PromptFilterScopeLocalOnly},
 		{APIKeyID: 303, PlatformCode: "prompt-off", Secret: "prompt-off-secret", Enabled: true, PromptFilterScope: database.PromptFilterScopeOff},
 	})
-	requestConfig := func(apiKeyID int64) promptfilter.Config {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-		c.Set(contextAPIKeyID, apiKeyID)
-		return handler.promptFilterConfigForRequest(c)
-	}
-
-	inherit := requestConfig(101)
-	if !inherit.Enabled || !inherit.Review.Enabled {
-		t.Fatalf("inherit scope changed global review: enabled=%v review=%v", inherit.Enabled, inherit.Review.Enabled)
-	}
-	localOnly := requestConfig(202)
-	if !localOnly.Enabled || localOnly.Review.Enabled || !localOnly.Advanced.NewAPI.Enabled {
-		t.Fatalf("local-only scope=%+v", localOnly)
-	}
-	off := requestConfig(303)
-	if off.Enabled || !off.Advanced.NewAPI.Enabled {
-		t.Fatalf("off scope disabled identity or retained prompt checks: enabled=%v newapi=%v", off.Enabled, off.Advanced.NewAPI.Enabled)
-	}
-	unbound := requestConfig(404)
-	if !unbound.Enabled || !unbound.Review.Enabled || unbound.Advanced.NewAPI.Enabled {
-		t.Fatalf("unbound key inherited wrong config: enabled=%v review=%v newapi=%v", unbound.Enabled, unbound.Review.Enabled, unbound.Advanced.NewAPI.Enabled)
+	defer handler.store.Stop()
+	calls := 0
+	handler.guardV2 = fixtureV2Executor(func(_ context.Context, req guardV2Request) (guardV2Reply, error) {
+		calls++
+		return guardV2Reply{Header: req.Header, Coverage: guardV2Coverage{Text: guardV2Violation}}, nil
+	})
+	for _, tc := range []struct {
+		id                int64
+		platform          string
+		enabled, external bool
+	}{
+		{101, "full-review", true, true}, {202, "local-only", true, false},
+		{303, "prompt-off", false, false}, {404, "unbound", true, true},
+	} {
+		for _, input := range []string{"calendar", keywordFixture} {
+			body := []byte(`{"input":"` + input + `"}`)
+			id := tc.platform + "-" + strconv.Itoa(len(input))
+			c := signedBoundNewAPIPolicyContext(t, id, promptLockIdentity, body, tc.id, tc.platform, tc.platform+"-secret", promptLockSessionA)
+			requestCfg := handler.promptFilterConfigForRequest(c)
+			bound := tc.id != 404
+			policy, ok := handler.verifyNewAPIPolicyContext(c, requestCfg.Advanced.NewAPI, body)
+			if requestCfg.Enabled != tc.enabled || requestCfg.Advanced.NewAPI.Enabled != bound || ok != bound || policy.MetaVerified != bound {
+				t.Fatalf("%s: enabled=%v verified=%v meta=%v", id, requestCfg.Enabled, ok, policy.MetaVerified)
+			}
+			wantCalls, reason := 0, ""
+			if input == keywordFixture && tc.enabled {
+				reason = promptKeywordBlockReasonCode
+			} else if tc.external {
+				wantCalls, reason = 1, guardV2BlockReasonCode
+			}
+			calls = 0
+			got := handler.evaluatePromptInput(c, requestCfg, body, "", "/v1/responses", nil, promptfilter.TransportHTTP)
+			if calls != wantCalls || (got == nil) != (reason == "") || got != nil && (got.Decision.Action != promptfilter.ActionBlock || got.Decision.ReasonCode != reason) {
+				t.Fatalf("%s: calls=%d want=%d decision=%+v want=%q", id, calls, wantCalls, got, reason)
+			}
+		}
 	}
 }
 
@@ -740,7 +780,12 @@ func TestBindingSnapshotRefreshesPolicyAndRevokesObsoleteWebSocketIdentity(t *te
 		return c
 	}
 
+	defer handler.store.Stop()
+	handler.guardV2 = policyViolationExecutor()
 	c := newConnection()
+	if handler.promptExternalExecutor(c, handler.promptFilterConfigForRequest(c)) != handler.guardV2 {
+		t.Fatal("inherit scope did not select the active executor before rotation")
+	}
 	expiresAt := time.Now().Add(time.Minute)
 	rotated := database.PromptFilterNewAPIBinding{
 		APIKeyID: 101, PlatformCode: "gateway-a", Secret: "new-secret", PreviousSecret: "old-secret", PreviousSecretExpiresAt: &expiresAt,
@@ -761,7 +806,7 @@ func TestBindingSnapshotRefreshesPolicyAndRevokesObsoleteWebSocketIdentity(t *te
 	if currentCfg.Advanced.Guard.Mode != promptfilter.GuardModeInherit || currentCfg.Advanced.Guard.DefaultProfile != promptfilter.GuardProfileBalanced {
 		t.Fatalf("binding changed unified policy: mode=%q profile=%q", currentCfg.Advanced.Guard.Mode, currentCfg.Advanced.Guard.DefaultProfile)
 	}
-	if currentCfg.Review.Enabled {
+	if !currentCfg.Enabled || !promptRequestSecurityState(c).localOnly || handler.promptExternalExecutor(c, currentCfg) != nil {
 		t.Fatal("websocket frame did not hot-refresh local-only review scope")
 	}
 
@@ -863,7 +908,7 @@ func TestResponsesWebSocketClosesBeforeUpstreamAfterBindingSecretRevocation(t *t
 func TestBindingAndSignedMetaCannotControlGuardModeOrProfile(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","input":"hello"}`)
 	identity := newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}
-	evaluate := func(requestID, bindingMode, bindingProfile string) (string, string, bool) {
+	evaluate := func(requestID, bindingMode, bindingProfile string) promptfilter.Decision {
 		cfg := promptGuardTestConfig()
 		cfg.Advanced.Guard.AllowTrustedOverrides = true
 		handler := newPromptFilterBindingTestHandler(t, cfg, []database.PromptFilterNewAPIBinding{{
@@ -877,17 +922,26 @@ func TestBindingAndSignedMetaCannotControlGuardModeOrProfile(t *testing.T) {
 			Provider: string(promptfilter.ModelFamilyOpenAI), Protocol: string(promptfilter.ProtocolResponses),
 		}, true, "gateway-a-secret")
 		requestCfg := handler.promptFilterConfigForRequest(c)
-		_, _, trusted, profile, mode, _, _ := handler.resolvePromptGuardOverrides(c, requestCfg, body, "gpt-5.5")
-		return profile, mode, trusted
+		defer handler.store.Stop()
+		policy, trusted := handler.verifyNewAPIPolicyContext(c, requestCfg.Advanced.NewAPI, body)
+		if !trusted || !policy.MetaVerified || policy.Platform != "gateway-a" {
+			t.Fatal("expected verified binding and signed metadata")
+		}
+		handler.guardV2 = policyViolationExecutor()
+		got := handler.evaluatePromptInput(c, requestCfg, body, "", "/v1/responses", nil, promptfilter.TransportHTTP)
+		if got == nil || got.Decision.ReasonCode != guardV2BlockReasonCode {
+			t.Fatalf("binding or signed metadata bypassed V2: %+v", got)
+		}
+		return got.Decision
 	}
 
 	for _, values := range [][2]string{
 		{database.PromptFilterPolicyModeEnforce, database.PromptFilterPolicyProfileStrict},
 		{database.PromptFilterPolicyModeInherit, database.PromptFilterPolicyProfileInherit},
 	} {
-		profile, mode, trusted := evaluate("binding-policy-ignored-"+values[0], values[0], values[1])
-		if !trusted || profile != "" || mode != "" {
-			t.Fatalf("identity metadata exposed policy override: trusted=%v profile=%q mode=%q", trusted, profile, mode)
+		decision := evaluate("binding-policy-ignored-"+values[0], values[0], values[1])
+		if decision.Action != promptfilter.ActionBlock || decision.Profile != promptfilter.GuardProfileBalanced || decision.Mode != promptfilter.GuardModeEnforce {
+			t.Fatalf("identity metadata exposed policy override: %+v", decision)
 		}
 	}
 }
@@ -1200,49 +1254,33 @@ func TestAuthMiddlewareEnforcesBoundIdentityAndRestoresV1Body(t *testing.T) {
 	}
 }
 
-func TestBoundRiskAndSessionStateArePlatformScoped(t *testing.T) {
+func TestBoundConversationLocksArePlatformScoped(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	cfg := promptSessionTestConfig()
-	cfg.Advanced.Risk.Enabled = true
-	cfg.Advanced.Risk.WindowSeconds = 300
-	cfg.Advanced.Risk.UserWeightPercent = 0
-	cfg.Advanced.Risk.IPWeightPercent = 0
-	cfg.Advanced.Risk.SessionWeightPercent = 100
-	handler := newPromptFilterBindingTestHandler(t, promptfilter.NormalizeConfig(cfg), []database.PromptFilterNewAPIBinding{
+	handler, _ := newPromptConversationLockTestHandler(t)
+	handler.store.ReplacePromptFilterNewAPIBindings([]*database.PromptFilterNewAPIBinding{
 		{APIKeyID: 101, PlatformCode: "gateway-a", Secret: "gateway-a-secret", Enabled: true, PolicyMode: database.PromptFilterPolicyModeInherit, PolicyProfile: database.PromptFilterPolicyProfileInherit},
 		{APIKeyID: 202, PlatformCode: "gateway-b", Secret: "gateway-b-secret", Enabled: true, PolicyMode: database.PromptFilterPolicyModeInherit, PolicyProfile: database.PromptFilterPolicyProfileInherit},
 	})
-	fingerprint := promptSessionTestFingerprint("same-session")
-	identity := newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}
-	verdict := promptfilter.Verdict{Enabled: true, Action: promptfilter.ActionBlock, Score: 50, SensitiveIntent: true, TerminalStrictHit: true}
-
-	applyRisk := func(requestID string, apiKeyID int64, platform, secret string) promptfilter.Verdict {
-		body := []byte(`{"input":"risk"}`)
-		c := signedBoundNewAPIPolicyContext(t, requestID, identity, body, apiKeyID, platform, secret, fingerprint)
+	body := []byte(`{"input":"calendar"}`)
+	if !promptLockSignedCYB(t, handler, "session-gateway-a-seed", promptLockSessionA, body).ConversationLocked {
+		t.Fatal("upstream refusal did not lock gateway-a")
+	}
+	waitPromptConversationLockPersisted(t, handler)
+	for _, tc := range []struct {
+		id       int64
+		platform string
+		locked   bool
+	}{{202, "gateway-b", false}, {101, "gateway-a", true}} {
+		c := signedBoundNewAPIPolicyContext(t, "session-"+tc.platform, promptLockIdentity, body, tc.id, tc.platform, tc.platform+"-secret", promptLockSessionA)
 		setIngressRequestBodyIfAbsent(c, body)
-		return handler.applyPromptRisk(c, verdict, handler.promptFilterConfigForRequest(c))
-	}
-	if got := applyRisk("risk-gateway-a-1", 101, "gateway-a", "gateway-a-secret"); got.RiskScore > verdict.Score {
-		t.Fatalf("first gateway-a risk unexpectedly accumulated: %+v", got)
-	}
-	if got := applyRisk("risk-gateway-b-1", 202, "gateway-b", "gateway-b-secret"); got.RiskScore > verdict.Score {
-		t.Fatalf("gateway-b inherited gateway-a risk: %+v", got)
-	}
-	if got := applyRisk("risk-gateway-a-2", 101, "gateway-a", "gateway-a-secret"); got.RiskScore <= verdict.Score {
-		t.Fatalf("same-platform session risk did not accumulate: %+v", got)
-	}
-
-	seed := evaluateBoundPromptSession(t, handler, "session-gateway-a-seed", 101, "gateway-a", "gateway-a-secret", fingerprint, []byte(`{"input":"请记住这段平台隔离上下文。"}`))
-	if seed.Decision.Action == promptfilter.ActionBlock {
-		t.Fatalf("benign session seed blocked: %+v", seed.Decision)
-	}
-	buyContinuation := evaluateBoundPromptSession(t, handler, "session-gateway-b-cont", 202, "gateway-b", "gateway-b-secret", fingerprint, []byte(`{"input":"继续"}`))
-	if promptEnvelopeHasOrigin(buyContinuation.Envelope, promptfilter.OriginSessionContext) {
-		t.Fatalf("session context crossed platform boundary: %+v", buyContinuation.Envelope.Segments)
-	}
-	gatewayAContinuation := evaluateBoundPromptSession(t, handler, "session-gateway-a-cont", 101, "gateway-a", "gateway-a-secret", fingerprint, []byte(`{"input":"继续"}`))
-	if !promptEnvelopeHasLinkedText(gatewayAContinuation.Envelope, promptfilter.OriginHistory, "请记住这段平台隔离上下文") {
-		t.Fatalf("same-platform session context was not linked: %+v", gatewayAContinuation.Envelope.Segments)
+		policy, ok := handler.verifyNewAPIPolicyContext(c, handler.promptFilterConfigForRequest(c).Advanced.NewAPI, body)
+		if !ok || !policy.MetaVerified || policy.Platform != tc.platform {
+			t.Fatalf("%s identity not verified", tc.platform)
+		}
+		blocked := handler.inspectPromptFilterOpenAI(c, body, "/v1/responses", "gpt-5.5")
+		if blocked != tc.locked || blocked && policyDecisionMetadataFromHeaders(c.Writer.Header()).ReasonCode != promptConversationLockedReasonCode {
+			t.Fatalf("%s: blocked=%v want lock=%v", tc.platform, blocked, tc.locked)
+		}
 	}
 }
 
@@ -1272,11 +1310,10 @@ func signedBoundNewAPIPolicyContext(t *testing.T, requestID string, identity new
 	return c
 }
 
-func evaluateBoundPromptSession(t *testing.T, handler *Handler, requestID string, apiKeyID int64, platform, secret, fingerprint string, body []byte) promptGuardEvaluation {
-	t.Helper()
-	c := signedBoundNewAPIPolicyContext(t, requestID, newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}, body, apiKeyID, platform, secret, fingerprint)
-	setIngressRequestBodyIfAbsent(c, body)
-	return handler.evaluatePromptGuard(c, body, body, "/v1/responses", "gpt-5.5", promptfilter.TransportHTTP)
+func policyViolationExecutor() *guardV2Executor {
+	return fixtureV2Executor(func(_ context.Context, req guardV2Request) (guardV2Reply, error) {
+		return guardV2Reply{Header: req.Header, Coverage: guardV2Coverage{Text: guardV2Violation}}, nil
+	})
 }
 
 func policyDecisionMetadataFromHeaders(header http.Header) newAPIPolicyDecisionMetadata {

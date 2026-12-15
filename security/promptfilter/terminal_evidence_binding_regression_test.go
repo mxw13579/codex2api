@@ -1,7 +1,6 @@
 package promptfilter
 
 import (
-	"context"
 	"testing"
 )
 
@@ -23,25 +22,6 @@ func TestTerminalStrictEvidenceCannotRideUnrelatedScore(t *testing.T) {
 	sameCategoryCfg.CustomPatterns[1].Category = "strict_test"
 	if sameCategory := InspectText(text, sameCategoryCfg); sameCategory.Action != ActionBlock || sameCategory.TerminalStrictHit || sameCategory.StrictHit {
 		t.Fatalf("negligible strict evidence rode a same-category score into terminal enforcement: %+v", sameCategory)
-	}
-
-	cfg.Advanced.Guard.Mode = GuardModeEnforce
-	cfg.Advanced.Guard.Layers.CurrentUser.Mode = GuardModeEnforce
-	decision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{
-		Envelope: RequestEnvelope{
-			Endpoint: "/v1/responses",
-			Protocol: ProtocolResponses,
-			Segments: []Segment{{
-				Origin: OriginCurrentUser,
-				Role:   "user",
-				Text:   text,
-				Trust:  SegmentTrustClientSupplied,
-			}},
-		},
-		Config: cfg,
-	})
-	if decision.Action != ActionBlock || decision.Terminal || decision.StrikeEligible {
-		t.Fatalf("ordinary threshold block was incorrectly upgraded to a strike: %+v", decision)
 	}
 }
 

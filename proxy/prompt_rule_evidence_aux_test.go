@@ -233,13 +233,8 @@ func TestUpstreamCyberPolicyFallbackKeepsToolContextWithoutPrompt(t *testing.T) 
 	}
 }
 
-// A pure tool-result turn is a confirmed local miss when local evaluation
-// inspected the tool layers (either synchronously or by resolving its deferred
-// shadow audit snapshot on upstream CYB). With the balanced profile and
-// inherited layers (tool layers resolve to off), nothing was configured to scan
-// the tool layers, so the comparison stays evidence_unavailable. When a
-// deferred shadow tool layer actually matched a local rule, the upstream CYB
-// incident resolves to local_detected / audit_hit rather than evidence_unavailable.
+// Historical settings alone cannot turn an unreviewed tool result into a
+// hit or miss. Explicit historical snapshots still retain their comparisons.
 func TestUpstreamCyberPolicyToolResultTurnComparisonFollowsSynchronousInspection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	benignBody := []byte(`{"model":"gpt-5.5","input":[` +
@@ -288,7 +283,9 @@ func TestUpstreamCyberPolicyToolResultTurnComparisonFollowsSynchronousInspection
 			if blocked := handler.inspectPromptFilterOpenAI(ctx, tc.body, "/v1/responses", "gpt-5.5"); blocked {
 				t.Fatal("synthetic tool-result turn was blocked locally")
 			}
+			assertPromptEvidenceBuilds(t, ctx, 0)
 			incidentID, accepted := handler.logUpstreamCyberPolicy(ctx, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+			assertPromptEvidenceBuilds(t, ctx, 1)
 			if !accepted || incidentID == "" {
 				t.Fatalf("incident enqueue accepted=%t id=%q", accepted, incidentID)
 			}
@@ -297,14 +294,42 @@ func TestUpstreamCyberPolicyToolResultTurnComparisonFollowsSynchronousInspection
 			if err != nil {
 				t.Fatalf("GetPromptPolicyIncident: %v", err)
 			}
-			if incident.LocalEvaluationState != database.PromptPolicyEvaluationCompleted || incident.LocalComparison != tc.want || incident.LocalOutcome != tc.wantOutcome {
-				t.Fatalf("comparison = state %q comparison %q outcome %q, want completed/%s/%s", incident.LocalEvaluationState, incident.LocalComparison, incident.LocalOutcome, tc.want, tc.wantOutcome)
+			if incident.LocalEvaluationState != database.PromptPolicyEvaluationNotRun || incident.LocalComparison != database.PromptPolicyComparisonNotComparable || incident.LocalOutcome != database.PromptPolicyOutcomeNoHit || incident.LocalMiss || incident.LocalAction != "" || incident.LocalScore != nil || incident.LocalAuditScore != nil {
+				t.Fatal("historical settings produced a synthetic local review")
 			}
 			if incident.PromptAvailable {
 				t.Fatal("tool-result turn reported a current-user prompt")
 			}
 			if incident.PromptFingerprint != wantFingerprint {
 				t.Fatalf("fingerprint = %q, want the tool-text fingerprint %q", incident.PromptFingerprint, wantFingerprint)
+			}
+
+			historical, _ := gin.CreateTestContext(httptest.NewRecorder())
+			historical.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			historical.Set("raw_body", tc.body)
+			decision := promptfilter.Decision{Action: promptfilter.ActionAllow}
+			if tc.cfg.Advanced.Guard.Layers.ToolOutput.Mode == promptfilter.GuardModeShadow {
+				decision.SyncInspectedOrigins = decision.SyncInspectedOrigins.With(promptfilter.OriginToolOutput)
+			}
+			if tc.name == "shadow_async_audit_detected" {
+				decision.AuditScore = 10
+			}
+			handler.capturePromptRuleLearningEvidence(historical, "/v1/responses", "gpt-5.5", promptGuardEvaluation{
+				Envelope: historicalEvidenceEnvelope(handler, tc.body),
+				Decision: decision,
+				Verdict:  promptfilter.Verdict{Enabled: true, Action: promptfilter.ActionAllow},
+			})
+			id, ok := handler.logUpstreamCyberPolicy(historical, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+			if !ok || id == "" {
+				t.Fatal("historical incident enqueue failed")
+			}
+			waitPromptFilterAuditIdle(t, db)
+			prior, err := db.GetPromptPolicyIncident(context.Background(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if prior.LocalEvaluationState != database.PromptPolicyEvaluationCompleted || prior.LocalComparison != tc.want || prior.LocalOutcome != tc.wantOutcome || prior.PromptAvailable || prior.PromptFingerprint != wantFingerprint {
+				t.Fatalf("historical comparison = %q/%q/%q fingerprint=%q", prior.LocalEvaluationState, prior.LocalComparison, prior.LocalOutcome, prior.PromptFingerprint)
 			}
 		})
 	}

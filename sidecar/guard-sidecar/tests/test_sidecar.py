@@ -27,7 +27,6 @@ from app.l1b_qwen_guard import (
 )
 from app.policy import compute_policy_digest, parse_runtime_policy
 from app.template_cache import (
-    TemplateLRUCache,
     build_cache_key,
     build_effective_text,
     deobfuscate_text,
@@ -35,23 +34,11 @@ from app.template_cache import (
 )
 
 
-class FakeClock:
-    def __init__(self, start: float = 1000.0) -> None:
-        self.now = start
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
 class TestConfigAndPrototypes(unittest.TestCase):
     def test_default_settings(self) -> None:
         s = load_settings()
         self.assertEqual(s.queue_budget_ms, 2100)
-        self.assertEqual(s.lru_max_entries, 32768)
-        self.assertEqual(s.lru_ttl_seconds, 1800)
+        self.assertEqual(s.runtime_mode, "template_only")
         self.assertEqual(s.max_text_chars, 16384)
         self.assertEqual(s.max_system_chars, 4096)
         self.assertEqual(s.l1b_workers, 4)
@@ -125,24 +112,6 @@ class TestTemplateCache(unittest.TestCase):
             build_cache_key(c1, cd_round1, policy_digest="aaaa"),
             build_cache_key(c1, cd_round1, policy_digest="bbbb"),
         )
-
-    def test_lru_eviction_and_ttl(self) -> None:
-        clk = FakeClock()
-        cache = TemplateLRUCache(max_entries=2, ttl_seconds=60.0, clock=clk)
-        cache.set("k1", {"action": "allow", "score": 0})
-        cache.set("k2", {"action": "block", "score": 95})
-        # Touch k1 so k2 becomes least-recently-used
-        self.assertEqual(cache.get("k1")["action"], "allow")
-        cache.set("k3", {"action": "warn", "score": 65})
-        self.assertIsNone(cache.get("k2"))
-        self.assertIsNotNone(cache.get("k1"))
-        self.assertIsNotNone(cache.get("k3"))
-        self.assertEqual(cache.size(), 2)
-
-        # Expire after TTL
-        clk.advance(61.0)
-        self.assertIsNone(cache.get("k1"))
-        self.assertIsNone(cache.get("k3"))
 
 
 class TestL0Scanner(unittest.TestCase):

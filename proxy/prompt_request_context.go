@@ -19,6 +19,8 @@ const promptPolicyRequestCorrelationContextKey = "prompt_policy_request_correlat
 // request has one body/config snapshot while a WebSocket connection can carry
 // multiple logical request frames under one verified connection identity.
 type promptRequestSecurityContext struct {
+	guardV2Degraded    bool
+	localOnly          bool
 	configOwner        *Handler
 	config             promptfilter.Config
 	configReady        bool
@@ -35,9 +37,13 @@ type promptRequestSecurityContext struct {
 	evidenceEnvelope         promptfilter.RequestEnvelope
 	evidenceEnvelopeReady    bool
 	evidenceEnvelopeRebuilds uint8
-	// envelopeBuilds counts every prompt-inspection envelope this request (or
-	// WebSocket frame) assembled: local evaluation and upstream-CYB evidence.
+	// Only independent conversation and upstream-CYB evidence needs envelopes.
 	envelopeBuilds uint16
+	// A normalized Messages retry is not a new client turn.
+	templateMiss   []string
+	keywordChecked bool
+	// Only set when portable history became a gateway developer message.
+	keywordOriginalBody []byte
 	// sessionBody is the client's own request body as the entry received it
 	// (an HTTP entry's raw body, or a WebSocket frame before normalization).
 	// The conversation session signal reads only this body, never a body the
@@ -52,6 +58,14 @@ type promptRequestSecurityContext struct {
 	// audit session_hash all read this same value.
 	sessionSignal      string
 	sessionSignalReady bool
+}
+
+func normalizePromptCompactionHistory(c *gin.Context, body []byte) []byte {
+	normalized, changed := normalizePortableResponsesCompactionHistory(body)
+	if changed && c != nil {
+		promptRequestSecurityState(c).keywordOriginalBody = body
+	}
+	return normalized
 }
 
 func promptRequestSecurityState(c *gin.Context) *promptRequestSecurityContext {
@@ -107,6 +121,7 @@ func (h *Handler) promptFilterConfigForRequest(c *gin.Context) promptfilter.Conf
 		return state.config
 	}
 	state.config = h.store.GetPromptFilterConfigSnapshot()
+	state.localOnly = false
 	// Signed NewAPI identity is available only through an explicit API-key
 	// binding. Ignore any retired persisted enablement value.
 	state.config.Advanced.NewAPI.Enabled = false
@@ -115,10 +130,8 @@ func (h *Handler) promptFilterConfigForRequest(c *gin.Context) promptfilter.Conf
 		if binding.Enabled {
 			switch binding.PromptFilterScope {
 			case database.PromptFilterScopeLocalOnly:
-				// Keep the deterministic local GuardPipeline, session correlation,
-				// audit evidence and risk profiling, but remove the synchronous
-				// remote model hop for this API key.
-				state.config.Review.Enabled = false
+				// Local prechecks remain independent of external activation.
+				state.localOnly = true
 			case database.PromptFilterScopeOff:
 				// This explicit admin-side API-key exception disables Prompt checks
 				// only. NewAPI signature verification remains enabled above and API

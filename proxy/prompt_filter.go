@@ -1,10 +1,8 @@
 package proxy
 
 import (
-	"context"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/codex2api/api"
 	"github.com/codex2api/database"
@@ -37,7 +35,7 @@ func (h *Handler) inspectPromptFilterOpenAI(c *gin.Context, rawBody []byte, endp
 	return h.inspectPromptFilterOpenAIWithBlockWriter(c, rawBody, endpoint, model, nil)
 }
 
-// InspectPromptFilterOpenAI exposes the same V1 Adapter/Guard path used by the
+// InspectPromptFilterOpenAI exposes the same prechecks and V2 path used by the
 // synchronous proxy handlers to in-process V1 entry points such as async image
 // jobs. writeBlock may preserve an endpoint-specific error envelope; verified
 // NewAPI policy decisions still take precedence when they own the response.
@@ -55,76 +53,67 @@ func (h *Handler) InspectPromptFilterOpenAI(c *gin.Context, rawBody []byte, endp
 // retain its existing default.
 func (h *Handler) InspectPromptFilterOpenAIWithBlockMessage(c *gin.Context, rawBody []byte, endpoint string, model string, writeBlock func(*gin.Context, string)) bool {
 	h.capturePromptRequestIngress(c, rawBody)
+	h.captureGuardV2Ingress(c, rawBody)
 	return h.inspectPromptFilterOpenAIWithBlockWriter(c, rawBody, endpoint, model, writeBlock)
 }
 
 func (h *Handler) inspectPromptFilterOpenAIWithBlockWriter(c *gin.Context, rawBody []byte, endpoint string, model string, writeBlock func(*gin.Context, string)) bool {
 	if h == nil || h.store == nil {
-		return false
+		return h.requestGuardV2(c) != nil && stopPromptReviewUnavailable(c, endpoint)
 	}
 	cfg := h.promptFilterConfigForRequest(c)
 	if c != nil && c.GetBool("prompt_intelligence_internal") {
 		// Internal analysis skips recursive review, but still obeys the template switch.
-		evaluation := evaluateLivePromptTemplate(c, &cfg, rawBody, "")
-		if evaluation == nil {
-			return false
-		}
-		return h.finishPromptFilterHTTP(c, evaluation, nil, nil, endpoint, model, writeBlock)
+		return h.finishPromptFilterHTTP(c, h.evaluatePromptTemplate(c, &cfg, rawBody, ""), nil, endpoint, model, writeBlock)
 	}
 	signedBody := ingressRequestBody(c, rawBody)
 	if h.rejectRequiredNewAPIIdentity(c, cfg.Advanced.NewAPI, signedBody) {
 		return true
 	}
-	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
+	return h.inspectPromptInputHTTP(c, cfg, rawBody, signedBody, "", endpoint, model, nil, writeBlock)
+}
+
+func (h *Handler) inspectPromptInputHTTP(c *gin.Context, cfg promptfilter.Config, body, signedBody []byte, text, endpoint, model string, segments []promptfilter.KeywordPreblockSegment, writeBlock func(*gin.Context, string)) bool {
+	rawBody := body
+	if body == nil {
+		rawBody = []byte(text)
+	}
+	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) ||
+		h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
 		markPromptRequestAction(c, "block")
 		return true
 	}
-	// Skip envelope construction and body traversal when neither the local
-	// filter nor a body-dependent extension is enabled (issue #417).
-	if !promptfilter.RequiresRequestText(cfg) {
-		if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
-			markPromptRequestAction(c, "block")
-			return true
-		}
+	if !cfg.Enabled {
 		return false
 	}
-	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, promptfilter.TransportHTTP)
-	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, writeBlock)
+	// Cache verified optional metadata for signed block audits as well.
+	h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody)
+	evaluation := h.evaluatePromptInput(c, cfg, body, text, endpoint, segments, promptfilter.TransportHTTP)
+	return h.finishPromptFilterHTTP(c, evaluation, signedBody, endpoint, model, writeBlock)
 }
 
-func (h *Handler) finishPromptFilterHTTP(c *gin.Context, evaluation *promptGuardEvaluation, signedBody, rawBody []byte, endpoint, model string, writeBlock func(*gin.Context, string)) bool {
-	if evaluation.Decision.ReasonCode == promptTemplateUnavailableReasonCode {
-		markPromptRequestAction(c, "error")
-		c.Header("Retry-After", "1")
-		if promptfilter.ProtocolForEndpoint(endpoint) == promptfilter.ProtocolMessages {
-			sendAnthropicError(c, http.StatusServiceUnavailable, "api_error", promptTemplateUnavailableMessage)
-		} else {
-			api.SendErrorWithStatus(c, promptTemplateUnavailableError(), http.StatusServiceUnavailable)
-		}
-		return true
+func stopPromptReviewUnavailable(c *gin.Context, endpoint string) bool {
+	markPromptRequestAction(c, "error")
+	c.Header("Retry-After", "1")
+	if promptfilter.ProtocolForEndpoint(endpoint) == promptfilter.ProtocolMessages {
+		sendAnthropicError(c, http.StatusServiceUnavailable, "api_error", promptReviewUnavailableMessage)
+	} else {
+		api.SendErrorWithStatus(c, promptReviewUnavailableError(), http.StatusServiceUnavailable)
+	}
+	return true
+}
+
+func (h *Handler) finishPromptFilterHTTP(c *gin.Context, evaluation *promptGuardEvaluation, signedBody []byte, endpoint, model string, writeBlock func(*gin.Context, string)) bool {
+	if evaluation == nil || evaluation.Verdict.Action == promptfilter.ActionAllow {
+		return false
+	}
+	if !isPromptRequestOnlyBlock(evaluation.Decision.ReasonCode) {
+		return stopPromptReviewUnavailable(c, endpoint)
 	}
 	cfg := evaluation.Config
-	verdict := evaluation.Verdict
-	h.logPromptGuardEvaluation(c, endpoint, model, "local_filter", "", *evaluation)
-	if evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode {
-		// Sign the same empty evidence as the audit record. Identity verification
-		// still uses the original signed body.
-		rawBody = nil
-	} else {
-		// The cooldown compares the fingerprint captured by this evaluation.
-		if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
-			markPromptRequestAction(c, "block")
-			return true
-		}
-		if verdict.Action == promptfilter.ActionWarn {
-			c.Header("X-Prompt-Filter-Warning", promptFilterWarningMessage(*evaluation))
-		}
-		if verdict.Action != promptfilter.ActionBlock {
-			return false
-		}
-		h.lockPromptConversationOnLocalBlock(c, cfg, signedBody, endpoint, model, evaluation.Decision, verdict)
-	}
-	if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, verdict, rawBody, endpoint, model, signedBody) {
+	h.logPromptInputBlock(c, endpoint, model, evaluation)
+	// Sign empty evidence, but verify against the original signed body.
+	if h.sendNewAPIPolicyDecision(c, cfg, evaluation.Decision, evaluation.Verdict, nil, endpoint, model, signedBody) {
 		return true
 	}
 	if writeBlock != nil {
@@ -139,29 +128,21 @@ func (h *Handler) finishPromptFilterHTTP(c *gin.Context, evaluation *promptGuard
 	return true
 }
 
-func (h *Handler) inspectPromptFilterTextOpenAI(c *gin.Context, text string, endpoint string, model string) bool {
+func (h *Handler) inspectPromptFilterTextOpenAI(c *gin.Context, text string, endpoint string, model string, segments ...promptfilter.KeywordPreblockSegment) bool {
 	if h == nil || h.store == nil {
-		return false
+		return h.requestGuardV2(c) != nil && stopPromptReviewUnavailable(c, endpoint)
 	}
 	cfg := h.promptFilterConfigForRequest(c)
 	signedBody := ingressRequestBody(c, nil)
 	if h.rejectRequiredNewAPIIdentity(c, cfg.Advanced.NewAPI, signedBody) {
 		return true
 	}
-	rawBody := []byte(text)
-	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
-		return true
-	}
-	if !promptfilter.RequiresRequestText(cfg) {
-		return h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model)
-	}
-	evaluation := h.evaluatePromptGuardTextWithConfig(c, cfg, text, endpoint, model)
-	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, nil)
+	return h.inspectPromptInputHTTP(c, cfg, nil, signedBody, text, endpoint, model, segments, nil)
 }
 
 func (h *Handler) inspectPromptFilterAnthropic(c *gin.Context, rawBody []byte, endpoint string, model string) bool {
 	if h == nil || h.store == nil {
-		return false
+		return h.requestGuardV2(c) != nil && stopPromptReviewUnavailable(c, endpoint)
 	}
 	cfg := h.promptFilterConfigForRequest(c)
 	signedBody := ingressRequestBody(c, rawBody)
@@ -169,55 +150,31 @@ func (h *Handler) inspectPromptFilterAnthropic(c *gin.Context, rawBody []byte, e
 		sendAnthropicError(c, http.StatusUnauthorized, "authentication_error", apiErr.Message)
 		return true
 	}
-	if h.rejectLockedPromptConversation(c, cfg, signedBody, rawBody, endpoint, model) {
-		markPromptRequestAction(c, "block")
-		return true
-	}
-	if !promptfilter.RequiresRequestText(cfg) {
-		if h.rejectPromptFingerprintCooldown(c, cfg, signedBody, rawBody, endpoint, model) {
-			markPromptRequestAction(c, "block")
-			return true
-		}
-		return false
-	}
-	evaluation := h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, promptfilter.TransportHTTP)
-	return h.finishPromptFilterHTTP(c, &evaluation, signedBody, rawBody, endpoint, model, func(c *gin.Context, _ string) {
+	return h.inspectPromptInputHTTP(c, cfg, rawBody, signedBody, "", endpoint, model, nil, func(c *gin.Context, _ string) {
 		sendAnthropicError(c, http.StatusBadRequest, "invalid_request_error", localPromptBlockMessage(cfg))
 	})
 }
 
-func promptTemplateUnavailableError() *api.APIError {
-	return api.NewAPIError(api.ErrCodeServiceUnavailable, promptTemplateUnavailableMessage, api.ErrorTypeServer)
-}
-
-func promptFilterWarningMessage(evaluation promptGuardEvaluation) string {
-	if reason := strings.TrimSpace(evaluation.Verdict.Reason); reason != "" {
-		return reason
-	}
-	if reasonCode := strings.TrimSpace(evaluation.Decision.ReasonCode); reasonCode != "" {
-		return reasonCode
-	}
-	return "prompt_policy_warning"
+func promptReviewUnavailableError() *api.APIError {
+	return api.NewAPIError(api.ErrCodeServiceUnavailable, promptReviewUnavailableMessage, api.ErrorTypeServer)
 }
 
 func (h *Handler) logPromptFilterVerdict(c *gin.Context, endpoint string, model string, source string, errorCode string, verdict promptfilter.Verdict) {
 	h.logPromptFilterVerdictWithDecision(c, endpoint, model, source, errorCode, verdict, nil, nil)
 }
 
-func (h *Handler) logPromptGuardEvaluation(c *gin.Context, endpoint string, model string, source string, errorCode string, evaluation promptGuardEvaluation) {
-	markPromptRequestAction(c, string(evaluation.Verdict.Action))
-	h.capturePromptRuleLearningEvidence(c, endpoint, model, evaluation)
-	h.logPromptFilterVerdictWithDecision(c, endpoint, model, source, errorCode, evaluation.Verdict, &evaluation.Decision, &evaluation.Envelope)
-	h.scheduleDeferredPromptGuardAudit(c, endpoint, model, source, errorCode, evaluation)
+func (h *Handler) logPromptInputBlock(c *gin.Context, endpoint, model string, evaluation *promptGuardEvaluation) {
+	markPromptRequestAction(c, "block")
+	if evaluation.Decision.ReasonCode == promptKeywordBlockReasonCode || evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode {
+		h.logPromptFilterVerdictWithDecision(c, endpoint, model, "local_filter", "", evaluation.Verdict, &evaluation.Decision, nil)
+	}
 }
 
 func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint string, model string, source string, errorCode string, verdict promptfilter.Verdict, decision *promptfilter.Decision, envelope *promptfilter.RequestEnvelope) {
 	if h == nil || h.db == nil || !verdict.Enabled {
 		return
 	}
-	// Full model review runs on every extractable request, but a clean pass with
-	// no local evidence must not turn the prompt log into a full traffic archive.
-	// Persist flagged results, failures, local matches, and explicit audit states.
+	// Never turn the prompt log into a full traffic archive.
 	if source == "local_filter" && len(verdict.Matched) == 0 && verdict.Action == promptfilter.ActionAllow && verdict.ReviewError == "" && !verdict.Reviewed && !promptFilterDecisionRequiresAudit(decision) {
 		return
 	}
@@ -230,46 +187,12 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 			return
 		}
 	}
-	// Allowed evaluations without score, warn/block suggestion, or audit-level
-	// evidence are counted instead of persisted, and repeated auxiliary shadow
-	// hits are persisted once per session/origin/rule set within the TTL.
-	logAll := promptGuardLogAllEvaluations()
-	if !logAll && promptGuardEvaluationLogSkippable(source, verdict, decision) {
-		promptfilter.IncSkippedLog()
-		return
-	}
 	auditContext := h.capturePromptFilterAuditContext(c)
-	var shadowClaim promptGuardShadowLogClaim
-	if !logAll {
-		switch {
-		case promptGuardAuxiliaryShadowHit(source, verdict, decision):
-			claim, admitted := claimPromptGuardShadowLog(auditContext.SessionHash, verdict, decision, time.Now())
-			if !admitted {
-				promptfilter.IncSkippedLog()
-				return
-			}
-			shadowClaim = claim
-		case promptGuardSidecarShadowHit(source, verdict, decision):
-			claim, admitted := claimPromptSidecarShadowLog(auditContext, verdict, time.Now())
-			if !admitted {
-				promptfilter.IncSkippedLog()
-				return
-			}
-			shadowClaim = claim
-		case promptGuardSidecarErrorHit(source, verdict):
-			claim, admitted := claimPromptSidecarErrorLog(auditContext, verdict, time.Now())
-			if !admitted {
-				promptfilter.IncSkippedLog()
-				return
-			}
-			shadowClaim = claim
-		}
-	}
 	if verdict.Action == promptfilter.ActionBlock && decision != nil && auditContext.NewAPIPolicyStatus == "verified" {
 		if cached, exists := c.Get(newAPIPolicyMetaContextKey); exists {
 			if policyContext, ok := cached.(verifiedNewAPIPolicyContext); ok {
 				eventID := ""
-				if decision.ReasonCode == promptTemplateBlockReasonCode {
+				if isPromptRequestOnlyBlock(decision.ReasonCode) {
 					eventID = promptGuardPolicyEventID(c)
 				}
 				metadata := buildNewAPIPolicyDecisionMetadataWithSecret(
@@ -290,7 +213,6 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	}
 	input := h.buildPromptFilterLogInput(auditContext, endpoint, model, source, errorCode, verdict, decision, envelope, logMatches)
 	if input == nil {
-		shadowClaim.release()
 		return
 	}
 	priority := database.PromptFilterLogPriorityLow
@@ -300,9 +222,7 @@ func (h *Handler) logPromptFilterVerdictWithDecision(c *gin.Context, endpoint st
 	// Audit persistence must never delay account selection, upstream connect, or
 	// first-token forwarding. Saturation is observable through DB queue metrics
 	// and deliberately has no synchronous fallback.
-	if !h.db.EnqueuePromptFilterLog(input, priority) {
-		shadowClaim.release()
-	}
+	_ = h.db.EnqueuePromptFilterLog(input, priority)
 }
 
 type promptFilterAuditContext struct {
@@ -402,21 +322,6 @@ func (h *Handler) cachedNewAPIPolicyAuditState(c *gin.Context) (string, verified
 	return "verification_failed", verifiedNewAPIPolicyContext{Platform: normalizedNewAPIPlatform(binding.PlatformCode)}
 }
 
-func (h *Handler) logPromptFilterVerdictWithAuditContext(_ context.Context, auditContext promptFilterAuditContext, endpoint string, model string, source string, errorCode string, verdict promptfilter.Verdict, decision *promptfilter.Decision, envelope *promptfilter.RequestEnvelope, logMatches bool) error {
-	if h == nil || h.db == nil {
-		return nil
-	}
-	input := h.buildPromptFilterLogInput(auditContext, endpoint, model, source, errorCode, verdict, decision, envelope, logMatches)
-	if input == nil {
-		return nil
-	}
-	// Deferred shadow evaluation already runs outside the request, but its
-	// persistence still shares the same bounded low-priority queue so it cannot
-	// compete synchronously with block/warn audit writes for database latency.
-	_ = h.db.EnqueuePromptFilterLog(input, database.PromptFilterLogPriorityLow)
-	return nil
-}
-
 func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContext, endpoint string, model string, source string, errorCode string, verdict promptfilter.Verdict, decision *promptfilter.Decision, envelope *promptfilter.RequestEnvelope, logMatches bool) *database.PromptFilterLogInput {
 	if h == nil || !verdict.Enabled {
 		return nil
@@ -469,6 +374,8 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 		if envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 			input.Provider = string(envelope.ModelFamily)
 		}
+	} else if decision != nil && (decision.ReasonCode == promptTemplateBlockReasonCode || decision.ReasonCode == promptKeywordBlockReasonCode) {
+		input.Protocol = string(promptfilter.ProtocolForEndpoint(endpoint))
 	}
 	if auditContext.Endpoint != "" {
 		input.Endpoint = auditContext.Endpoint
@@ -485,10 +392,13 @@ func (h *Handler) buildPromptFilterLogInput(auditContext promptFilterAuditContex
 		input.ReasonCode = decision.ReasonCode
 		input.PrimaryOrigin = string(decision.PrimaryOrigin)
 		input.StrikeEligible = decision.StrikeEligible
-		if decision.ReasonCode == promptTemplateBlockReasonCode {
-			// Even a zero-score local_filter block creates a risk event. Keep
-			// the audit row under a separate source after the LogMatches gate.
+		// Even a zero-score local_filter block creates a risk event. Keep
+		// request-only audit rows separate after the LogMatches gate.
+		switch decision.ReasonCode {
+		case promptTemplateBlockReasonCode:
 			input.Source = "template_block"
+		case promptKeywordBlockReasonCode:
+			input.Source = "keyword_block"
 		}
 	}
 	// The adapter-unclassified audit otherwise carries no evidence. Surface the
@@ -650,37 +560,4 @@ func populatePromptFilterAPIKeyMeta(c *gin.Context, input *database.PromptFilter
 			input.APIKeyMasked = masked
 		}
 	}
-}
-
-func shouldReviewPromptFilterVerdict(verdict promptfilter.Verdict, cfg promptfilter.Config) bool {
-	return cfg.Enabled && promptfilter.ShouldReviewVerdict(verdict, cfg.Review)
-}
-
-func (h *Handler) reviewPromptFilterVerdict(ctx context.Context, text string, verdict promptfilter.Verdict, cfg promptfilter.Config) promptfilter.Verdict {
-	if strings.TrimSpace(text) == "" {
-		return verdict
-	}
-	startedAt := time.Now()
-	outcome, err := promptfilter.DefaultReviewClient.ReviewTextDetailed(ctx, text, cfg.Review)
-	reviewed := promptfilter.ApplyReviewOutcome(verdict, outcome, err, cfg.Review)
-	normalized := promptfilter.NormalizeReviewConfig(cfg.Review)
-	latencyMS := time.Since(startedAt).Milliseconds()
-	reviewed.ReviewLatencyMS = &latencyMS
-	reviewed.ReviewReason = strings.TrimSpace(outcome.Reason)
-	reviewed.ReviewEndpoint = strings.TrimSpace(outcome.Endpoint)
-	reviewed.ReviewRequestMode = normalized.Adapter.RequestMode
-	if err == nil {
-		if normalized.Adapter.RequestMode == promptfilter.ReviewRequestModeModerations && outcome.DecisionCategory != "" {
-			score := outcome.DecisionScore
-			threshold := outcome.DecisionThreshold
-			reviewed.ReviewConfidence = &score
-			reviewed.ReviewThreshold = &threshold
-		} else if normalized.Adapter.RequestMode == promptfilter.ReviewRequestModeChatCompletions {
-			confidence := outcome.Confidence
-			threshold := normalized.Adapter.ConfidenceThreshold
-			reviewed.ReviewConfidence = &confidence
-			reviewed.ReviewThreshold = &threshold
-		}
-	}
-	return reviewed
 }

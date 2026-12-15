@@ -26,13 +26,11 @@ const (
 )
 
 type guardStatsCounters struct {
-	checks             atomic.Uint64
-	blocks             atomic.Uint64
-	totalNanos         atomic.Uint64
-	maxNanos           atomic.Uint64
-	segmentCacheHits   atomic.Uint64
-	segmentCacheMisses atomic.Uint64
-	buckets            [guardStatsBucketCount]atomic.Uint64
+	checks     atomic.Uint64
+	blocks     atomic.Uint64
+	totalNanos atomic.Uint64
+	maxNanos   atomic.Uint64
+	buckets    [guardStatsBucketCount]atomic.Uint64
 }
 
 var (
@@ -63,14 +61,6 @@ func RecordGuardCheck(elapsed time.Duration, blocked bool) {
 	}
 	guardStats.buckets[guardStatsBucketIndex(elapsed)].Add(1)
 	startGuardStatsReporter()
-}
-
-func recordExactGuardSegmentCacheLookup(hit bool) {
-	if hit {
-		guardStats.segmentCacheHits.Add(1)
-		return
-	}
-	guardStats.segmentCacheMisses.Add(1)
 }
 
 func startGuardStatsReporter() {
@@ -123,27 +113,23 @@ func guardStatsBucketUpperBound(index int) time.Duration {
 }
 
 type guardStatsSnapshot struct {
-	interval           time.Duration
-	checks             uint64
-	blocks             uint64
-	totalNanos         uint64
-	maxNanos           uint64
-	segmentCacheHits   uint64
-	segmentCacheMisses uint64
-	skippedLogs        uint64
-	skippedLogsTotal   uint64
-	buckets            [guardStatsBucketCount]uint64
+	interval         time.Duration
+	checks           uint64
+	blocks           uint64
+	totalNanos       uint64
+	maxNanos         uint64
+	skippedLogs      uint64
+	skippedLogsTotal uint64
+	buckets          [guardStatsBucketCount]uint64
 }
 
 func takeGuardStatsSnapshot(interval time.Duration) guardStatsSnapshot {
 	snapshot := guardStatsSnapshot{
-		interval:           interval,
-		checks:             guardStats.checks.Swap(0),
-		blocks:             guardStats.blocks.Swap(0),
-		totalNanos:         guardStats.totalNanos.Swap(0),
-		maxNanos:           guardStats.maxNanos.Swap(0),
-		segmentCacheHits:   guardStats.segmentCacheHits.Swap(0),
-		segmentCacheMisses: guardStats.segmentCacheMisses.Swap(0),
+		interval:   interval,
+		checks:     guardStats.checks.Swap(0),
+		blocks:     guardStats.blocks.Swap(0),
+		totalNanos: guardStats.totalNanos.Swap(0),
+		maxNanos:   guardStats.maxNanos.Swap(0),
 	}
 	for index := range guardStats.buckets {
 		snapshot.buckets[index] = guardStats.buckets[index].Swap(0)
@@ -186,17 +172,12 @@ func (s guardStatsSnapshot) percentile(permille uint64) time.Duration {
 }
 
 func formatGuardStatsLine(s guardStatsSnapshot) string {
-	lookups := s.segmentCacheHits + s.segmentCacheMisses
-	hitRate := "n/a"
-	if lookups > 0 {
-		hitRate = strconv.FormatFloat(float64(s.segmentCacheHits)*100/float64(lookups), 'f', 1, 64) + "%"
-	}
 	avg := time.Duration(0)
 	if s.checks > 0 {
 		avg = time.Duration(s.totalNanos / s.checks)
 	}
 	return fmt.Sprintf(
-		"[PromptGuard-Stats] window=%s checks=%d latency_p50=%s latency_p90=%s latency_p99=%s latency_avg=%s latency_max=%s segment_cache_hit_rate=%s segment_cache_hits=%d segment_cache_misses=%d blocks=%d skipped_invalid_logs=%d skipped_invalid_logs_total=%d",
+		"[PromptGuard-Stats] window=%s checks=%d latency_p50=%s latency_p90=%s latency_p99=%s latency_avg=%s latency_max=%s blocks=%d skipped_invalid_logs=%d skipped_invalid_logs_total=%d",
 		s.interval,
 		s.checks,
 		formatGuardStatsDuration(s.percentile(500)),
@@ -204,9 +185,6 @@ func formatGuardStatsLine(s guardStatsSnapshot) string {
 		formatGuardStatsDuration(s.percentile(990)),
 		formatGuardStatsDuration(avg),
 		formatGuardStatsDuration(time.Duration(s.maxNanos)),
-		hitRate,
-		s.segmentCacheHits,
-		s.segmentCacheMisses,
 		s.blocks,
 		s.skippedLogs,
 		s.skippedLogsTotal,

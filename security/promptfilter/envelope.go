@@ -63,15 +63,13 @@ const (
 // Segment keeps request text and its provenance separate. Sequence reflects
 // wire order within the request; Role retains the protocol role when present.
 type Segment struct {
-	Origin         SegmentOrigin `json:"origin"`
-	Role           string        `json:"role,omitempty"`
-	Text           string        `json:"text"`
-	Sequence       int           `json:"sequence"`
-	Linked         bool          `json:"linked,omitempty"`
-	Truncated      bool          `json:"truncated,omitempty"`
-	Trust          SegmentTrust  `json:"trust"`
-	SafetyEvidence string        `json:"-"`
-	SafetyPriority int           `json:"-"`
+	Origin    SegmentOrigin `json:"origin"`
+	Role      string        `json:"role,omitempty"`
+	Text      string        `json:"text"`
+	Sequence  int           `json:"sequence"`
+	Linked    bool          `json:"linked,omitempty"`
+	Truncated bool          `json:"truncated,omitempty"`
+	Trust     SegmentTrust  `json:"trust"`
 }
 
 type EnvelopeStructure struct {
@@ -90,36 +88,30 @@ type EnvelopeStructure struct {
 }
 
 type RequestEnvelope struct {
-	Endpoint             string            `json:"endpoint"`
-	Protocol             Protocol          `json:"protocol"`
-	Transport            Transport         `json:"transport"`
-	RequestedModel       string            `json:"requested_model,omitempty"`
-	EffectiveModel       string            `json:"effective_model,omitempty"`
-	ModelFamily          ModelFamily       `json:"model_family"`
-	Segments             []Segment         `json:"segments"`
-	Structure            EnvelopeStructure `json:"structure,omitempty"`
-	AdapterUnclassified  bool              `json:"adapter_unclassified,omitempty"`
+	Endpoint            string            `json:"endpoint"`
+	Protocol            Protocol          `json:"protocol"`
+	Transport           Transport         `json:"transport"`
+	RequestedModel      string            `json:"requested_model,omitempty"`
+	EffectiveModel      string            `json:"effective_model,omitempty"`
+	ModelFamily         ModelFamily       `json:"model_family"`
+	Segments            []Segment         `json:"segments"`
+	Structure           EnvelopeStructure `json:"structure,omitempty"`
+	AdapterUnclassified bool              `json:"adapter_unclassified,omitempty"`
 	// AdapterUnclassifiedTypes records the offending typed-payload names (bounded,
 	// deduped) so the non-punitive adapter audit can surface which future block or
 	// item type went unrecognized, instead of only flagging that one did.
 	AdapterUnclassifiedTypes []string `json:"adapter_unclassified_types,omitempty"`
-	Truncated            bool        `json:"truncated,omitempty"`
-	CurrentUserTruncated bool        `json:"current_user_truncated,omitempty"`
-	AuxiliaryTruncated   bool        `json:"auxiliary_truncated,omitempty"`
+	Truncated                bool     `json:"truncated,omitempty"`
+	CurrentUserTruncated     bool     `json:"current_user_truncated,omitempty"`
+	AuxiliaryTruncated       bool     `json:"auxiliary_truncated,omitempty"`
 	// SkippedOffOrigins records auxiliary origins that were skipped during
 	// extraction because their resolved Guard layer mode was off.
 	// tool_arguments, tool_output and history are recorded only when the
 	// request carried non-empty content of that layer; other origins are
 	// recorded whenever their extraction point was reached.
-	SkippedOffOrigins    GuardOriginSet `json:"-"`
-	currentUserExactText string
-	currentUserPrecheck  *currentUserPrecheck
-	precheckIncomplete   bool
-	// untrustedApprovalModel is the requested model of a structurally valid
-	// Codex auto-review request whose model is not in ApprovalReviewModels.
-	untrustedApprovalModel string
-	prefillInspectText     string
-	systemRubricText       string
+	SkippedOffOrigins  GuardOriginSet `json:"-"`
+	prefillInspectText string
+	systemRubricText   string
 }
 
 func (e RequestEnvelope) PrefillInspectText() string { return e.prefillInspectText }
@@ -137,9 +129,6 @@ func BuildEnvelopeWithModels(body []byte, endpoint string, requestedModel string
 		maxSegments:      MaxGuardMaxSegments,
 		currentUserBytes: maxLen,
 		auxiliaryBytes:   maxLen,
-		scanChunkBytes:   DefaultGuardScanChunkBytes,
-		scanOverlapBytes: DefaultGuardScanOverlapBytes,
-		priorityScanner:  builtinDecodedSafetyPriorityScanner(),
 	})
 }
 
@@ -152,17 +141,10 @@ func BuildEnvelopeWithModelsAndPerformance(body []byte, endpoint string, request
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
 		auxiliaryBytes:   performance.MaxAuxiliaryBytes,
-		scanChunkBytes:   performance.ScanChunkBytes,
-		scanOverlapBytes: performance.ScanOverlapBytes,
-		priorityScanner:  builtinDecodedSafetyPriorityScanner(),
 	})
 }
 
-// BuildEnvelopeWithModelsAndConfig applies the active normalized rule set to
-// overflow evidence discovery before destructive sampling and skips extraction
-// for auxiliary layers whose resolved Guard mode is off. This keeps custom
-// strict rules and administrator pattern updates equivalent to built-ins when
-// their match lies outside the synchronous head/tail byte budget.
+// BuildEnvelopeWithModelsAndConfig extracts bounded evidence without scoring it.
 func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
 	return BuildEnvelopeWithGuardContext(
 		body,
@@ -179,9 +161,8 @@ func BuildEnvelopeWithModelsAndConfig(body []byte, endpoint string, requestedMod
 	)
 }
 
-// BuildEnvelopeWithGuardContext builds a RequestEnvelope using the same
-// profile, provider, and mode resolution as Pipeline.Evaluate so auxiliary
-// layers whose resolved mode is off are skipped during extraction.
+// BuildEnvelopeWithGuardContext respects historical source selection when
+// extracting evidence. It does not select or run a review engine.
 func BuildEnvelopeWithGuardContext(
 	body []byte,
 	endpoint string,
@@ -195,9 +176,8 @@ func BuildEnvelopeWithGuardContext(
 	transport Transport,
 	cfg Config,
 ) RequestEnvelope {
-	cfg, prepared := normalizeConfigWithPrepared(cfg)
+	cfg = NormalizeConfig(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
 	resolvedModel := strings.TrimSpace(requestedModel)
 	if resolvedModel == "" && len(body) > 0 && jsondepth.ValidBytes(body) {
 		resolvedModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
@@ -218,10 +198,6 @@ func BuildEnvelopeWithGuardContext(
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
 		auxiliaryBytes:   performance.MaxAuxiliaryBytes,
-		scanChunkBytes:   performance.ScanChunkBytes,
-		scanOverlapBytes: performance.ScanOverlapBytes,
-		priorityScanner:  priorityScanner,
-		exactEngine:      engine,
 		skipOrigins:      skipOrigins,
 	})
 }
@@ -271,7 +247,7 @@ func resolveEnvelopeSkippedOffOrigins(
 			modelFamily = providerOverride
 		}
 	}
-	globalMode := resolveGuardGlobalModeNormalized(cfg, guard)
+	globalMode := resolveGuardGlobalMode(cfg)
 	if trustedOverride {
 		if override, ok := validGuardModeOverride(modeOverride); ok && override != GuardModeInherit {
 			globalMode = override
@@ -283,7 +259,7 @@ func resolveEnvelopeSkippedOffOrigins(
 	keepAttachmentRefs := cfg.Advanced.Attachment.Enabled
 	var skipped GuardOriginSet
 	if globalMode == GuardModeOff {
-		// Legacy fallback only inspects current_user and continuation-linked history.
+		// Keep only the direct turn and continuation-linked history.
 		for _, origin := range envelopeSkippableAuxiliaryOrigins {
 			if origin == OriginAttachmentRefs && keepAttachmentRefs {
 				continue
@@ -316,14 +292,13 @@ func resolveEnvelopeSkippedOffOrigins(
 	return skipped
 }
 
-// BuildTextEnvelopeWithModelsAndConfig builds the same bounded, exact-aware
+// BuildTextEnvelopeWithModelsAndConfig builds the same bounded
 // current-user envelope used by JSON protocol adapters. It is intended for
 // transports such as multipart image edits where the prompt has already been
 // parsed separately from binary attachment data.
 func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requestedModel string, effectiveModel string, transport Transport, cfg Config) RequestEnvelope {
-	cfg, prepared := normalizeConfigWithPrepared(cfg)
+	cfg = NormalizeConfig(cfg)
 	performance := normalizeEnvelopePerformance(cfg.Advanced.Guard.Performance, cfg.MaxTextLength)
-	engine, priorityScanner := envelopeExactEngine(cfg, prepared)
 	if transport != TransportWebSocket {
 		transport = TransportHTTP
 	}
@@ -355,37 +330,16 @@ func BuildTextEnvelopeWithModelsAndConfig(text string, endpoint string, requeste
 		maxSegments:      performance.MaxSegments,
 		currentUserBytes: performance.MaxCurrentUserBytes,
 		auxiliaryBytes:   performance.MaxAuxiliaryBytes,
-		scanChunkBytes:   performance.ScanChunkBytes,
-		scanOverlapBytes: performance.ScanOverlapBytes,
-		priorityScanner:  priorityScanner,
-		exactEngine:      engine,
-		exactCapture:     engine != nil,
-		exactSourceOK:    engine != nil,
 	}
 	builder.append(OriginCurrentUser, "user", text)
 	builder.finalize()
 	return envelope
 }
 
-// envelopeExactEngine 返回提取阶段用于精确捕获与溢出证据优先级的引擎。
-// 这里只用到引擎的规则集（优先级扫描器、非空判断），与 Enabled/Mode 无关，因此
-// 直接复用检测引擎：它与按配置模式编译的引擎规则完全相同，且已由快照预编译。
-func envelopeExactEngine(cfg Config, prepared *preparedConfig) (*Engine, decodedSafetyPriorityScanner) {
-	detection := resolveGuardDetectionArtifactsWith(cfg, prepared)
-	if detection.err != nil || detection.engine == nil {
-		return nil, builtinDecodedSafetyPriorityScanner()
-	}
-	return detection.engine, decodedSafetyPriorityScannerForEngine(detection.engine)
-}
-
 type envelopeBudget struct {
 	maxSegments      int
 	currentUserBytes int
 	auxiliaryBytes   int
-	scanChunkBytes   int
-	scanOverlapBytes int
-	priorityScanner  decodedSafetyPriorityScanner
-	exactEngine      *Engine
 	skipOrigins      GuardOriginSet
 }
 
@@ -418,12 +372,6 @@ func buildEnvelopeWithBudget(body []byte, endpoint string, requestedModel string
 		maxSegments:      budget.maxSegments,
 		currentUserBytes: budget.currentUserBytes,
 		auxiliaryBytes:   budget.auxiliaryBytes,
-		scanChunkBytes:   budget.scanChunkBytes,
-		scanOverlapBytes: budget.scanOverlapBytes,
-		priorityScanner:  budget.priorityScanner,
-		exactEngine:      budget.exactEngine,
-		exactCapture:     budget.exactEngine != nil,
-		exactSourceOK:    budget.exactEngine != nil,
 		skipOrigins:      budget.skipOrigins,
 	}
 	switch protocol {
@@ -555,10 +503,6 @@ func normalizeEnvelopePerformance(performance GuardPerformanceConfig, legacyMaxL
 // the final slice remains in wire order. Exceeding a budget is metadata only:
 // it never creates a policy signal or blocking decision by itself.
 func ApplyGuardPerformanceBudget(envelope RequestEnvelope, performance GuardPerformanceConfig, legacyMaxLen int) RequestEnvelope {
-	return applyGuardPerformanceBudgetWithScanner(envelope, performance, legacyMaxLen, builtinDecodedSafetyPriorityScanner())
-}
-
-func applyGuardPerformanceBudgetWithScanner(envelope RequestEnvelope, performance GuardPerformanceConfig, legacyMaxLen int, priorityScanner decodedSafetyPriorityScanner) RequestEnvelope {
 	performance = normalizeEnvelopePerformance(performance, legacyMaxLen)
 	segments := append([]Segment(nil), envelope.Segments...)
 	sort.SliceStable(segments, func(i, j int) bool {
@@ -578,20 +522,12 @@ func applyGuardPerformanceBudgetWithScanner(envelope RequestEnvelope, performanc
 		currentSegments,
 		performance.MaxSegments,
 		performance.MaxCurrentUserBytes,
-		performance.ScanChunkBytes,
-		performance.ScanOverlapBytes,
-		true,
-		priorityScanner,
 	)
 	remainingSegments := performance.MaxSegments - len(selectedCurrent)
 	selectedAuxiliary, auxiliaryTruncated := sampleSegmentClass(
 		auxiliarySegments,
 		remainingSegments,
 		performance.MaxAuxiliaryBytes,
-		performance.ScanChunkBytes,
-		performance.ScanOverlapBytes,
-		false,
-		priorityScanner,
 	)
 	selected := append(selectedCurrent, selectedAuxiliary...)
 	if currentTruncated {
@@ -610,18 +546,12 @@ func applyGuardPerformanceBudgetWithScanner(envelope RequestEnvelope, performanc
 }
 
 type segmentSampleAllocation struct {
-	evidence int
-	head     int
-	tail     int
+	head int
+	tail int
 }
 
-// sampleSegmentClass retains a bounded, provenance-preserving view of one
-// source class. When the class is over budget, high-confidence evidence found
-// by the lightweight window scanner is reserved first, then the remaining
-// bytes and slots are split between the beginning and end. Length alone never
-// creates a policy signal, but an attacker cannot hide a built-in terminal
-// phrase merely by placing it after a large benign prefix or in a later part.
-func sampleSegmentClass(segments []Segment, maxSegments, maxBytes, chunkBytes, overlapBytes int, scanPriority bool, priorityScanner decodedSafetyPriorityScanner) ([]Segment, bool) {
+// sampleSegmentClass samples the head and tail of one evidence source class.
+func sampleSegmentClass(segments []Segment, maxSegments, maxBytes int) ([]Segment, bool) {
 	if len(segments) == 0 {
 		return nil, false
 	}
@@ -639,44 +569,9 @@ func sampleSegmentClass(segments []Segment, maxSegments, maxBytes, chunkBytes, o
 	}
 	truncated = true
 	working := append([]Segment(nil), segments...)
-	if scanPriority {
-		for index := range working {
-			if working[index].SafetyEvidence != "" {
-				continue
-			}
-			working[index].SafetyPriority, working[index].SafetyEvidence = scanPlainTextPriorityWithWindow(working[index].Text, chunkBytes, overlapBytes, priorityScanner)
-		}
-	}
-
 	allocations := make(map[int]segmentSampleAllocation, min(len(working), maxSegments))
 	remainingBytes := maxBytes
 	remainingSlots := maxSegments
-	evidenceIndexes := make([]int, 0, len(working))
-	for index := range working {
-		if strings.TrimSpace(working[index].SafetyEvidence) != "" {
-			evidenceIndexes = append(evidenceIndexes, index)
-		}
-	}
-	sort.SliceStable(evidenceIndexes, func(i, j int) bool {
-		left, right := working[evidenceIndexes[i]], working[evidenceIndexes[j]]
-		if left.SafetyPriority == right.SafetyPriority {
-			return left.Sequence < right.Sequence
-		}
-		return left.SafetyPriority > right.SafetyPriority
-	})
-	for _, index := range evidenceIndexes {
-		evidence := strings.TrimSpace(working[index].SafetyEvidence)
-		if evidence == "" || remainingBytes <= 0 || remainingSlots <= 0 {
-			continue
-		}
-		allocated := min(len(evidence), remainingBytes)
-		if allocated <= 0 {
-			continue
-		}
-		allocations[index] = segmentSampleAllocation{evidence: allocated}
-		remainingBytes -= allocated
-		remainingSlots--
-	}
 
 	if remainingBytes > 0 && remainingSlots > 0 {
 		headBytes := remainingBytes * 4 / 5
@@ -728,10 +623,6 @@ func sampleSegmentClass(segments []Segment, maxSegments, maxBytes, chunkBytes, o
 		}
 		segment := original
 		switch {
-		case allocation.evidence > 0:
-			segment.Text = safeUTF8Prefix(strings.TrimSpace(segment.SafetyEvidence), allocation.evidence)
-		case allocation.head > 0 && allocation.tail > 0:
-			segment.Text = limitScanTextExact(segment.Text, allocation.head+allocation.tail)
 		case allocation.head > 0:
 			segment.Text = safeUTF8Prefix(segment.Text, allocation.head)
 		case allocation.tail > 0:
@@ -747,60 +638,6 @@ func sampleSegmentClass(segments []Segment, maxSegments, maxBytes, chunkBytes, o
 	return selected, truncated
 }
 
-func scanPlainTextPriorityWithWindow(text string, chunkBytes, overlapBytes int, scanner decodedSafetyPriorityScanner) (int, string) {
-	if text == "" {
-		return 0, ""
-	}
-	if chunkBytes <= 0 {
-		chunkBytes = DefaultGuardScanChunkBytes
-	}
-	// This pass only locates high-confidence evidence in text that would
-	// otherwise be discarded. Larger windows amortize normalization and regex
-	// setup while the configured overlap still protects cross-window phrases.
-	if chunkBytes < MaxGuardScanChunkBytes {
-		chunkBytes = MaxGuardScanChunkBytes
-	}
-	if overlapBytes <= 0 || overlapBytes >= chunkBytes {
-		overlapBytes = DefaultGuardScanOverlapBytes
-		if overlapBytes >= chunkBytes {
-			overlapBytes = max(1, chunkBytes/16)
-		}
-	}
-	priority := 0
-	evidence := ""
-	for start := 0; start < len(text); {
-		end := min(start+chunkBytes, len(text))
-		for end > start && end < len(text) && !utf8.RuneStart(text[end]) {
-			end--
-		}
-		if end <= start {
-			_, size := utf8.DecodeRuneInString(text[start:])
-			if size <= 0 {
-				break
-			}
-			end = min(start+size, len(text))
-		}
-		windowStart := max(0, start-overlapBytes)
-		for windowStart < start && !utf8.RuneStart(text[windowStart]) {
-			windowStart++
-		}
-		source := text[windowStart:end]
-		matchedHints, unhinted := decodedSafetyPriorityMatchedHintsSource(source, scanner)
-		if !unhinted && !decodedSafetyPriorityMatchedHintSetCanMatch(scanner, matchedHints) {
-			start = end
-			continue
-		}
-		normalized := normalizeForScan(source)
-		candidatePriority, candidateEvidence := decodedSafetyPriorityNormalizedWithHints(normalized, scanner, matchedHints)
-		if candidatePriority > priority || candidatePriority == priority && evidence == "" && candidateEvidence != "" {
-			priority = candidatePriority
-			evidence = candidateEvidence
-		}
-		start = end
-	}
-	return priority, evidence
-}
-
 func segmentUsesCurrentUserBudget(segment Segment) bool {
 	return segment.Origin == OriginCurrentUser ||
 		segment.Origin == OriginApplicationCandidate ||
@@ -808,27 +645,15 @@ func segmentUsesCurrentUserBudget(segment Segment) bool {
 }
 
 type envelopeBuilder struct {
-	envelope               *RequestEnvelope
-	maxSegments            int
-	currentUserBytes       int
-	auxiliaryBytes         int
-	scanChunkBytes         int
-	scanOverlapBytes       int
-	priorityScanner        decodedSafetyPriorityScanner
-	exactEngine            *Engine
-	exactCapture           bool
-	exactSourceParts       []string
-	exactSourceBytes       int
-	exactSourceOK          bool
-	linkedCandidateCapture bool
-	linkedCandidateParts   []string
-	linkedCandidateBytes   int
-	linkedCandidateOK      bool
-	capturingPreviousUser  bool
-	skipOrigins            GuardOriginSet
-	currentSegments        int
-	auxiliarySegments      int
-	sequence               int
+	envelope              *RequestEnvelope
+	maxSegments           int
+	currentUserBytes      int
+	auxiliaryBytes        int
+	capturingPreviousUser bool
+	skipOrigins           GuardOriginSet
+	currentSegments       int
+	auxiliarySegments     int
+	sequence              int
 }
 
 func (b *envelopeBuilder) shouldSkipOrigin(origin SegmentOrigin) bool {
@@ -955,12 +780,6 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 		segmentCount = &b.currentSegments
 	}
 	originalBytes := len(text)
-	if origin == OriginCurrentUser {
-		b.recordExactCurrentUser(text)
-	}
-	if origin == OriginHistory && b.linkedCandidateCapture {
-		b.recordLinkedCandidate(text)
-	}
 	fieldLimit := b.auxiliaryBytes
 	if origin == OriginCurrentUser || origin == OriginHistory {
 		fieldLimit = max(b.currentUserBytes, b.auxiliaryBytes)
@@ -972,10 +791,6 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 		return
 	}
 	segmentOverflow := !tentativeSkippedHistory && b.maxSegments > 0 && *segmentCount >= b.maxSegments
-	safetyPriority, safetyEvidence := 0, ""
-	if origin == OriginCurrentUser && (originalBytes > fieldLimit || segmentOverflow) && !b.exactSourceOK {
-		safetyPriority, safetyEvidence = scanPlainTextPriorityWithWindow(text, b.scanChunkBytes, b.scanOverlapBytes, b.priorityScanner)
-	}
 	text = limitScanTextExact(text, fieldLimit)
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -987,8 +802,6 @@ func (b *envelopeBuilder) append(origin SegmentOrigin, role string, text string)
 	truncated := fieldLimit > 0 && originalBytes > fieldLimit
 	segment := Segment{
 		Origin: origin, Role: strings.ToLower(strings.TrimSpace(role)), Text: text, Sequence: b.sequence, Truncated: truncated, Trust: SegmentTrustClientSupplied,
-		SafetyEvidence: safetyEvidence,
-		SafetyPriority: safetyPriority,
 	}
 	if segmentOverflow {
 		b.markTruncated(origin)
@@ -1018,17 +831,9 @@ func (b *envelopeBuilder) mergeCurrentUserOverflow(segment Segment, fieldLimit i
 			continue
 		}
 		combined := current.Text + "\n" + segment.Text
-		evidence := strings.TrimSpace(current.SafetyEvidence)
-		priority := current.SafetyPriority
-		if candidate := strings.TrimSpace(segment.SafetyEvidence); candidate != "" && (evidence == "" || segment.SafetyPriority > priority) {
-			evidence = candidate
-			priority = segment.SafetyPriority
-		}
 		current.Text = limitScanTextExact(combined, fieldLimit)
 		current.Sequence = segment.Sequence
 		current.Truncated = true
-		current.SafetyEvidence = evidence
-		current.SafetyPriority = priority
 		b.envelope.Segments[index] = current
 		return
 	}
@@ -1046,96 +851,6 @@ func (b *envelopeBuilder) markTruncated(origin SegmentOrigin) {
 	b.envelope.AuxiliaryTruncated = true
 }
 
-func (b *envelopeBuilder) recordExactCurrentUser(text string) {
-	if b == nil || !b.exactSourceOK || strings.TrimSpace(text) == "" {
-		return
-	}
-	separatorBytes := 0
-	if len(b.exactSourceParts) > 0 {
-		separatorBytes = 1
-	}
-	if len(text) > MaxGuardCurrentUserBytes-b.exactSourceBytes-separatorBytes {
-		b.exactSourceParts = nil
-		b.exactSourceBytes = 0
-		b.exactSourceOK = false
-		return
-	}
-	b.exactSourceParts = append(b.exactSourceParts, text)
-	b.exactSourceBytes += separatorBytes + len(text)
-}
-
-func (b *envelopeBuilder) beginLinkedCandidateCapture() {
-	if b == nil {
-		return
-	}
-	b.linkedCandidateParts = nil
-	b.linkedCandidateBytes = 0
-	b.linkedCandidateCapture = b.exactCapture
-	b.linkedCandidateOK = b.exactCapture
-}
-
-func (b *envelopeBuilder) recordLinkedCandidate(text string) {
-	if b == nil || !b.linkedCandidateCapture || !b.linkedCandidateOK || strings.TrimSpace(text) == "" {
-		return
-	}
-	separatorBytes := 0
-	if len(b.linkedCandidateParts) > 0 {
-		separatorBytes = 1
-	}
-	if len(text) > MaxGuardCurrentUserBytes-b.linkedCandidateBytes-separatorBytes {
-		b.linkedCandidateParts = nil
-		b.linkedCandidateBytes = 0
-		b.linkedCandidateOK = false
-		return
-	}
-	b.linkedCandidateParts = append(b.linkedCandidateParts, text)
-	b.linkedCandidateBytes += separatorBytes + len(text)
-}
-
-func (b *envelopeBuilder) discardLinkedCandidate() {
-	if b == nil {
-		return
-	}
-	b.linkedCandidateCapture = false
-	b.linkedCandidateParts = nil
-	b.linkedCandidateBytes = 0
-	b.linkedCandidateOK = false
-}
-
-func (b *envelopeBuilder) promoteLinkedCandidate() {
-	if b == nil {
-		return
-	}
-	defer b.discardLinkedCandidate()
-	if !b.exactCapture {
-		return
-	}
-	if !b.linkedCandidateOK || !b.exactSourceOK {
-		b.exactSourceParts = nil
-		b.exactSourceBytes = 0
-		b.exactSourceOK = false
-		return
-	}
-	if len(b.linkedCandidateParts) == 0 {
-		return
-	}
-	separatorBytes := 0
-	if len(b.exactSourceParts) > 0 {
-		separatorBytes = 1
-	}
-	if b.linkedCandidateBytes > MaxGuardCurrentUserBytes-b.exactSourceBytes-separatorBytes {
-		b.exactSourceParts = nil
-		b.exactSourceBytes = 0
-		b.exactSourceOK = false
-		return
-	}
-	parts := make([]string, 0, len(b.linkedCandidateParts)+len(b.exactSourceParts))
-	parts = append(parts, b.linkedCandidateParts...)
-	parts = append(parts, b.exactSourceParts...)
-	b.exactSourceParts = parts
-	b.exactSourceBytes += separatorBytes + b.linkedCandidateBytes
-}
-
 func (b *envelopeBuilder) finalize() {
 	if b == nil || b.envelope == nil {
 		return
@@ -1145,12 +860,6 @@ func (b *envelopeBuilder) finalize() {
 		MaxCurrentUserBytes: b.currentUserBytes,
 		MaxAuxiliaryBytes:   b.auxiliaryBytes,
 	}, max(b.currentUserBytes, b.auxiliaryBytes))
-	if bounded.CurrentUserTruncated && b.exactSourceOK && len(b.exactSourceParts) > 0 {
-		bounded.currentUserExactText = strings.TrimSpace(strings.Join(b.exactSourceParts, " "))
-	}
-	if bounded.CurrentUserTruncated && b.exactCapture && !b.exactSourceOK {
-		bounded.precheckIncomplete = true
-	}
 	*b.envelope = bounded
 }
 
@@ -1241,7 +950,6 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	for index, item := range items {
 		if index == previousUser {
 			b.capturingPreviousUser = true
-			b.beginLinkedCandidateCapture()
 		}
 		segmentStarts[index] = len(b.envelope.Segments)
 		if role := inputItemRole(item); role != "" {
@@ -1252,7 +960,6 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 		segmentEnds[index] = len(b.envelope.Segments)
 		if index == previousUser {
 			b.capturingPreviousUser = false
-			b.linkedCandidateCapture = false
 		}
 	}
 
@@ -1292,11 +999,9 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 	}
 	if firstCurrent < 0 || !isContinuationOnly(strings.Join(currentText, "\n")) {
 		dropTentativeHistory()
-		b.discardLinkedCandidate()
 		return
 	}
 	if previousUser < 0 {
-		b.discardLinkedCandidate()
 		return
 	}
 	for index := segmentStarts[previousUser]; index < segmentEnds[previousUser]; index++ {
@@ -1304,7 +1009,6 @@ func (b *envelopeBuilder) appendMessages(result gjson.Result) {
 			b.envelope.Segments[index].Linked = true
 		}
 	}
-	b.promoteLinkedCandidate()
 }
 
 type currentInputKind uint8

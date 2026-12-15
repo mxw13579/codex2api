@@ -1,75 +1,72 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { extractBalancedBody } from './sourceBoundary.mjs'
+import { normalizePromptFilterForm, promptFilterSavePayload } from './promptGuardSettings.ts'
 
-const promptFilterSource = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-const settingsSource = readFileSync(new URL('../pages/Settings.tsx', import.meta.url), 'utf8')
-const apiSource = readFileSync(new URL('../api.ts', import.meta.url), 'utf8')
-const typesSource = readFileSync(new URL('../types.ts', import.meta.url), 'utf8')
+const settings = {
+  prompt_filter_enabled: false,
+  prompt_filter_log_matches: true,
+  prompt_filter_custom_patterns: '[{"id":"old"}]',
+  prompt_filter_review_api_key: 'fixture',
+  prompt_filter_advanced_config: JSON.stringify({
+    guard: { mode: 'enforce' }, sidecar: { mode: 'shadow', base_url: 'http://127.0.0.1:18081' },
+    keyword_preblock: { mode: 'shadow', phrases: ['poster'], future: true },
+    enforcement: { conversation_lock_ttl_minutes: 30, future: false },
+    intelligence: { auto_add: true }, extra: 1,
+  }),
+}
 
-test('ordinary settings saves never submit a stale custom rule snapshot', () => {
-  const promptFilterPayload = extractBalancedBody(
-    promptFilterSource,
-    'function promptFilterSavePayload',
-    'Prompt Filter save payload builder',
-  )
-  assert.equal(promptFilterPayload.includes('delete payload.prompt_filter_custom_patterns'), true)
-
-  const settingsSaveStart = settingsSource.indexOf('const handleSaveSettings = async () =>')
-  const settingsSaveEnd = settingsSource.indexOf('\n  const handleTestImageStorage', settingsSaveStart)
-  assert.ok(settingsSaveStart >= 0, 'missing Settings save handler')
-  assert.ok(settingsSaveEnd > settingsSaveStart, 'missing Settings save handler boundary')
-  const settingsSave = settingsSource.slice(settingsSaveStart, settingsSaveEnd)
-  assert.equal(settingsSave.includes('delete payload.prompt_filter_custom_patterns'), true)
-  assert.equal(settingsSave.includes('api.updateSettings(payload)'), true)
+test('ordinary settings saves cannot submit stale rules, retired settings, or a prompt snapshot', () => {
+  const source = readFileSync(new URL('../pages/Settings.tsx', import.meta.url), 'utf8')
+  const save = source.slice(source.indexOf('const handleSaveSettings = async () =>'), source.indexOf('const handleTestImageStorage'))
+  assert.match(save, /Object.keys\(payload\)[\s\S]*key.startsWith\('prompt_filter_'\)\) delete payload\[key\][\s\S]*api.updateSettings\(payload\)/)
+  assert.match(source, /autoSaveBooleanField\('prompt_filter_enabled', checked\)/)
+  assert.doesNotMatch(source, /prompt_filter_(mode|review_|custom_patterns)/)
+  assert.deepEqual(promptFilterSavePayload(settings, settings), {})
+  assert.deepEqual(promptFilterSavePayload({ ...settings, prompt_filter_enabled: true }, settings), { prompt_filter_enabled: true })
 })
 
-test('explicit custom rule saves carry the raw expected snapshot', () => {
-  const rulesViewStart = promptFilterSource.indexOf('function RulesView(')
-  const saveStart = promptFilterSource.indexOf('const saveCustomPatterns = async')
-  const saveEnd = promptFilterSource.indexOf('\n  const startCreateCustomRule', saveStart)
-  assert.ok(rulesViewStart >= 0, 'missing rules view')
-  assert.ok(saveStart >= 0, 'missing custom rule save handler')
-  assert.ok(saveEnd > saveStart, 'missing custom rule save handler boundary')
-  const rulesViewBaseline = promptFilterSource.slice(rulesViewStart, saveStart)
-  const saveCustomPatterns = promptFilterSource.slice(saveStart, saveEnd)
-  assert.equal(rulesViewBaseline.includes('rules?.custom_patterns'), false)
-  assert.equal(
-    rulesViewBaseline.includes('parseJSONList<PromptFilterRule>(form.prompt_filter_custom_patterns)'),
-    true,
-  )
-  assert.equal(saveCustomPatterns.includes('prompt_filter_custom_patterns: JSON.stringify(next)'), true)
-  assert.equal(
-    saveCustomPatterns.includes("prompt_filter_custom_patterns_expected: form.prompt_filter_custom_patterns || '[]'"),
-    true,
-  )
-  assert.equal(typesSource.includes('prompt_filter_custom_patterns_expected?: string'), true)
+test('prompt settings submit only changed live fields and explicit override clears', () => {
+  const form = normalizePromptFilterForm(settings)
+  const doc = JSON.parse(form.prompt_filter_advanced_config)
+  doc.guard.mode = 'shadow'
+  doc.sidecar.mode = 'warn'
+  doc.intelligence.auto_add = false
+  doc.enforcement.terminal_categories = ['fixture']
+  doc.enforcement.local_severe_strike_enabled = true
+  doc.session = { enabled: true }
+  doc.risk = { enabled: true }
+  doc.enforcement.session_only_enforcement = null
+  doc.enforcement.cyb_strike_enabled = true
+  doc.output = { enabled: true, strict_only: true }
+  doc.intelligence.queries = ['fixture']
+  doc.sidecar.base_url = 'http://localhost:18081'
+  doc.keyword_preblock.mode = 'block'
+  doc.enforcement.conversation_lock_ttl_minutes = null
+  doc.template_block_enabled = true
+  form.prompt_filter_advanced_config = JSON.stringify(doc)
+  form.prompt_filter_log_matches = false
+  const payload = promptFilterSavePayload(form, settings)
+  assert.deepEqual(Object.keys(payload).sort(), ['prompt_filter_advanced_config', 'prompt_filter_log_matches'])
+  assert.equal(payload.prompt_filter_log_matches, false)
+  assert.deepEqual(JSON.parse(payload.prompt_filter_advanced_config), {
+    template_block_enabled: true, sidecar: { base_url: 'http://localhost:18081' },
+    keyword_preblock: { mode: 'block' },
+    enforcement: { conversation_lock_ttl_minutes: null, session_only_enforcement: null, cyb_strike_enabled: true },
+    output: { enabled: true, strict_only: true }, intelligence: { queries: ['fixture'] },
+  })
+  assert.equal(JSON.parse(settings.prompt_filter_advanced_config).intelligence.auto_add, true)
 })
 
-test('rule save conflicts refresh settings and rules without leaking a rejected promise', () => {
-  const saveStart = promptFilterSource.indexOf('const savePartialAndReload = async')
-  const saveEnd = promptFilterSource.indexOf('\n  const toggleBuiltin', saveStart)
-  assert.ok(saveStart >= 0, 'missing partial rule save handler')
-  assert.ok(saveEnd > saveStart, 'missing partial rule save handler boundary')
-  const saveHandler = promptFilterSource.slice(saveStart, saveEnd)
-  assert.equal(saveHandler.includes('catch (error)'), true)
-  assert.equal(saveHandler.includes('error instanceof AdminAPIError && error.status === 409'), true)
-  assert.equal(saveHandler.includes('api.getSettings()'), true)
-  assert.equal(saveHandler.includes('api.getPromptFilterRules()'), true)
-  assert.equal(saveHandler.includes("showToast(t('promptFilter.ruleSaveConflict'), 'warning')"), true)
-  assert.equal(apiSource.includes('export class AdminAPIError extends Error'), true)
-  assert.equal(apiSource.includes('throw new AdminAPIError(res.status,'), true)
-})
-
-test('an edit retained across a conflict re-finds the exact original rule by stable fingerprint', () => {
-  const rulesViewStart = promptFilterSource.indexOf('function RulesView(')
-  const rulesViewEnd = promptFilterSource.indexOf('\nfunction RulePatternTester', rulesViewStart)
-  assert.ok(rulesViewStart >= 0 && rulesViewEnd > rulesViewStart, 'missing rules view boundary')
-  const rulesView = promptFilterSource.slice(rulesViewStart, rulesViewEnd)
-  assert.equal(rulesView.includes('editingCustomOriginalFingerprint'), true)
-  assert.equal(rulesView.includes('setEditingCustomOriginalFingerprint(customRuleIdentity(rule))'), true)
-  assert.equal(rulesView.includes('customPatterns.findIndex((rule) => customRuleIdentity(rule) === editingCustomOriginalFingerprint)'), true)
-  assert.equal(rulesView.includes("showToast(t('promptFilter.ruleEditTargetMissing'), 'warning')"), true)
-  assert.equal(rulesView.includes('const [editingCustomIndex, setEditingCustomIndex]'), false)
+test('retired review, rule, test and cache operations have no API or UI entry points', () => {
+  const api = readFileSync(new URL('../api.ts', import.meta.url), 'utf8')
+  const page = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(api, /\/prompt-filter\/(review\/|rules|test|sidecar\/cache)/)
+  assert.doesNotMatch(page, /RulesView|RulePatternTester|testPromptFilter|prompt_filter_(mode|custom_patterns|review_|threshold)|exact_segment_cache|applyRecommendedProtection/)
+  assert.match(page, /<GuardV2Status filterEnabled=\{data.settings\?\.prompt_filter_enabled === true\}/)
+  assert.doesNotMatch(page, /localSevereStrikeEnabled|local_severe_strike_enabled|update\('(session|risk)'/)
+  assert.match(page, /<KeywordPreblockEditor/)
+  assert.match(page, /<PromptRequestRecords/)
+  assert.match(api, /export class AdminAPIError extends Error/)
+  assert.match(api, /throw new AdminAPIError\(res.status,/)
 })

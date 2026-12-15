@@ -642,7 +642,11 @@ func (h *Handler) sendNewAPIPolicyDecision(c *gin.Context, cfg promptfilter.Conf
 	if !verified {
 		return false
 	}
-	metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, decision, verdict, cfg, body, endpoint, model, "", policyContext.VerificationSecret)
+	eventID := ""
+	if isPromptRequestOnlyBlock(decision.ReasonCode) {
+		eventID = promptGuardPolicyEventID(c)
+	}
+	metadata := buildNewAPIPolicyDecisionMetadataWithSecret(policyContext.Identity, decision, verdict, cfg, body, endpoint, model, eventID, policyContext.VerificationSecret)
 	writeNewAPIPolicyDecisionHeaders(c, metadata)
 	if requestUsesAnthropicErrorEnvelope(c) {
 		message := localPromptBlockMessage(cfg)

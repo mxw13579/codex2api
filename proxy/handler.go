@@ -50,6 +50,9 @@ func upstreamErrorConsoleBody(body []byte) string {
 
 // Handler API 路由处理器
 type Handler struct {
+	matchTemplates  func([]string) bool // Defaults to the compiled local index.
+	guardV2         *guardV2Executor    // Direct injection for internal fixtures.
+	guardV2Control  *GuardV2Control
 	store           *auth.Store
 	configKeys      map[string]bool // 配置文件中的静态 key
 	db              *database.DB
@@ -3536,6 +3539,7 @@ func (h *Handler) authMiddleware() gin.HandlerFunc {
 func (h *Handler) authMiddlewareWithQuotaRead(allowQuotaRead bool) gin.HandlerFunc {
 	allowAnonymous := h.cfg != nil && h.cfg.AllowAnonymousV1
 	return func(c *gin.Context) {
+		h.requestGuardV2(c)
 		attachUserAgentAudit(c)
 		attachWsAcquireAudit(c)
 		attachUpstreamTrace(c, h.store)
@@ -4182,6 +4186,7 @@ func outputGuardHTTPGateArmed() bool {
 
 // Responses 处理 /v1/responses 请求（原生透传，增强输入验证）
 func (h *Handler) Responses(c *gin.Context) {
+	h.requestGuardV2(c)
 	badRequestRetry := newBadRequestRetryState(h.store.GetBadRequestRetryPolicy())
 	safePreflightSettings := safePreflightRuntimeSettings()
 	var safePreflight *safePreflightState
@@ -4228,6 +4233,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		MaxRequestBytes:       guardSnapshot.MaxRequestBytes,
 	})
 	h.capturePromptRequestIngress(c, rawBody)
+	h.captureGuardV2Ingress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
 	attachAgentProfile(c, AgentResponses, ingressRequestBody(c, rawBody))
 	var tierErr *Error
@@ -4293,7 +4299,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		rememberDaybreakRequest(c, rawBody)
 		rawBody, requestModel, mappedModel, mappingApplied = h.applyConfiguredModelMappingToBody(rawBody, supportedModels)
 	}
-	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
+	rawBody = normalizePromptCompactionHistory(c, rawBody)
 	setRawRequestBody(c, rawBody)
 
 	// Validate request
@@ -7160,6 +7166,7 @@ func (h *Handler) Responses(c *gin.Context) {
 
 // ResponsesCompact 处理 /v1/responses/compact 请求（非流式压缩接口，透传到上游 /responses/compact）
 func (h *Handler) ResponsesCompact(c *gin.Context) {
+	h.requestGuardV2(c)
 	h.responsesCompactWithBadRequestRetry(c, newBadRequestRetryState(h.store.GetBadRequestRetryPolicy()))
 }
 
@@ -7193,6 +7200,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		return
 	}
 	h.capturePromptRequestIngress(c, rawBody)
+	h.captureGuardV2Ingress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
 	attachAgentProfile(c, AgentResponses, ingressRequestBody(c, rawBody))
 	var tierErr *Error
@@ -7207,7 +7215,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	// 先让全局/渠道映射看到客户端原始模型（包括 -openai-compact 别名）；
 	// 没有命中映射时，再按兼容规则剥离后缀。
 	rawBody, requestModel, mappedModel, mappingApplied := h.applyConfiguredCompactModelMappingToBody(rawBody, supportedModels)
-	rawBody, _ = normalizePortableResponsesCompactionHistory(rawBody)
+	rawBody = normalizePromptCompactionHistory(c, rawBody)
 	setRawRequestBody(c, rawBody)
 
 	// Validate request
@@ -8195,6 +8203,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 
 // ChatCompletions 处理 OpenAI Chat Completions 请求，并在流式响应中发送协议保活。
 func (h *Handler) ChatCompletions(c *gin.Context) {
+	h.requestGuardV2(c)
 	badRequestRetry := newBadRequestRetryState(h.store.GetBadRequestRetryPolicy())
 	// 1. 读取请求体
 	rawBody, err := readRawRequestBody(c)
@@ -8225,6 +8234,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	attachAgentProfile(c, AgentChat, ingressRequestBody(c, rawBody))
 	h.capturePromptRequestIngress(c, rawBody)
+	h.captureGuardV2Ingress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, false)
 	var tierErr *Error
 	rawBody, tierErr = prepareUltrafastRequestWith(c, rawBody, requestFields)

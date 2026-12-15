@@ -1,12 +1,57 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { keywordDraft, keywordPatch, keywordCounts, keywordOutcome, keywordLines, keywordTestPayload } from './keywordPreblock.ts'
+import { parseLocalTemplateStatus } from './localTemplateStatus.ts'
+import { normalizePromptFilterForm, promptFilterSavePayload } from './promptGuardSettings.ts'
 
 import {
   parseAdvancedConfigDocument,
   patchAdvancedConfigDocument,
   readAdvancedConfigPath,
 } from '../types.ts'
+
+test('keyword edits preserve independent settings, future fields and disabled lists', () => {
+  const other = { template_block_enabled: true, sidecar: { mode: 'warn' }, review_adapter: { future: true }, guard: { mode: 'shadow' }, extra: 7 }
+  const group = { id: 'poster', all: ['blue', 'green'], future: 5 }
+  const raw = JSON.stringify({ ...other, keyword_preblock: { mode: 'block', phrases: ['poster'], groups: [group], extra: 4 } })
+  const disabled = patchAdvancedConfigDocument(raw, [keywordPatch('mode', 'off')])
+  assert.deepEqual(disabled.value, { ...other, keyword_preblock: { mode: 'off', phrases: ['poster'], groups: [group], extra: 4 } })
+  const draft = keywordDraft(disabled.value.keyword_preblock)
+  const edited = patchAdvancedConfigDocument(disabled.serialized, [keywordPatch('groups', [{ ...draft.groups[0], id: 'print' }]), keywordPatch('phrases', keywordLines(''))])
+  assert.deepEqual(edited.value.keyword_preblock.groups, [{ ...group, id: 'print' }])
+  const cleared = patchAdvancedConfigDocument(edited.serialized, [keywordPatch('groups', []), keywordPatch('mode', 'shadow')])
+  assert.deepEqual(cleared.value, { ...other, keyword_preblock: { mode: 'shadow', phrases: [], groups: [], extra: 4 } })
+})
+
+test('keyword drafts start empty, preserve editing lines and count normalized distinct entries per list', () => {
+  assert.deepEqual(keywordDraft(undefined), { mode: 'off', phrases: [], groups: [] })
+  const phrases = keywordLines('Blue   print\nblue\tPRINT\n```\n海报\n')
+  assert.equal(phrases.at(-1), '')
+  const draft = keywordDraft({ mode: 'shadow', phrases, groups: [{ id: 'a', all: ['blue', 'BLUE', 'green'] }] })
+  assert.deepEqual(keywordCounts(draft), { phrases: 2, groups: 1, members: 2 })
+  assert.equal(keywordDraft({ mode: 'future' }).mode, 'future')
+  assert.equal(keywordOutcome({ matched: false, mode: 'block' }), 'miss')
+  assert.equal(keywordOutcome({ matched: true, mode: 'block', phrase_index: 1 }), 'block')
+  assert.equal(keywordOutcome({ matched: true, mode: 'shadow', group_id: 'a' }), 'shadow')
+})
+
+test('keyword draft test sends only matcher fields and synthetic input, without changing the document', () => {
+  const config = { mode: 'shadow', phrases: [], groups: [{ id: 'print', all: ['blue', 'poster'] }] }
+  const draft = keywordDraft({ ...config, extra: true, groups: [{ ...config.groups[0], future: 1 }] })
+  assert.deepEqual(keywordTestPayload(draft, 'blue poster'), { keyword_preblock: config, text: 'blue poster' })
+  assert.equal(draft.groups[0].future, 1)
+})
+
+test('keyword editor translations have the same modes, outcomes and statistics placeholders', () => {
+  for (const lang of ['zh', 'zh-TW', 'en']) {
+    const strings = JSON.parse(readFileSync(new URL(`../locales/${lang}.json`, import.meta.url))).promptFilter.keywordPreblock
+    for (const mode of ['off', 'shadow', 'block']) assert.ok(strings.mode[mode])
+    for (const outcome of ['miss', 'shadow', 'block']) assert.ok(strings.result[outcome])
+    for (const name of ['checks', 'shadow_hits', 'blocks']) assert.ok(strings.stats.includes(`{{${name}}}`))
+    assert.ok(strings.warning.includes('Guard'))
+  }
+})
 
 test('advanced config parsing keeps invalid input distinct from defaults', () => {
   assert.deepEqual(parseAdvancedConfigDocument('{broken'), {
@@ -68,7 +113,23 @@ test('field-level advanced config patches preserve unknown nested fields and enu
   assert.equal(saved.sidecar.future_sidecar_option, 9)
 })
 
-test('Sidecar console exposes template blocking separately from the model channel', () => {
+test('local template status keeps effective switch, readiness and process counters independent', () => {
+  const sidecar = { template_checks: 0, template_blocks: 0, template_groups: 38, template_fingerprints: 55 }
+  for (const enabled of [true, false]) {
+    for (const healthy of [true, false]) {
+      const local = { source: 'local', enabled, healthy, sidecar }
+      assert.deepEqual(parseLocalTemplateStatus(local), local)
+    }
+  }
+  const local = { source: 'local', enabled: false, healthy: true, sidecar: { ...sidecar, template_checks: 12, template_blocks: 3 } }
+  assert.deepEqual(parseLocalTemplateStatus({ ...local, base_url: 'fixture', sidecar: { ...local.sidecar, detail: 'fixture' } }), local)
+  for (const invalid of [null, {}, { enabled: true, healthy: true, base_url: 'fixture', sidecar },
+    { ...local, source: 'sidecar' }, { ...local, healthy: 1 }, { ...local, enabled: 'true' }, { ...local, sidecar: null },
+    ...Object.keys(sidecar).flatMap(key => [undefined, -1, '0', 1.5, 2 ** 53].map(value => ({ ...local, sidecar: { ...sidecar, [key]: value } }))),
+  ]) assert.equal(parseLocalTemplateStatus(invalid), null)
+})
+
+test('template panel only requests local status and keeps the optional external connection separate', () => {
   const page = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
   const consoleSource = readFileSync(new URL('../components/PromptSidecarConsole.tsx', import.meta.url), 'utf8')
   assert.match(page, /advancedDocument\.value\?\.template_block_enabled === true/)
@@ -76,26 +137,45 @@ test('Sidecar console exposes template blocking separately from the model channe
   assert.match(page, /<PromptSidecarConsole\s+templateBlockEnabled=\{templateBlockEnabled\}/)
   assert.match(page, /onTemplateBlockChange=\{\(value\) => applyAdvancedPatches\(\[\{ path: \['template_block_enabled'\], value \}\]\)\}/)
   assert.match(consoleSource, /checked=\{templateBlockEnabled\}\s+onCheckedChange=\{onTemplateBlockChange\}\s+disabled=\{saving \|\| hasUnsavedError\}/)
-  assert.match(consoleSource, /checked=\{sidecarConfig\.enabled\}/)
-  assert.match(consoleSource, /metrics\?\.template_checks \?\? '-'/)
-  assert.match(consoleSource, /metrics\?\.template_blocks \?\? '-'/)
+  assert.doesNotMatch(consoleSource, /sidecarConfig|clearPromptFilterSidecarCache|normalizeSidecarPolicy|baseURL|guardV2|failurePolicy/)
+  assert.match(page, /path: \['sidecar', 'base_url'\]/)
+  const api = readFileSync(new URL('../api.ts', import.meta.url), 'utf8')
+  assert.match(api, /getLocalTemplateStatus:[^=]*=>\s*request<unknown>\('\/prompt-filter\/sidecar\/status'/)
+  assert.deepEqual([...consoleSource.matchAll(/api\.(\w+)\(/g)].map(match => match[1]), ['getLocalTemplateStatus'])
+  assert.match(consoleSource, /parseLocalTemplateStatus\(result\)/)
+  assert.match(consoleSource, /\[revision, saving\]/)
+  assert.match(consoleSource, /status\.enabled \? t\('promptFilter\.sidecarConsole\.enabled'/)
+  assert.match(consoleSource, /status\.healthy \? t\('promptFilter\.sidecarConsole\.ready'/)
+  for (const field of ['checks', 'blocks', 'groups', 'fingerprints']) {
+    assert.ok(consoleSource.includes(`metrics?.template_${field} ?? '-'`))
+  }
 
   for (const name of ['zh', 'zh-TW', 'en']) {
     const { promptFilter } = JSON.parse(readFileSync(new URL(`../locales/${name}.json`, import.meta.url), 'utf8'))
     assert.ok(promptFilter.templateBlockEnabled)
-    assert.match(promptFilter.help.templateBlockEnabled, /Guard Sidecar.*BGE.*Qwen/)
-    assert.match(promptFilter.extensions.sidecar.enabled, /模型通道|model channel/i)
-    assert.ok(promptFilter.sidecarConsole.templateChecks)
-    assert.ok(promptFilter.sidecarConsole.templateBlocks)
+    assert.match(promptFilter.views.sidecar, /本地|本機|Local/)
+    assert.match(promptFilter.help.templateBlockEnabled, /不需要 Sidecar|Neither check requires Sidecar/)
+    assert.match(promptFilter.guardV2.title, /外审|外審|external review/)
+    assert.doesNotMatch(promptFilter.guardV2Execution.degraded, /模板|範本|template/i)
+    for (const key of ['enabled', 'disabled', 'ready', 'notReady', 'unavailable', 'templateChecks', 'templateBlocks',
+      'templateGroups', 'templateFingerprints', 'counters', 'externalReview', 'address']) {
+      assert.ok(promptFilter.sidecarConsole[key]?.trim(), `${name}: ${key}`)
+    }
   }
 })
 
-test('template blocking round-trips independently of the model channel and preserves unknown fields', () => {
-  const original = { sidecar: { enabled: false, future_option: 7 }, guard: { mode: 'shadow' }, future_root: true }
+test('template blocking round-trips without resubmitting stale Sidecar or keyword settings', () => {
+  const original = { sidecar: { enabled: false, base_url: 'invalid-old-address', future_option: 7 },
+    keyword_preblock: { mode: 'block', phrases: ['orchid poster demo'] }, guard: { mode: 'shadow' }, future_root: true }
   let raw = JSON.stringify(original)
   for (const enabled of [true, false]) {
+    const settings = { prompt_filter_enabled: true, prompt_filter_advanced_config: raw }
     const result = patchAdvancedConfigDocument(raw, [{ path: ['template_block_enabled'], value: enabled }])
     assert.equal(result.ok, true)
+    const form = { ...normalizePromptFilterForm(settings), prompt_filter_advanced_config: result.serialized }
+    assert.deepEqual(promptFilterSavePayload(form, settings), {
+      prompt_filter_advanced_config: JSON.stringify({ template_block_enabled: enabled }),
+    })
     raw = result.serialized
     assert.deepEqual(parseAdvancedConfigDocument(raw).value, { ...original, template_block_enabled: enabled })
   }
@@ -151,17 +231,10 @@ test('review adapter patches preserve prompts, payload templates, and unknown fi
   assert.equal(saved.future_root, true)
 })
 
-test('Chinese locale labels do not expose internal policy enum values', () => {
+test('Chinese historical profile names do not expose internal enum values', () => {
   const locale = JSON.parse(readFileSync(new URL('../locales/zh.json', import.meta.url), 'utf8'))
-  assert.equal('sync' in locale.promptFilter.guard.performance.overflowModes, false)
-  const labels = [
-    ...['off', 'shadow', 'warn', 'enforce'].map((mode) => locale.promptFilter.guard.modes[mode].label),
-    ...['balanced', 'strict'].map((profile) => locale.promptFilter.guard.profiles[profile].label),
-    ...['shadow', 'warn', 'enforce'].map((mode) => locale.promptFilter.extensions.sidecar.modes[mode]),
-  ]
-  const internalValues = new Set(['off', 'shadow', 'warn', 'enforce', 'balanced', 'strict'])
-  for (const label of labels) {
-    assert.equal(internalValues.has(String(label).toLowerCase()), false, `internal enum leaked as label: ${label}`)
+  for (const profile of ['balanced', 'strict', 'research']) {
+    assert.notEqual(locale.promptFilter.guard.profiles[profile].label.toLowerCase(), profile)
   }
 })
 
@@ -259,33 +332,6 @@ test('Prompt Filter editor does not render runtime tuning controls', () => {
   }
 })
 
-test('Prompt Filter consolidates advanced controls and tests all configured review keys', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  assert.match(source, /advancedOpen/)
-  assert.match(source, /applyRecommendedProtection/)
-  assert.match(source, /test_all_keys: true/)
-  assert.match(source, /reviewTestResult\.results/)
-  assert.match(source, /openLearningReview/)
-  for (const fragment of [
-    'reviewTemplatesTitle',
-    'normalizationSimplifiedDesc',
-    'guard.simplifiedSummary',
-    'extensions.collapsedDesc',
-    'recommendedStrengthTitle',
-  ]) {
-    assert.equal(source.includes(fragment), true, `simplified protection control is missing: ${fragment}`)
-  }
-	  const reviewPanel = source.indexOf("t('promptFilter.reviewServiceSummary')")
-	  const reviewTemplates = source.indexOf("t('promptFilter.reviewTemplatesTitle')")
-	  const expertPanel = source.indexOf("t('promptFilter.expertSettingsSummary')")
-	  assert.ok(reviewPanel >= 0, 'missing model review panel')
-	  assert.ok(reviewTemplates >= 0, 'missing review request templates')
-	  assert.ok(expertPanel >= 0, 'missing expert settings panel')
-	  assert.ok(source.indexOf('exact_segment_cache_entries', expertPanel) > expertPanel, 'missing segment cache entries input in expert settings')
-	  assert.ok(source.indexOf('exact_segment_cache_ttl_seconds', expertPanel) > expertPanel, 'missing segment cache TTL input in expert settings')
-	  assert.ok(reviewTemplates > reviewPanel && reviewTemplates < expertPanel, 'review request templates must stay inside the model review section')
-})
-
 test('conversation CY locks expose a bounded automatic expiry control', () => {
   const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
   assert.match(source, /conversation_lock_ttl_hours: 168/)
@@ -296,59 +342,9 @@ test('conversation CY locks expose a bounded automatic expiry control', () => {
   assert.match(source, /min=\{1\} max=\{1440\}/)
 })
 
-test('review prompt defaults are owned by the backend rather than duplicated in the UI', () => {
-  const frontendSource = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const backendSource = readFileSync(new URL('../../../security/promptfilter/review.go', import.meta.url), 'utf8')
-  assert.equal(frontendSource.includes('const defaultReviewSystemPrompt'), false)
-  assert.match(frontendSource, /system_prompt: ''/)
-  assert.match(frontendSource, /reviewSystemPromptPlaceholder/)
-  assert.match(backendSource, /const DefaultReviewSystemPrompt = `/)
-})
-
-test('Prompt Filter rule tester renders the final GuardPipeline decision metadata', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const requiredFragments = [
-    'result.decision?.action',
-    'decision?.audit_score',
-    'decision?.primary_origin',
-    'decision?.reason_code',
-    'decision?.strike_eligible',
-    'result.protocol',
-    'result.provider',
-  ]
-  for (const fragment of requiredFragments) {
-    assert.equal(source.includes(fragment), true, `GuardPipeline test metadata is not rendered: ${fragment}`)
-  }
-})
-
-test('Prompt Filter exposes explicit review scope and live connection testing', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const requiredFragments = [
-    "request_mode: 'moderations'",
-    "scope: 'all_requests'",
-    "'local_candidates'",
-    "value: 'chat_completions'",
-    "['review_adapter', key]",
-    'api.testPromptReview',
-    'reviewScopeHint',
-    '{{user_prompt}}',
-  ]
-  for (const fragment of requiredFragments) {
-    assert.equal(source.includes(fragment), true, `full-request review control is missing: ${fragment}`)
-  }
-})
-
-test('terminal enforcement exposes clean-review model exemptions', () => {
+test('conversation lock is independent of retired terminal scoring', () => {
   const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
   const zh = JSON.parse(readFileSync(new URL('../locales/zh.json', import.meta.url), 'utf8'))
-  assert.match(source, /terminal_bypass_models: \['codex-auto-review'\]/)
-  assert.match(source, /terminalBypassModelsText/)
-  assert.match(source, /update\('enforcement', \{ terminal_bypass_models:/)
-  assert.match(zh.promptFilter.terminalBypassModelsHint, /二审明确通过后可以清除本地终局命中/)
-  assert.match(source, /approval_review_models: \['codex-auto-review'\]/)
-  assert.match(source, /update\('enforcement', \{ approval_review_models:/)
-  assert.match(zh.promptFilter.approvalReviewModelsHint, /gpt-5\.6-luna/)
-  assert.match(zh.promptFilter.help.approvalReviewModels, /approval_review_model_untrusted/)
   assert.match(source, /conversation_lock_enabled: true/)
   assert.match(source, /update\('enforcement', \{ conversation_lock_enabled: next \}\)/)
   assert.match(source, /<SwitchField[^>]+conversationLockEnabled/)
@@ -370,66 +366,5 @@ test('local block message editor round-trips through enforcement config', () => 
     assert.equal(typeof locale.promptFilter.localBlockMessage, 'string')
     assert.equal(typeof locale.promptFilter.localBlockMessagePlaceholder, 'string')
     assert.equal(typeof locale.promptFilter.help.localBlockMessage, 'string')
-  }
-})
-
-test('Moderations review exposes sub2api-compatible category thresholds', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const requiredFragments = [
-    'moderation_thresholds',
-    "'harassment/threatening': 0.90",
-    "'self-harm/intent': 0.85",
-    "'sexual/minors': 0.65",
-    'resetModerationThresholds',
-    'reviewTestResult.highest_category',
-  ]
-  for (const fragment of requiredFragments) {
-    assert.equal(source.includes(fragment), true, `Moderations threshold control is missing: ${fragment}`)
-  }
-})
-
-test('adaptive model review is a single switch with an explicit low-latency safety policy', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const zh = JSON.parse(readFileSync(new URL('../locales/zh.json', import.meta.url), 'utf8'))
-  assert.match(source, /\['adaptive_review', 'enabled'\]/)
-  assert.match(source, /adaptiveReview\.enabled/)
-  assert.match(source, /\['adaptive_review', 'min_clean_reviews'\], value: 3/)
-  assert.match(source, /\['adaptive_review', 'min_observation_hours'\], value: 1/)
-  assert.match(zh.promptFilter.adaptiveReview.description, /新用户先完整复核/)
-  assert.match(zh.promptFilter.adaptiveReview.defaults, /\{\{minClean\}\} 次.*\{\{hours\}\} 小时.*\{\{sample\}\}%.*\{\{forceHours\}\} 小时/)
-})
-
-test('segment cache inputs show backend defaults and session-only keys exist in every locale', () => {
-  const source = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
-  const placeholderAfter = (fragment) => {
-    const start = source.indexOf(`updateExpertSegmentCache('${fragment}'`)
-    assert.ok(start >= 0, `missing segment cache input: ${fragment}`)
-    const input = source.lastIndexOf('<OptionalNumberInput', start)
-    return /placeholder="(\d+)"/.exec(source.slice(input, start))?.[1]
-  }
-  // Placeholders describe the backend defaults (GuardPerformanceConfig 4096 / 600);
-  // the recommended-protection preset keeps writing 32768 / 1800.
-  assert.equal(placeholderAfter('exact_segment_cache_entries'), '4096')
-  assert.equal(placeholderAfter('exact_segment_cache_ttl_seconds'), '600')
-  assert.match(source, /\['guard', 'performance', 'exact_segment_cache_entries'\], value: 32768/)
-  assert.match(source, /\['guard', 'performance', 'exact_segment_cache_ttl_seconds'\], value: 1800/)
-
-  for (const name of ['zh', 'en', 'zh-TW']) {
-    const locale = JSON.parse(readFileSync(new URL(`../locales/${name}.json`, import.meta.url), 'utf8'))
-    const { guard, help } = locale.promptFilter
-    for (const key of [
-      'segmentCacheTitle',
-      'segmentCacheDescription',
-      'segmentCacheEnabled',
-      'segmentCacheEnabledHint',
-      'segmentCacheEntries',
-      'segmentCacheEntriesHint',
-      'segmentCacheTtlSeconds',
-      'segmentCacheTtlSecondsHint',
-    ]) {
-      assert.equal(typeof guard[key], 'string', `${name}: missing promptFilter.guard.${key}`)
-    }
-    assert.equal(typeof locale.promptFilter.sessionOnlyEnforcement, 'string', `${name}: missing promptFilter.sessionOnlyEnforcement`)
-    assert.equal(typeof help.sessionOnlyEnforcement, 'string', `${name}: missing promptFilter.help.sessionOnlyEnforcement`)
   }
 })

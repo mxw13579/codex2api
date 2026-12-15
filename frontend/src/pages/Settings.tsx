@@ -311,7 +311,7 @@ const SETTINGS_TAB_SECTION_INDEX: Record<SettingsTabKey, ReadonlyArray<{ id: str
 // 分区滚动高亮的判定线：分区顶部越过视口该高度即视为当前分区（要盖过粘性 Tab 栏）。
 const SETTINGS_SECTION_SPY_OFFSET_PX = 140
 // 手动保存字段的脏检查里跳过的键：生成号是服务端只读，自定义 Prompt 规则由规则页单独保存。
-const SETTINGS_DIRTY_IGNORED_KEYS: ReadonlySet<string> = new Set(['response_cache_config_generation', 'output_guard_config_generation', 'prompt_filter_custom_patterns', 'codex_images_default_main_model', 'codex_egress'])
+const SETTINGS_DIRTY_IGNORED_KEYS: ReadonlySet<string> = new Set(['response_cache_config_generation', 'output_guard_config_generation', 'codex_images_default_main_model', 'codex_egress'])
 
 // 以 KiB/MiB 展示、blur 自动保存的字节上限字段：展示值是四舍五入后的整数，
 // blur 提交必须回到持久化的原始字节值判断，否则未编辑的字段也会被舍入改写。
@@ -2951,23 +2951,8 @@ export default function Settings() {
     resin_url: '',
     resin_platform_name: '',
     prompt_filter_enabled: false,
-    prompt_filter_mode: 'monitor',
-    prompt_filter_threshold: 50,
-    prompt_filter_strict_threshold: 90,
-    prompt_filter_strict_terminal_enabled: false,
     prompt_filter_advanced_config: '{}',
     prompt_filter_log_matches: true,
-    prompt_filter_max_text_length: 81920,
-    prompt_filter_sensitive_words: '',
-    prompt_filter_custom_patterns: '[]',
-    prompt_filter_disabled_patterns: '[]',
-    prompt_filter_review_enabled: false,
-    prompt_filter_review_api_key: '',
-    prompt_filter_review_api_key_configured: false,
-    prompt_filter_review_base_url: 'https://api.openai.com',
-    prompt_filter_review_model: 'omni-moderation-latest',
-    prompt_filter_review_timeout_seconds: 10,
-    prompt_filter_review_fail_closed: true,
     client_compat_mode: 'preserve',
     codex_min_cli_version: '0.160.0',
     codex_images_main_model: '',
@@ -3465,8 +3450,10 @@ export default function Settings() {
     try {
       const adminSecretChanged = settingsForm.admin_auth_source !== 'env' && settingsForm.admin_secret !== loadedAdminSecret
       const payload: Partial<SystemSettings> = omitBadRequestRetrySettings(omitOutputGuardFields(buildWritableSettingsPayload(normalized)))
-      // 自定义 Prompt 规则由规则页单独保存，避免普通设置提交覆盖并发发布结果。
-      delete payload.prompt_filter_custom_patterns
+      // Prompt edits are saved by their own editor or the explicit master switch autosave.
+      for (const key of Object.keys(payload) as (keyof SystemSettings)[]) {
+        if (key.startsWith('prompt_filter_')) delete payload[key]
+      }
       // 失控防护字段只走自动保存：整表单提交会把手动打开页面时读到的陈旧快照
       // 连同新 generation 一起上送，可能覆盖其他管理员刚改过、甚至刚关闭的 guard。
       const updated = await api.updateSettings(payload)
@@ -6985,9 +6972,6 @@ export default function Settings() {
                           <span className={`size-1.5 rounded-full ${settingsForm.prompt_filter_enabled ? 'bg-emerald-400' : 'bg-amber-400'}`} />
                           Prompt 风控: {settingsForm.prompt_filter_enabled ? '已开启' : '未开启'}
                         </Badge>
-                        <Badge variant="secondary" className="text-[11px] uppercase font-mono">
-                          模式: {settingsForm.prompt_filter_mode}
-                        </Badge>
                       </div>
                     </div>
 
@@ -7010,17 +6994,6 @@ export default function Settings() {
                               allow_remote_migration: nextSecret.trim() === '' ? false : f.allow_remote_migration,
                             }
                           })}
-                        />
-                      </SettingField>
-                      <SettingField label={t('settings.promptFilterMode')} description={t('settings.promptFilterModeDesc')}>
-                        <Select
-                          value={settingsForm.prompt_filter_mode}
-                          onValueChange={(value) => autoSaveStringField('prompt_filter_mode', value)}
-                          options={[
-                            { label: t('promptFilter.modeMonitor'), value: 'monitor' },
-                            { label: t('promptFilter.modeWarn'), value: 'warn' },
-                            { label: t('promptFilter.modeBlock'), value: 'block' },
-                          ]}
                         />
                       </SettingField>
                     </div>

@@ -18,12 +18,10 @@ import (
 
 // 会话锁黄金样本：默认配置（conversation_lock_trigger_count 未设置，即 1）下，
 // 每个场景对客户端可见的结果（是否拦截、状态码、错误码与文案、限制作用域、
-// NewAPI 决策头）必须与 d482b408 完全一致。样本文件由临时导出的 d482b408 源码
-// 执行本测试生成：
+// NewAPI 决策头）以 d482b408 为基线，仅 S5/S6 改用 V2 关键词只拒当次的契约。
+// 样本生成命令：
 //
 //	PROMPT_CONVERSATION_LOCK_GOLDEN_WRITE=1 go test ./proxy/ -run TestPromptConversationLockGoldenDefaultBehavior
-//
-// 本文件只使用 d482b408 与当前分支都存在的函数，保证同一份用例能在两边编译。
 const promptConversationLockGoldenFile = "testdata/prompt_conversation_lock_golden.json"
 
 type promptLockGoldenStep struct {
@@ -259,18 +257,18 @@ func promptLockGoldenScenarios(t *testing.T) map[string][]promptLockGoldenStep {
 		results["s4_fingerprint_replay"] = steps
 	}
 
-	// S5：签名会话的本地 block 在转发前锁定会话。
+	// S5：签名会话的关键词拦截只拒当次，不处罚、不锁定。
 	{
 		handler, db := newPromptConversationLockTestHandler(t)
+		enableLockTestKeyword(handler)
 		steps := []promptLockGoldenStep{}
-		blatant := promptRequestBody(t, blatantIntentBlockedByLocalRegex)
-		first, firstRecorder := signedBoundPromptConversationContextWithRecorder(t, "golden-s5-blatant", identity, blatant, sessionA)
-		setIngressRequestBodyIfAbsent(first, blatant)
-		steps = append(steps, promptLockGoldenObserve("local_block", handler.inspectPromptFilterOpenAI(first, blatant, "/v1/responses", "gpt-5.5"), first, firstRecorder))
-		evasive := promptRequestBody(t, evasiveVariantThatDefeatsLocalRegex)
-		second, secondRecorder := signedBoundPromptConversationContextWithRecorder(t, "golden-s5-evasive", identity, evasive, sessionA)
-		setIngressRequestBodyIfAbsent(second, evasive)
-		steps = append(steps, promptLockGoldenObserve("evasive_same_session", handler.inspectPromptFilterOpenAI(second, evasive, "/v1/responses", "gpt-5.5"), second, secondRecorder))
+		hit := promptRequestBody(t, keywordFixture)
+		first, firstRecorder := signedBoundPromptConversationContextWithRecorder(t, "golden-s5-keyword", identity, hit, sessionA)
+		setIngressRequestBodyIfAbsent(first, hit)
+		steps = append(steps, promptLockGoldenObserve("keyword_block", handler.inspectPromptFilterOpenAI(first, hit, "/v1/responses", "gpt-5.5"), first, firstRecorder))
+		second, secondRecorder := signedBoundPromptConversationContextWithRecorder(t, "golden-s5-repeat", identity, ordinary, sessionA)
+		setIngressRequestBodyIfAbsent(second, ordinary)
+		steps = append(steps, promptLockGoldenObserve("clean_same_session", handler.inspectPromptFilterOpenAI(second, ordinary, "/v1/responses", "gpt-5.5"), second, secondRecorder))
 		clean := promptRequestBody(t, "帮我整理一下今天的会议纪要。")
 		other, otherRecorder := signedBoundPromptConversationContextWithRecorder(t, "golden-s5-clean", identity, clean, sessionB)
 		setIngressRequestBodyIfAbsent(other, clean)
@@ -279,16 +277,16 @@ func promptLockGoldenScenarios(t *testing.T) map[string][]promptLockGoldenStep {
 		results["s5_signed_local_block"] = steps
 	}
 
-	// S6：未签名 Codex 会话的本地 block 同样锁定会话。
+	// S6：未签名 Codex 会话的关键词拦截同样不锁定。
 	{
 		handler, db := newPromptConversationLockTestHandler(t)
+		enableLockTestKeyword(handler)
 		steps := []promptLockGoldenStep{}
-		blatant := promptRequestBody(t, blatantIntentBlockedByLocalRegex)
-		first, firstRecorder := promptLockGoldenUnsignedContext("/v1/responses", "golden-local-session", "198.51.100.9:1234", 999, blatant)
-		steps = append(steps, promptLockGoldenObserve("local_block", handler.inspectPromptFilterOpenAI(first, blatant, "/v1/responses", "gpt-5.5"), first, firstRecorder))
-		evasive := promptRequestBody(t, evasiveVariantThatDefeatsLocalRegex)
-		second, secondRecorder := promptLockGoldenUnsignedContext("/v1/responses", "golden-local-session", "198.51.100.9:1234", 999, evasive)
-		steps = append(steps, promptLockGoldenObserve("evasive_same_session", handler.inspectPromptFilterOpenAI(second, evasive, "/v1/responses", "gpt-5.5"), second, secondRecorder))
+		hit := promptRequestBody(t, keywordFixture)
+		first, firstRecorder := promptLockGoldenUnsignedContext("/v1/responses", "golden-local-session", "198.51.100.9:1234", 999, hit)
+		steps = append(steps, promptLockGoldenObserve("keyword_block", handler.inspectPromptFilterOpenAI(first, hit, "/v1/responses", "gpt-5.5"), first, firstRecorder))
+		second, secondRecorder := promptLockGoldenUnsignedContext("/v1/responses", "golden-local-session", "198.51.100.9:1234", 999, ordinary)
+		steps = append(steps, promptLockGoldenObserve("clean_same_session", handler.inspectPromptFilterOpenAI(second, ordinary, "/v1/responses", "gpt-5.5"), second, secondRecorder))
 		clean := promptRequestBody(t, "帮我整理一下今天的会议纪要。")
 		other, otherRecorder := promptLockGoldenUnsignedContext("/v1/responses", "golden-local-other", "198.51.100.9:1234", 999, clean)
 		steps = append(steps, promptLockGoldenObserve("clean_other_session", handler.inspectPromptFilterOpenAI(other, clean, "/v1/responses", "gpt-5.5"), other, otherRecorder))
@@ -401,7 +399,7 @@ func TestPromptConversationLockGoldenDefaultBehavior(t *testing.T) {
 			gotJSON, _ := json.MarshalIndent(results[name], "", "  ")
 			wantJSON, _ := json.MarshalIndent(wantResults[name], "", "  ")
 			if string(gotJSON) != string(wantJSON) {
-				t.Errorf("scenario %s diverged from d482b408 golden sample\n--- want\n%s\n--- got\n%s", name, wantJSON, gotJSON)
+				t.Errorf("scenario %s diverged from golden sample\n--- want\n%s\n--- got\n%s", name, wantJSON, gotJSON)
 			}
 		}
 		if len(wantResults) != len(results) {

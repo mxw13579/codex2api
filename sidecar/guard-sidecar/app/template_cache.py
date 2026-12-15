@@ -1,15 +1,12 @@
-"""Layer -1: In-process dual-mode LRU cache with Unicode de-obfuscation and dynamic-ID normalization."""
+"""Standalone L0 text preparation and deterministic sampling for offline_verify."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-import threading
-import time
 import unicodedata
-from collections import OrderedDict
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 # Zero-width, bidi override, soft-hyphen, BOM, and non-whitespace ASCII control chars.
 _INVISIBLE_CHARS_RE = re.compile(
@@ -128,52 +125,3 @@ def build_cache_key(
 
     raw = json.dumps(key_tuple, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
-
-
-class TemplateLRUCache:
-    """Thread-safe bounded LRU cache with per-entry TTL."""
-
-    def __init__(
-        self,
-        max_entries: int = 32768,
-        ttl_seconds: float = 1800.0,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self._max_entries = max(1, int(max_entries))
-        self._ttl_seconds = max(0.0, float(ttl_seconds))
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._store: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
-
-    def get(self, key: str) -> Optional[dict[str, Any]]:
-        now = self._clock()
-        with self._lock:
-            entry = self._store.get(key)
-            if entry is None:
-                return None
-            expires_at, value = entry
-            if now >= expires_at:
-                del self._store[key]
-                return None
-            self._store.move_to_end(key)
-            return dict(value)
-
-    def set(self, key: str, value: Mapping[str, Any]) -> None:
-        expires_at = self._clock() + self._ttl_seconds
-        payload = dict(value)
-        with self._lock:
-            if key in self._store:
-                self._store.move_to_end(key)
-            self._store[key] = (expires_at, payload)
-            while len(self._store) > self._max_entries:
-                self._store.popitem(last=False)
-
-    def size(self) -> int:
-        with self._lock:
-            return len(self._store)
-
-    def clear(self) -> int:
-        with self._lock:
-            count = len(self._store)
-            self._store.clear()
-            return count

@@ -1300,6 +1300,7 @@ func multipartFileToDataURL(fileHeader *multipart.FileHeader) (string, error) {
 }
 
 func (h *Handler) ImagesGenerations(c *gin.Context) {
+	h.requestGuardV2(c)
 	badRequestRetry := newBadRequestRetryState(h.store.GetBadRequestRetryPolicy())
 	releaseImage, admitted := admitDirectImageExecution(c)
 	if !admitted {
@@ -1348,6 +1349,7 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 
 	style := strings.TrimSpace(gjson.GetBytes(rawBody, "style").String())
 	promptForRequest := AppendImageStyleToPrompt(prompt, style)
+	h.captureGuardV2Ingress(c, rawBody)
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/images/generations", imageModel) {
 		return
 	}
@@ -1385,6 +1387,7 @@ func (h *Handler) ImagesGenerations(c *gin.Context) {
 }
 
 func (h *Handler) ImagesEdits(c *gin.Context) {
+	h.requestGuardV2(c)
 	badRequestRetry := newBadRequestRetryState(h.store.GetBadRequestRetryPolicy())
 	releaseImage, admitted := admitDirectImageExecution(c)
 	if !admitted {
@@ -1468,7 +1471,11 @@ func (h *Handler) imagesEditsFromMultipartWithBadRequestRetry(c *gin.Context, ba
 
 	style := strings.TrimSpace(c.PostForm("style"))
 	promptForRequest := AppendImageStyleToPrompt(prompt, style)
-	if h.inspectPromptFilterTextOpenAI(c, promptForRequest, "/v1/images/edits", imageModel) {
+	// Keep the combined prompt for template matching, but do not
+	// match keyword groups across fields or against the injected style label.
+	if h.inspectPromptFilterTextOpenAI(c, promptForRequest, "/v1/images/edits", imageModel,
+		promptfilter.KeywordPreblockSegment{Source: "prompt", Text: prompt},
+		promptfilter.KeywordPreblockSegment{Source: "style", Text: style}) {
 		return
 	}
 	if h.enforceAPIKeyLimitsAndReply(c, imageModel) {
@@ -1634,6 +1641,7 @@ func (h *Handler) imagesEditsFromJSONWithBadRequestRetry(c *gin.Context, badRequ
 
 	style := strings.TrimSpace(gjson.GetBytes(rawBody, "style").String())
 	promptForRequest := AppendImageStyleToPrompt(prompt, style)
+	h.captureGuardV2Ingress(c, rawBody)
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/images/edits", imageModel) {
 		return
 	}

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -521,68 +522,49 @@ func TestSignedConversationLockSeparatesNewAPIChannels(t *testing.T) {
 	}
 }
 
-// 纯外部审核命中(如 moderation 分类阈值越线)与 fail-closed 审核失败没有本地
-// 检测证据,只应拒绝当次请求;本地规则命中才升级为会话锁(issue #527)。
 func TestReviewOnlyBlockDoesNotLockConversation(t *testing.T) {
 	handler, db := newPromptConversationLockTestHandler(t)
 	body := []byte(`{"model":"gpt-5.5","input":"ordinary request"}`)
-	fingerprint := "fedcba9876543210fedcba9876543210"
-	identity := newAPIIdentity{UserID: "42", ClientIP: "203.0.113.8"}
-
-	reviewOnlyVerdict := promptfilter.Verdict{
-		Enabled: true, Action: promptfilter.ActionBlock,
-		Reviewed: true, ReviewFlagged: true, ReviewModel: "omni-moderation-latest",
-	}
-	reviewOnlyDecision := finalizePromptGuardDecision(promptfilter.Decision{
-		Enabled: true, Mode: promptfilter.GuardModeEnforce, Action: promptfilter.ActionBlock,
-	}, reviewOnlyVerdict)
-	if reviewOnlyDecision.PrimaryDetector != promptGuardDetectorExternalReview {
-		t.Fatalf("review-only decision detector = %q", reviewOnlyDecision.PrimaryDetector)
-	}
-	reviewOnly := signedBoundNewAPIPolicyContext(t, "review-only-block", identity, body, 101, "gateway-a", "gateway-a-secret", fingerprint)
-	setIngressRequestBodyIfAbsent(reviewOnly, body)
-	cfg := handler.promptFilterConfigForRequest(reviewOnly)
-	if handler.lockPromptConversationOnLocalBlock(reviewOnly, cfg, body, "/v1/responses", "gpt-5.5", reviewOnlyDecision, reviewOnlyVerdict) {
-		t.Fatal("review-only block claimed to lock the conversation")
-	}
-	waitPromptConversationLockPersisted(t, handler)
-	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint)); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("review-only block created a conversation lock: %v", err)
-	}
-
-	failClosedVerdict := promptfilter.Verdict{
-		Enabled: true, Action: promptfilter.ActionBlock,
-		Reviewed: true, ReviewError: "review request failed: status 500",
-	}
-	failClosed := signedBoundNewAPIPolicyContext(t, "review-fail-closed", identity, body, 101, "gateway-a", "gateway-a-secret", fingerprint)
-	setIngressRequestBodyIfAbsent(failClosed, body)
-	if handler.lockPromptConversationOnLocalBlock(failClosed, cfg, body, "/v1/responses", "gpt-5.5", promptfilter.Decision{Enabled: true}, failClosedVerdict) {
-		t.Fatal("fail-closed review error claimed to lock the conversation")
-	}
-	waitPromptConversationLockPersisted(t, handler)
-	if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint)); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("fail-closed review error created a conversation lock: %v", err)
+	for _, tc := range []struct {
+		id          string
+		verdict     guardV2Verdict
+		unavailable string
+		status      int
+	}{
+		{"review-only-block", guardV2Violation, "", http.StatusBadRequest},
+		{"review-incomplete", guardV2Missing, "", http.StatusServiceUnavailable},
+		{"review-outage", guardV2Missing, "provider", http.StatusOK},
+	} {
+		calls := 0
+		handler.guardV2 = fixtureV2Executor(func(_ context.Context, req guardV2Request) (guardV2Reply, error) {
+			calls++
+			return guardV2Reply{Header: req.Header, Coverage: guardV2Coverage{Text: tc.verdict}, Unavailable: tc.unavailable}, nil
+		})
+		c, w := promptLockSigned(t, tc.id, promptLockSessionB, body)
+		blocked := handler.inspectPromptFilterOpenAI(c, body, "/v1/responses", "gpt-5.5")
+		if calls != 1 || blocked != (tc.status != http.StatusOK) || w.Code != tc.status || promptRequestSecurityState(c).guardV2Degraded != (tc.unavailable != "") {
+			t.Fatalf("%s: calls=%d blocked=%v status=%d body=%s", tc.id, calls, blocked, w.Code, w.Body.String())
+		}
+		if tc.verdict == guardV2Violation {
+			m := policyDecisionMetadataFromHeaders(w.Header())
+			if m.ReasonCode != guardV2BlockReasonCode || m.StrikeEligible || m.DecisionID == "" {
+				t.Fatalf("unexpected V2 block: %+v", m)
+			}
+		} else {
+			assertNoPromptPolicyPenaltyHeaders(t, w.Header())
+		}
+		assertNoPromptInputLocks(t, handler)
+		if _, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(promptLockSessionB)); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%s created a conversation lock: %v", tc.id, err)
+		}
 	}
 
-	localVerdict := promptfilter.Verdict{
-		Enabled: true, Action: promptfilter.ActionBlock,
-		Matched: []promptfilter.Match{{Name: "terminal-rule", Weight: 100, Category: "intrusion"}},
-	}
-	localDecision := finalizePromptGuardDecision(promptfilter.Decision{
-		Enabled: true, Mode: promptfilter.GuardModeEnforce, Action: promptfilter.ActionBlock,
-		ReasonCode: "prompt_policy_match",
-	}, localVerdict)
-	local := signedBoundNewAPIPolicyContext(t, "local-rule-block", identity, body, 101, "gateway-a", "gateway-a-secret", fingerprint)
-	setIngressRequestBodyIfAbsent(local, body)
-	if !handler.lockPromptConversationOnLocalBlock(local, cfg, body, "/v1/responses", "gpt-5.5", localDecision, localVerdict) {
-		t.Fatal("local rule block failed to lock the conversation")
+	if !promptLockSignedCYB(t, handler, "review-upstream-refusal", promptLockSessionB, body).ConversationLocked {
+		t.Fatal("explicit upstream refusal failed to lock the conversation")
 	}
 	waitPromptConversationLockPersisted(t, handler)
-	item, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(fingerprint))
-	if err != nil {
-		t.Fatalf("local rule block did not persist a conversation lock: %v", err)
-	}
-	if item.ReasonCode != "prompt_policy_match" {
-		t.Fatalf("lock reason = %q", item.ReasonCode)
+	item, err := db.GetActivePromptConversationLockBySessionHash(t.Context(), hashRiskIdentity(promptLockSessionB))
+	if err != nil || item.ReasonCode != newAPIUpstreamCyberPolicyReasonCode {
+		t.Fatalf("upstream lock=%+v err=%v", item, err)
 	}
 }

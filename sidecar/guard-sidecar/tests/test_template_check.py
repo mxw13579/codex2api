@@ -27,8 +27,7 @@ OTHER = "b" * 64
 class TestSidecarStartup(unittest.TestCase):
     def setUp(self) -> None:
         settings = SimpleNamespace(
-            api_key="", lru_max_entries=10, lru_ttl_seconds=60, stats_log_interval_seconds=60,
-            l1b_workers=1, l1b_omp_threads=1, bge_model_dir="synthetic", qwen_model_dir="synthetic",
+            api_key="", runtime_mode="rules_only", stats_log_interval_seconds=60,
         )
         self.bge = Mock()
         self.qwen = Mock()
@@ -39,7 +38,8 @@ class TestSidecarStartup(unittest.TestCase):
 
     def test_template_only(self) -> None:
         os.environ["GUARD_TEMPLATE_ONLY"] = "true"
-        with patch.object(main, "_load_and_warmup_sync") as warmup, TestClient(main.app) as client:
+        with TestClient(main.app) as client:
+            self.assertEqual(main._require_state().mode, "template_only")
             health = client.get("/health")
             self.assertEqual(health.status_code, 200)
             self.assertEqual(health.json(), {
@@ -48,30 +48,15 @@ class TestSidecarStartup(unittest.TestCase):
             self.assertEqual(client.post(ROUTE, json={"digests": [DIGEST]}).status_code, 200)
             self.assertEqual(client.get("/metrics").json()["in_flight_l1b"], 0)
             response = client.post("/v1/guard/check", json={})
-            self.assertEqual(response.status_code, 503)
-            self.assertIn("template-only", response.json()["detail"])
-        warmup.assert_not_called()
+            self.assertEqual(response.status_code, 404)
         self.bge.L1ABgeClassifier.assert_not_called()
         self.qwen.L1BQwenGuard.assert_not_called()
-
-    def test_default_loads_and_warms_models(self) -> None:
-        os.environ.pop("GUARD_TEMPLATE_ONLY", None)
-        with TestClient(main.app) as client:
-            health = client.get("/health")
-            self.assertEqual(health.status_code, 200)
-            self.assertTrue(health.json()["models_loaded"])
-            self.assertTrue(health.json()["templates_ready"])
-        for model in (self.bge.L1ABgeClassifier.return_value, self.qwen.L1BQwenGuard.return_value):
-            model.load.assert_called_once()
-            model.warmup.assert_called_once()
-        self.qwen.L1BQwenGuard.return_value.shutdown.assert_called_once()
 
 
 class TestTemplateCheck(unittest.TestCase):
     def setUp(self) -> None:
-        # Only /metrics needs cache size and in-flight counts. Model and cache operations are absent.
         self.state = SimpleNamespace(
-            settings=SimpleNamespace(api_key="synthetic", lru_max_entries=10, l1b_workers=1, l1b_omp_threads=1),
+            settings=SimpleNamespace(api_key="synthetic", runtime_mode="template_only"),
             metrics=main.SidecarMetrics(),
             models_loaded=False,
             cache=SimpleNamespace(size=Mock(return_value=0)),

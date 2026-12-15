@@ -62,19 +62,16 @@ test('detail dialogs keep the close control fixed while the body scrolls', () =>
   assert.match(source, /shrink-0 pr-8/)
 })
 
-test('person profiles expose auditable temporary adaptive trust without a permanent allowlist', () => {
+test('person profiles retain historical trust evidence without obsolete review exemptions', () => {
   assert.match(source, /subjectType: 'newapi_user'/)
-  assert.match(source, /upsertPromptRiskTrust/)
-  assert.match(source, /revokePromptRiskTrust/)
-  assert.match(api, /\/trust/)
+  assert.doesNotMatch(source, /upsertPromptRiskTrust|revokePromptRiskTrust/)
+  assert.doesNotMatch(api, /\/trust`/)
   assert.match(types, /PromptRiskTrustPolicy/)
   assert.match(types, /trust_events/)
   assert.match(types, /model_review_count/)
   assert.match(source, /trust_policy\.source/)
   assert.match(source, /last_model_review_at/)
-  assert.match(zh.promptFilter.risk.trust.description, /同步 DS/)
-  assert.match(zh.promptFilter.risk.trust.dialogDescription, /不是永久白名单/)
-  assert.match(zh.promptFilter.risk.trust.safetyHint, /CY/)
+  assert.match(zh.promptFilter.risk.trust.description, /历史审核记录，不影响当前外审/)
 })
 
 test('adaptive review basis and linked model-review audit are visible', () => {

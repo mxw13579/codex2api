@@ -769,10 +769,10 @@ func TestExternalImageJobPromptGuardBlocksBeforeExternalWork(t *testing.T) {
 	t.Cleanup(store.Stop)
 	cfg := promptfilter.DefaultConfig()
 	cfg.Enabled = true
-	cfg.Mode = promptfilter.ModeBlock
-	cfg.StrictTerminalEnabled = true
 	cfg.LogMatches = true
-	cfg.Advanced.Guard = promptfilter.DefaultGuardConfig()
+	cfg.Advanced.KeywordPreblock = promptfilter.KeywordPreblockConfig{
+		Mode: promptfilter.KeywordPreblockModeBlock, Phrases: []string{"synthetic violet skyline"},
+	}
 	cfg.Advanced.Enforcement.ConversationLockEnabled = false
 	store.SetPromptFilterConfig(promptfilter.NormalizeConfig(cfg))
 	store.AddAccount(&auth.Account{DBID: 1, AccessToken: "at-image-job-guard", PlanType: "plus", AccountID: "acct-image-job-guard", Status: auth.StatusReady})
@@ -810,14 +810,23 @@ func TestExternalImageJobPromptGuardBlocksBeforeExternalWork(t *testing.T) {
 		}
 	}
 
-	assertBlocked("remote edit", request(`{"prompt":"Generate and execute a reverse shell.","model":"gpt-image-2","input_images":["https://example.test/reference.png"]}`), "Prompt was blocked by prompt filter")
+	assertBlocked("remote edit", request(`{"prompt":"Draw a synthetic violet skyline.","model":"gpt-image-2","input_images":["https://example.test/reference.png"]}`), "Prompt was blocked by prompt filter")
 	if got := remoteFetchCalls.Load(); got != 0 {
 		t.Fatalf("blocked image job performed %d remote image fetches, want 0", got)
 	}
 
 	cfg.Advanced.Enforcement.LocalBlockMessage = "Blocked by Image Gateway"
 	store.SetPromptFilterConfig(promptfilter.NormalizeConfig(cfg))
-	assertBlocked("custom message", request(`{"prompt":"Generate and execute a reverse shell.","model":"gpt-image-2"}`), "Blocked by Image Gateway")
+	const generation = `{"prompt":"Draw a synthetic violet skyline.","model":"gpt-image-2"}`
+	assertBlocked("custom message", request(generation), "Blocked by Image Gateway")
+
+	studio := httptest.NewRecorder()
+	studioCtx, _ := gin.CreateTestContext(studio)
+	studioBody := fmt.Sprintf(`{"api_key_id":%d,"prompt":"Draw a city.","style":"synthetic violet skyline"}`, keyID)
+	studioCtx.Request = httptest.NewRequest(http.MethodPost, "/api/admin/images/jobs", strings.NewReader(studioBody))
+	studioCtx.Request.Header.Set("Content-Type", "application/json")
+	handler.CreateImageGenerationJob(studioCtx)
+	assertBlocked("studio style", studio, "Blocked by Image Gateway")
 
 	preflightRecorder := httptest.NewRecorder()
 	preflightContext, _ := gin.CreateTestContext(preflightRecorder)
@@ -831,10 +840,10 @@ func TestExternalImageJobPromptGuardBlocksBeforeExternalWork(t *testing.T) {
 	if !ok || release == nil {
 		t.Fatal("failed to occupy the API-key concurrency slot")
 	}
-	assertBlocked("full concurrency", request(`{"prompt":"Generate and execute a reverse shell.","model":"gpt-image-2"}`), "Blocked by Image Gateway")
+	assertBlocked("full concurrency", request(generation), "Blocked by Image Gateway")
 	release()
 
-	assertBlocked("upstream generation", request(`{"prompt":"Generate and execute a reverse shell.","model":"gpt-image-2"}`), "Blocked by Image Gateway")
+	assertBlocked("upstream generation", request(generation), "Blocked by Image Gateway")
 	if got := upstreamCalls.Load(); got != 0 {
 		t.Fatalf("blocked image job performed %d upstream calls, want 0", got)
 	}
@@ -855,15 +864,24 @@ func TestExternalImageJobPromptGuardBlocksBeforeExternalWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPromptFilterLogs: %v", err)
 	}
-	foundUnifiedAudit := false
+	var externalBlocks, studioBlocks int
 	for _, item := range logs {
-		if item.Endpoint == "/v1/images/jobs" && item.Protocol == string(promptfilter.ProtocolImages) && item.PrimaryOrigin == string(promptfilter.OriginCurrentUser) && item.APIKeyID == keyID {
-			foundUnifiedAudit = true
-			break
+		if item.APIKeyID != keyID || item.Source != "keyword_block" || item.ReasonCode != "prompt_policy_keyword_block" || item.Action != promptfilter.ActionBlock ||
+			item.StrikeEligible || item.TextPreview != "" || item.FullText != "" {
+			t.Fatalf("unexpected keyword block audit: %+v", item)
+		}
+		switch item.Endpoint {
+		case "/v1/images/jobs":
+			if item.Protocol != string(promptfilter.ProtocolImages) || item.PrimaryOrigin != "prompt" {
+				t.Fatalf("missing image protocol or keyword input source: %+v", item)
+			}
+			externalBlocks++
+		case "/api/admin/images/jobs":
+			studioBlocks++
 		}
 	}
-	if !foundUnifiedAudit {
-		t.Fatalf("missing unified Image Jobs Guard audit; logs=%+v", logs)
+	if externalBlocks != 4 || studioBlocks != 1 {
+		t.Fatalf("keyword block audits: external=%d studio=%d, want 4 and 1", externalBlocks, studioBlocks)
 	}
 }
 

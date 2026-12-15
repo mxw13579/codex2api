@@ -15,9 +15,6 @@ func newDepthTestBuilder() (*envelopeBuilder, *RequestEnvelope) {
 		maxSegments:      MaxGuardMaxSegments,
 		currentUserBytes: DefaultMaxTextLength,
 		auxiliaryBytes:   DefaultMaxTextLength,
-		scanChunkBytes:   DefaultGuardScanChunkBytes,
-		scanOverlapBytes: DefaultGuardScanOverlapBytes,
-		priorityScanner:  builtinDecodedSafetyPriorityScanner(),
 	}, envelope
 }
 

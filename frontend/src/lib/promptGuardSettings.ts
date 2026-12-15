@@ -1,151 +1,49 @@
-// Helpers for the Prompt Guard settings editor. The effective-mode resolution
-// mirrors the backend: security/promptfilter/profile.go resolveGuardGlobalMode
-// (an explicit guard.mode wins; inherit maps monitor->shadow, warn->warn,
-// block->enforce) and proxy/prompt_guard.go, where guard.mode=off hands the
-// request to the legacy filter that follows the outer prompt_filter_mode.
+import type { SystemSettings } from '../types'
 
-export type PromptFilterOuterMode = 'monitor' | 'warn' | 'block'
-export type PromptGuardGlobalModeValue = 'inherit' | 'off' | 'shadow' | 'warn' | 'enforce'
-export type PromptGuardActionLevel = 'off' | 'shadow' | 'warn' | 'enforce'
-export type PromptGuardStrictOnlySetting = 'default' | 'true' | 'false'
-
-export interface PromptGuardEffectiveState {
-  enabled: boolean
-  outerMode: PromptFilterOuterMode
-  guardMode: PromptGuardGlobalModeValue
-  /** Guard mode the outer prompt_filter_mode alone resolves to. */
-  outerGuardMode: Exclude<PromptGuardActionLevel, 'off'>
-  /** GuardPipeline global mode resolved by the backend. */
-  effectiveMode: PromptGuardActionLevel
-  /** guard.mode=off falls back to the legacy filter, which follows the outer mode. */
-  legacyFallback: boolean
-  /** Strength of the action actually applied to matching requests. */
-  actionLevel: PromptGuardActionLevel
-  /** The applied action differs from what the outer mode suggests. */
-  mismatch: boolean
-  /** The applied action is stricter than the outer mode suggests. */
-  stricterThanOuter: boolean
-}
-
-const guardGlobalModes: readonly PromptGuardGlobalModeValue[] = ['inherit', 'off', 'shadow', 'warn', 'enforce']
-
-const actionRank: Record<PromptGuardActionLevel, number> = {
-  off: 0,
-  shadow: 1,
-  warn: 2,
-  enforce: 3,
-}
-
-function normalizedString(value: unknown): string {
-  return typeof value === 'string' ? value.trim().toLowerCase() : ''
-}
-
-/** Matches promptfilter.NormalizeConfig: anything but block/warn is monitor. */
-export function normalizePromptFilterOuterMode(value: unknown): PromptFilterOuterMode {
-  const mode = normalizedString(value)
-  if (mode === 'block') return 'block'
-  if (mode === 'warn') return 'warn'
-  return 'monitor'
-}
-
-/** Matches promptfilter.normalizeGuardMode with the inherit fallback. */
-export function normalizePromptGuardGlobalMode(value: unknown): PromptGuardGlobalModeValue {
-  const mode = normalizedString(value)
-  return (guardGlobalModes as readonly string[]).includes(mode) ? mode as PromptGuardGlobalModeValue : 'inherit'
-}
-
-export function promptGuardModeForOuterMode(mode: PromptFilterOuterMode): Exclude<PromptGuardActionLevel, 'off'> {
-  switch (mode) {
-    case 'block':
-      return 'enforce'
-    case 'warn':
-      return 'warn'
-    default:
-      return 'shadow'
-  }
-}
-
-export function resolvePromptGuardEffectiveState(input: {
-  enabled: unknown
-  outerMode: unknown
-  guardMode: unknown
-}): PromptGuardEffectiveState {
-  const enabled = input.enabled === true
-  const outerMode = normalizePromptFilterOuterMode(input.outerMode)
-  const guardMode = normalizePromptGuardGlobalMode(input.guardMode)
-  const outerGuardMode = promptGuardModeForOuterMode(outerMode)
-  if (!enabled) {
-    return {
-      enabled,
-      outerMode,
-      guardMode,
-      outerGuardMode,
-      effectiveMode: 'off',
-      legacyFallback: false,
-      actionLevel: 'off',
-      mismatch: false,
-      stricterThanOuter: false,
-    }
-  }
-  const effectiveMode: PromptGuardActionLevel = guardMode === 'inherit' ? outerGuardMode : guardMode
-  const legacyFallback = effectiveMode === 'off'
-  const actionLevel: PromptGuardActionLevel = legacyFallback ? outerGuardMode : effectiveMode
-  return {
-    enabled,
-    outerMode,
-    guardMode,
-    outerGuardMode,
-    effectiveMode,
-    legacyFallback,
-    actionLevel,
-    mismatch: actionLevel !== outerGuardMode,
-    stricterThanOuter: actionRank[actionLevel] > actionRank[outerGuardMode],
-  }
-}
-
-/**
- * Auxiliary layers that may be explicitly set to warn/enforce. Mirrors
- * security/promptfilter/profile.go guardAuxiliaryOriginEnforceable.
- */
-export const promptGuardEnforceableAuxiliaryLayers: readonly string[] = ['tool_arguments', 'tool_output', 'system', 'developer', 'instructions']
-
-export function promptGuardLayerIsEnforceableAuxiliary(layer: string): boolean {
-  return promptGuardEnforceableAuxiliaryLayers.includes(layer)
-}
-
-/**
- * Whether a layer's threshold / strict_only overrides can take effect: the
- * current user and the enforceable auxiliary layers. Audit-only layers never
- * warn or block, so the editor does not offer overrides for them.
- */
-export function promptGuardLayerAcceptsEnforcementOverrides(layer: string): boolean {
-  return layer === 'current_user' || promptGuardLayerIsEnforceableAuxiliary(layer)
-}
-
-/** Returns a positive integer override, or undefined when unset/invalid. */
 export function readOptionalPositiveInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
-export function readPromptGuardStrictOnly(value: unknown): PromptGuardStrictOnlySetting {
-  if (value === true) return 'true'
-  if (value === false) return 'false'
-  return 'default'
-}
-
-/**
- * Value to write for an optional override. The settings API merges the
- * submitted advanced config into the persisted document (JSON merge patch), so
- * clearing an override must send null to delete the stored key; omitting the
- * key would silently keep the previous value. Unset overrides are never written
- * as 0 or false.
- */
+// The settings API treats null as deletion in the advanced merge patch.
 export function optionalOverrideValue<T extends number | boolean>(value: T | undefined): T | null {
   return value === undefined ? null : value
 }
 
-export function strictOnlySettingValue(setting: PromptGuardStrictOnlySetting): boolean | undefined {
-  if (setting === 'true') return true
-  if (setting === 'false') return false
-  return undefined
+export function normalizePromptFilterForm(settings?: SystemSettings | null) {
+  return {
+    prompt_filter_enabled: settings?.prompt_filter_enabled === true,
+    prompt_filter_log_matches: settings?.prompt_filter_log_matches ?? true,
+    prompt_filter_advanced_config: settings?.prompt_filter_advanced_config || '{}',
+  }
+}
+
+// Only submit edited fields. Never replay an old settings snapshot (including
+// legacy keys, rules, credentials or unedited settings from a concurrent tab).
+export function promptFilterSavePayload(form: ReturnType<typeof normalizePromptFilterForm>, settings: SystemSettings) {
+  const base = normalizePromptFilterForm(settings)
+  const payload: Partial<SystemSettings> = {}
+  if (form.prompt_filter_enabled !== base.prompt_filter_enabled) payload.prompt_filter_enabled = form.prompt_filter_enabled
+  if (form.prompt_filter_log_matches !== base.prompt_filter_log_matches) payload.prompt_filter_log_matches = form.prompt_filter_log_matches
+  if (form.prompt_filter_advanced_config !== base.prompt_filter_advanced_config) {
+    const before = JSON.parse(base.prompt_filter_advanced_config)
+    const after = JSON.parse(form.prompt_filter_advanced_config)
+    const patch: Record<string, unknown> = {}
+    if (after.template_block_enabled !== before.template_block_enabled) patch.template_block_enabled = after.template_block_enabled
+    const editable = {
+      sidecar: ['base_url'],
+      keyword_preblock: ['mode', 'phrases', 'groups'],
+      enforcement: ['local_block_message', 'conversation_lock_enabled', 'conversation_lock_ttl_hours',
+        'conversation_lock_ttl_minutes', 'conversation_lock_trigger_count', 'conversation_lock_window_minutes',
+        'user_cyber_cooldown_minutes', 'session_only_enforcement', 'cyb_strike_enabled'],
+      output: ['enabled', 'strict_only'],
+      intelligence: ['enabled', 'interval_hours', 'queries', 'max_search_results', 'model_enabled', 'model', 'max_model_calls'],
+    }
+    for (const [section, fields] of Object.entries(editable)) {
+      const changes = Object.entries(after[section] ?? {}).filter(([key, value]) =>
+        fields.includes(key) && JSON.stringify(value) !== JSON.stringify(before[section]?.[key]))
+      if (changes.length) patch[section] = Object.fromEntries(changes)
+    }
+    if (Object.keys(patch).length) payload.prompt_filter_advanced_config = JSON.stringify(patch)
+  }
+  return payload
 }

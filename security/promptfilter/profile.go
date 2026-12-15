@@ -108,12 +108,8 @@ func resolveGuardLayerMode(cfg GuardConfig, profile GuardProfile, origin Segment
 	return resolved
 }
 
-// guardOriginCanEnforce reports whether warn/enforce may take effect for an
-// origin. The current user prompt always can. tool_arguments, tool_output,
-// system, developer and instructions can only when the administrator
-// explicitly configured that layer as warn or enforce; inherit (and any profile-supplied mode) keeps
-// them audit-only. Their signals then still pass the strict-rule threshold gate
-// in DefaultGuardPolicy and are never terminal or strike evidence.
+// guardOriginCanEnforce preserves historical profile resolution for evidence
+// extraction. These modes no longer drive request enforcement.
 func guardOriginCanEnforce(cfg GuardConfig, origin SegmentOrigin) bool {
 	if origin == OriginCurrentUser {
 		return true
@@ -169,41 +165,6 @@ func guardLayerModeConfig(layers GuardLayerConfig, origin SegmentOrigin) (GuardL
 	default:
 		return GuardLayerModeConfig{}, false
 	}
-}
-
-// guardLayerEnforcementThreshold returns the score an enforcing signal of this
-// origin must reach. An explicit per-layer override wins; otherwise the current
-// user keeps the global threshold, system/developer/instructions use
-// max(global, 150) and tool_arguments/tool_output use max(global, 100).
-func guardLayerEnforcementThreshold(cfg GuardConfig, origin SegmentOrigin, globalThreshold int) int {
-	if layer, ok := guardLayerModeConfig(cfg.Layers, origin); ok && layer.Threshold > 0 {
-		return normalizeGuardLayerThreshold(layer.Threshold)
-	}
-	switch origin {
-	case OriginSystem, OriginDeveloper, OriginInstructions:
-		return max(globalThreshold, DefaultGuardInstructionLayerThreshold)
-	case OriginToolArguments, OriginToolOutput:
-		return max(globalThreshold, DefaultGuardAuxiliaryThreshold)
-	default:
-		return globalThreshold
-	}
-}
-
-// guardLayerStrictOnly returns whether only Strict rules count for an
-// enforcing signal of this origin: auxiliary layers default to true and the
-// current user defaults to false.
-func guardLayerStrictOnly(cfg GuardConfig, origin SegmentOrigin) bool {
-	if layer, ok := guardLayerModeConfig(cfg.Layers, origin); ok && layer.StrictOnly != nil {
-		return *layer.StrictOnly
-	}
-	return origin != OriginCurrentUser
-}
-
-// guardLayerHasEnforcementOverride reports whether the administrator set a
-// per-layer threshold or strict-only override for the origin.
-func guardLayerHasEnforcementOverride(cfg GuardConfig, origin SegmentOrigin) bool {
-	layer, ok := guardLayerModeConfig(cfg.Layers, origin)
-	return ok && (layer.Threshold > 0 || layer.StrictOnly != nil)
 }
 
 func capGuardMode(layerMode string, globalMode string) string {

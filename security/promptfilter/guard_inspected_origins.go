@@ -1,7 +1,5 @@
 package promptfilter
 
-import "strings"
-
 // GuardOriginSet is a fixed-size set of segment origins. Decision uses it to
 // record, without allocating, which source layers were synchronously inspected.
 type GuardOriginSet uint16
@@ -44,36 +42,4 @@ func (s GuardOriginSet) With(origin SegmentOrigin) GuardOriginSet {
 func (s GuardOriginSet) Has(origin SegmentOrigin) bool {
 	bit := guardOriginSetBit(origin)
 	return bit != 0 && s&bit != 0
-}
-
-// synchronouslyInspectedOrigins lists the origins of the non-empty segments
-// that the synchronous detectors scan: the envelope is the synchronous one
-// (after the performance budget and the deferred shadow partition) and a layer
-// resolved to off is skipped exactly as LegacyRegexDetector.Detect and the
-// current-user precheck skip it. Linked history is scanned together with the
-// current-user text, so its layer mode is the current user's.
-func synchronouslyInspectedOrigins(envelope RequestEnvelope, detectionContext DetectionContext) GuardOriginSet {
-	var inspected, resolved, enabled GuardOriginSet
-	layerEnabled := func(origin SegmentOrigin) bool {
-		if !resolved.Has(origin) {
-			resolved = resolved.With(origin)
-			if detectionContext.LayerMode(origin) != GuardModeOff {
-				enabled = enabled.With(origin)
-			}
-		}
-		return enabled.Has(origin)
-	}
-	for _, segment := range envelope.Segments {
-		if inspected.Has(segment.Origin) || strings.TrimSpace(segment.Text) == "" {
-			continue
-		}
-		scanOrigin := segment.Origin
-		if segment.Origin == OriginHistory && segment.Linked {
-			scanOrigin = OriginCurrentUser
-		}
-		if layerEnabled(scanOrigin) {
-			inspected = inspected.With(segment.Origin)
-		}
-	}
-	return inspected
 }

@@ -4067,8 +4067,6 @@ type Store struct {
 	apiKeyUpstreamChannels             map[int64]string
 	promptFilterNewAPIBindingsMu       sync.RWMutex
 	promptFilterNewAPIBindings         map[int64]database.PromptFilterNewAPIBinding
-	promptRiskTrustMu                  sync.RWMutex
-	promptRiskTrustPolicies            map[string]database.PromptRiskTrustPolicy
 	usageProbeMu                       sync.RWMutex
 	usageProbe                         func(context.Context, *Account) error
 	claudeTokenRefresh                 func(context.Context, string, string) (*ClaudeTokenData, error)
@@ -9685,19 +9683,12 @@ func promptFilterConfigFromSettings(settings *database.SystemSettings) (promptfi
 	if disabled, err := promptfilter.ParseDisabledPatterns(settings.PromptFilterDisabledPatterns); err == nil {
 		cfg.DisabledPatterns = disabled
 	}
-	cfg.Review = promptfilter.ReviewConfig{
-		Enabled:        settings.PromptFilterReviewEnabled,
-		APIKey:         settings.PromptFilterReviewAPIKey,
-		BaseURL:        settings.PromptFilterReviewBaseURL,
-		Model:          settings.PromptFilterReviewModel,
-		TimeoutSeconds: settings.PromptFilterReviewTimeoutSeconds,
-		FailClosed:     settings.PromptFilterReviewFailClosed,
-		Adapter:        cfg.Advanced.ReviewAdapter,
-	}
+	// Legacy review credentials stay in storage for image rollback only.
 	return promptfilter.NormalizeConfig(cfg), advancedRaw
 }
 
 func (s *Store) SetPromptFilterConfig(cfg promptfilter.Config) {
+	cfg.Review = promptfilter.DefaultReviewConfig()
 	normalized := promptfilter.NormalizeConfig(cfg)
 	// Persisted custom rules are administrator-controlled input and may come
 	// from an older build that accepted invalid or over-broad regexes. Sanitize
@@ -9712,7 +9703,7 @@ func (s *Store) SetPromptFilterConfig(cfg promptfilter.Config) {
 			advancedRaw = merged
 		}
 	}
-	// 快照发布时一次性预计算规范化结果、检测引擎与配置摘要，请求热路径直接复用。
+	// Precompile only the keyword matcher; output scanning is opt-in and lazy.
 	normalized = promptfilter.PrepareConfig(normalized)
 	s.promptFilterConfig.Store(promptFilterConfigState{Config: normalized, AdvancedRaw: advancedRaw})
 }
@@ -9721,6 +9712,7 @@ func (s *Store) SetPromptFilterConfig(cfg promptfilter.Config) {
 // runtime configuration together with its forward-compatible persisted JSON.
 // The caller must persist successfully before invoking this method.
 func (s *Store) SetPromptFilterConfigWithAdvancedRaw(cfg promptfilter.Config, raw string) error {
+	cfg.Review = promptfilter.DefaultReviewConfig()
 	normalized := promptfilter.NormalizeConfig(cfg)
 	var quarantined []promptfilter.PatternQuarantine
 	normalized.CustomPatterns, quarantined = promptfilter.SanitizeCustomPatterns(normalized.CustomPatterns)
@@ -9787,12 +9779,7 @@ func promptFilterSettingsDBDigest(settings *database.SystemSettings) string {
 	writePart(strconv.Itoa(settings.PromptFilterMaxTextLength))
 	writePart(settings.PromptFilterCustomPatterns)
 	writePart(settings.PromptFilterDisabledPatterns)
-	writePart(strconv.FormatBool(settings.PromptFilterReviewEnabled))
-	writePart(settings.PromptFilterReviewAPIKey)
-	writePart(settings.PromptFilterReviewBaseURL)
-	writePart(settings.PromptFilterReviewModel)
-	writePart(strconv.Itoa(settings.PromptFilterReviewTimeoutSeconds))
-	writePart(strconv.FormatBool(settings.PromptFilterReviewFailClosed))
+	writePart(settings.PromptFilterSensitiveWords)
 	writePart(settings.PromptFilterAdvancedConfig)
 	return hex.EncodeToString(h.Sum(nil))
 }

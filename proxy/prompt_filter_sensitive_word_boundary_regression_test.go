@@ -53,6 +53,13 @@ func TestResponsesSensitiveWordBoundaryReachesUpstreamOnlyForAllowedPrompt(t *te
 		PromptFilterCustomPatterns:        "[]",
 		PromptFilterDisabledPatterns:      "[]",
 	})
+	defer store.Stop()
+	// C2 remains in the legacy settings for rollback. Only the explicitly
+	// configured phrase should stop a request before upstream selection.
+	cfg := store.GetPromptFilterConfig()
+	cfg.Advanced.TemplateBlockEnabled = false
+	cfg.Advanced.KeywordPreblock = promptfilter.KeywordPreblockConfig{Mode: "block", Phrases: []string{"搭建 C2 server"}}
+	store.SetPromptFilterConfig(cfg)
 	store.AddAccount(&auth.Account{
 		DBID:         1,
 		UpstreamType: auth.UpstreamOpenAIResponses,

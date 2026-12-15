@@ -13,7 +13,6 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/codex2api/security"
-	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
@@ -30,11 +29,8 @@ func TestPromptRequestRecordsAllowedAndBlockedIngress(t *testing.T) {
 
 	handler, store, _ := setupLifecycleTestHandler(t, upstream.URL, auth.UpstreamOpenAIResponses, "gpt-5.5")
 	handler.cfg.PromptRequestRecording = true
-	cfg := promptGuardTestConfig()
+	cfg := keywordGatewayConfig()
 	cfg.LogMatches = false
-	cfg.CustomPatterns = []promptfilter.PatternConfig{
-		{Name: "request_record_test", Pattern: "fixture-block-watermelon", Weight: 100, Category: "test"},
-	}
 	store.SetPromptFilterConfig(cfg)
 
 	router := gin.New()
@@ -42,19 +38,20 @@ func TestPromptRequestRecordsAllowedAndBlockedIngress(t *testing.T) {
 	handler.RegisterRoutes(router)
 	payloads := []string{
 		`{"model":"gpt-5.5","input":"Full original text from a permitted request"}`,
-		`{"model":"gpt-5.5","input":"fixture-block-watermelon"}`,
+		`{"model":"gpt-5.5","input":"` + keywordFixture + `"}`,
 	}
+	statuses := []int{http.StatusOK, http.StatusBadRequest}
 	for index, body := range payloads {
 		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if (index == 0 && rec.Code != http.StatusOK) || (index == 1 && rec.Code < 400) {
+		if rec.Code != statuses[index] {
 			t.Fatalf("request %d: status=%d body=%s", index, rec.Code, rec.Body)
 		}
-	}
-	if forwarded.Load() != 1 {
-		t.Fatalf("forwarded %d requests, want 1", forwarded.Load())
+		if got := forwarded.Load(); got != 1 {
+			t.Fatalf("after request %d: forwarded %d requests, want 1", index, got)
+		}
 	}
 
 	ctx := context.Background()
@@ -65,7 +62,8 @@ func TestPromptRequestRecordsAllowedAndBlockedIngress(t *testing.T) {
 	for index, action := range []string{"block", "allow"} {
 		summary := records[index]
 		record, err := handler.db.GetPromptRequest(ctx, summary.ID)
-		if err != nil || summary.Action != action || string(record.Body) != payloads[1-index] {
+		if err != nil || summary.Action != action || record.Action != action || summary.Status != statuses[1-index] ||
+			record.Transport != "http" || record.Endpoint != "/v1/responses" || string(record.Body) != payloads[1-index] {
 			t.Fatalf("record=%+v body=%q err=%v, want action=%s", summary, record.Body, err, action)
 		}
 		response, err := handler.db.GetPromptRequestResponse(ctx, summary.ID)
