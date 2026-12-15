@@ -3949,6 +3949,9 @@ func proxyBindingSQL(sqlite bool, target string) string {
 	if sqlite {
 		cleared = `CASE WHEN instr(credentials, '"proxy_country_code"') > 0 AND json_valid(credentials)
 			THEN json_remove(credentials, '$.proxy_country_code') ELSE credentials END`
+	} else {
+		// PostgreSQL 同一参数用于 VARCHAR 赋值和 TRIM 的 text 比较时需显式定型。
+		target += "::text"
 	}
 	return `proxy_url = ` + target + `, credentials = CASE WHEN TRIM(COALESCE(proxy_url, '')) = ` + target +
 		` THEN credentials ELSE ` + cleared + ` END`
