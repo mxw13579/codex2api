@@ -357,8 +357,10 @@ func (s *Store) ReloadTokenAccount(ctx context.Context, id int64) error {
 		return fmt.Errorf("账号 %d 缺少可用凭据", id)
 	}
 	a.mu.Lock()
-	recovered := a.Status == StatusReady && a.HealthTier == HealthTierBanned
+	// In-place reload can restore the tier while the 401 dispatch fence is still set.
+	recovered := a.Status == StatusReady && (a.HealthTier == HealthTierBanned || atomic.LoadInt32(&a.Disabled) != 0)
 	if recovered {
+		atomic.StoreInt32(&a.Disabled, 0)
 		a.HealthTier = HealthTierWarm
 		a.PermanentRefreshFailures = 0
 		a.FailureStreak = 0

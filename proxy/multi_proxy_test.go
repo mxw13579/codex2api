@@ -121,6 +121,61 @@ func seedMultiProxyTransports(t *testing.T, account *auth.Account, routes ...*sp
 	}
 }
 
+func TestMultiProxyDispatchAfterUnauthorizedReimport(t *testing.T) {
+	withResin(t, nil)
+	ctx := t.Context()
+	store, cfg, db := newMultiProxyTestStore(t, &database.SystemSettings{MaxConcurrency: 2}, 1,
+		"http://127.0.0.1:18081", "http://127.0.0.1:18082")
+	routes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.InsertAccountWithCredentials(ctx, "team", map[string]any{
+		"access_token": "old", "plan_type": "self_serve_business_prolite", auth.MultiProxyCredentialKey: string(routes),
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LoadAccountByID(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	account := store.FindByID(id)
+	busy := account.AcquireMultiProxy(ctx, "existing", "", 0, false, nil)
+	if busy == nil {
+		t.Fatal("expected an in-flight route")
+	}
+	defer busy.Release()
+
+	// The HTTP 401 path sets Disabled in addition to recording the cooldown.
+	h := &Handler{store: store, db: db}
+	h.applyCooldown(account, http.StatusUnauthorized, []byte(`{"error":{"code":"token_invalidated"}}`), nil)
+	if err := store.ReloadTokenAccount(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if account.IsAvailable() {
+		t.Fatal("reload cleared an unresolved authorization cooldown")
+	}
+	if err := db.UpdateOAuthAccountCredentials(ctx, id, map[string]any{"access_token": "fresh"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ClearError(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReloadTokenAccount(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	selected := store.Next()
+	if selected != account || selected.GetAccessToken() != "fresh" {
+		t.Fatal("reimport did not restore dispatch on the original account with the new credential")
+	}
+	defer store.Release(selected)
+	fresh := selected.AcquireMultiProxy(ctx, "new", "", 0, false, nil)
+	if fresh == nil || fresh.ProxyID == busy.ProxyID {
+		t.Fatal("expected new request on the free route while the original lease is held")
+	}
+	defer fresh.Release()
+}
+
 func TestMultiProxyOverflowSummary(t *testing.T) {
 	withResin(t, nil)
 	t.Setenv("CODEX_OVERFLOW_COMPACT_TAIL_KB", "1")
