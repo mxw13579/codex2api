@@ -28,9 +28,9 @@ func TestResponsesWebSocketLocalBlockUsesConfiguredMessage(t *testing.T) {
 		defer conn.Close()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = r
-		blocked, delegated := handler.inspectPromptFilterOpenAIForWebSocket(c, conn, body, "/v1/responses", "gpt-5.5", "responses:1")
-		if !blocked || delegated {
-			t.Errorf("blocked=%v delegated=%v", blocked, delegated)
+		handled, keepOpen := handler.inspectPromptFilterOpenAIForWebSocket(c, conn, body, "/v1/responses", "gpt-5.5", "responses:1")
+		if !handled || !keepOpen {
+			t.Errorf("handled=%v keepOpen=%v, want true, true", handled, keepOpen)
 		}
 		close(done)
 	}))

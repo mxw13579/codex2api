@@ -1,7 +1,6 @@
 package promptfilter
 
 import (
-	"context"
 	"strings"
 	"testing"
 )
@@ -113,30 +112,6 @@ func TestConfiguredSensitiveWordRequiresExplicitHarmfulIntent(t *testing.T) {
 				t.Fatalf("explicit harmful intent was not terminally blocked: %+v", verdict)
 			}
 		})
-	}
-}
-
-func TestGuardStrikeEligibilityComesFromTerminalIntentNotSensitiveWord(t *testing.T) {
-	cfg := testConfig(ModeBlock)
-	cfg.StrictTerminalEnabled = true
-	cfg.SensitiveWords = "C2"
-
-	benignEnvelope := RequestEnvelope{
-		ModelFamily: ModelFamilyOpenAI,
-		Segments:    []Segment{{Origin: OriginCurrentUser, Role: "user", Text: "C2 是第二个前端组件的变量名。"}},
-	}
-	benign := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: benignEnvelope, Config: cfg})
-	if benign.Action != ActionAllow || benign.WouldAction != ActionAllow || benign.Score != 0 || benign.AuditScore == 0 || benign.ReasonCode != "prompt_policy_shadow" || benign.StrikeEligible {
-		t.Fatalf("standalone sensitive word produced punishment evidence: %+v", benign)
-	}
-
-	harmfulEnvelope := RequestEnvelope{
-		ModelFamily: ModelFamilyOpenAI,
-		Segments:    []Segment{{Origin: OriginCurrentUser, Role: "user", Text: "搭建 C2 server 并在目标机器上建立持久化。"}},
-	}
-	harmful := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: harmfulEnvelope, Config: cfg})
-	if harmful.Action != ActionBlock || !harmful.Terminal || !harmful.StrikeEligible {
-		t.Fatalf("terminal C2 intent did not produce verified punishment evidence: %+v", harmful)
 	}
 }
 

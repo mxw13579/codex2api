@@ -302,11 +302,12 @@ func TestConversationLockHotPathMakesNoTableQueries(t *testing.T) {
 
 	body := promptRequestBody(t, "synthetic hot path prompt")
 	promptLockSignedCYB(t, handler, "hot-path-cyb", promptLockSessionA, body)
-	blatant := promptRequestBody(t, blatantIntentBlockedByLocalRegex)
-	local, _ := promptLockUnsigned("/v1/responses", "hot-path-codex-session", "198.51.100.9:1234", 999, blatant)
-	if !handler.inspectPromptFilterOpenAI(local, blatant, "/v1/responses", "gpt-5.5") {
-		t.Fatal("anchor sample was not blocked locally")
+	anchor := promptRequestBody(t, "synthetic unsigned hot path anchor")
+	unsigned, _ := promptLockUnsigned("/v1/responses", "hot-path-codex-session", "198.51.100.9:1234", 999, anchor)
+	if handler.inspectPromptFilterOpenAI(unsigned, anchor, "/v1/responses", "gpt-5.5") {
+		t.Fatal("unsigned session was blocked before the upstream rejection")
 	}
+	handler.logUpstreamCyberPolicy(unsigned, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
 	waitPromptConversationLockPersisted(t, handler)
 	waitPromptConversationLockRestored(t, runtime)
 	runtime.nextRefresh.Store(math.MaxInt64) // keep the periodic background refresh out of the window

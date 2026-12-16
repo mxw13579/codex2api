@@ -97,17 +97,13 @@ func TestGuardStatsSnapshotPercentilesAndReset(t *testing.T) {
 	for index := 1; index <= 100; index++ {
 		RecordGuardCheck(time.Duration(index)*time.Millisecond, index%25 == 0)
 	}
-	recordExactGuardSegmentCacheLookup(true)
-	recordExactGuardSegmentCacheLookup(true)
-	recordExactGuardSegmentCacheLookup(true)
-	recordExactGuardSegmentCacheLookup(false)
 	before := SkippedLogCount()
 	guardStatsLastSkippedTotal.Store(before)
 	IncSkippedLog()
 	IncSkippedLog()
 
 	snapshot := takeGuardStatsSnapshot(time.Minute)
-	if snapshot.checks != 100 || snapshot.blocks != 4 || snapshot.segmentCacheHits != 3 || snapshot.segmentCacheMisses != 1 || snapshot.skippedLogs != 2 || snapshot.skippedLogsTotal != before+2 {
+	if snapshot.checks != 100 || snapshot.blocks != 4 || snapshot.skippedLogs != 2 || snapshot.skippedLogsTotal != before+2 {
 		t.Fatalf("snapshot counters = %+v", snapshot)
 	}
 	assertNear := func(name string, got time.Duration, want time.Duration) {
@@ -124,17 +120,17 @@ func TestGuardStatsSnapshotPercentilesAndReset(t *testing.T) {
 	}
 
 	line := formatGuardStatsLine(snapshot)
-	for _, want := range []string{"[PromptGuard-Stats]", "checks=100", "blocks=4", "segment_cache_hit_rate=75.0%", "skipped_invalid_logs=2", "latency_p99="} {
+	for _, want := range []string{"[PromptGuard-Stats]", "checks=100", "blocks=4", "skipped_invalid_logs=2", "latency_p99="} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("stats line %q missing %q", line, want)
 		}
 	}
 
 	empty := takeGuardStatsSnapshot(time.Minute)
-	if empty.checks != 0 || empty.segmentCacheHits != 0 || empty.skippedLogs != 0 || empty.percentile(500) != 0 {
+	if empty.checks != 0 || empty.skippedLogs != 0 || empty.percentile(500) != 0 {
 		t.Fatalf("snapshot did not reset counters: %+v", empty)
 	}
-	if line := formatGuardStatsLine(empty); !strings.Contains(line, "segment_cache_hit_rate=n/a") || !strings.Contains(line, "checks=0") {
+	if line := formatGuardStatsLine(empty); strings.Contains(line, "segment_cache_") || !strings.Contains(line, "checks=0") {
 		t.Fatalf("empty stats line = %q", line)
 	}
 }

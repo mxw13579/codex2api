@@ -1,5 +1,8 @@
 import { intelligenceQuery, type IntelligenceSettings, type IntelligenceAccount, type IntelligenceRun, type IntelligenceBar, type IntelligencePage } from './lib/intelligenceCheck.ts'
 import { qualityTestFilterQuery, type QualityTestJob, type QualityTestJobsFilter, type QualityTestJobsResponse, type QualityTestPrompt } from './lib/qualityTest.ts'
+import { executionBody, type Action as ExecutionAction } from './lib/guardV2Execution.ts'
+import { slotBody, type SlotUpdate } from './lib/guardV2Slots.ts'
+import { keywordTestPayload, type KeywordDraft, type KeywordHit, type KeywordStats } from './lib/keywordPreblock.ts'
 import type {
   SubscriptionStatus,
   AccountEventTrendPoint,
@@ -125,12 +128,6 @@ import type {
 	PromptPolicyIncidentsResponse,
   PromptFilterNewAPIBinding,
   PromptFilterNewAPIBindingsResponse,
-  PromptFilterRulePatternTestResponse,
-  PromptFilterRulesResponse,
-  PromptFilterTestResponse,
-  PromptReviewTestRequest,
-  PromptReviewTestResponse,
-  PromptReviewAPIKeysResponse,
   PublicAPIKeyUsageLogFilter,
   PublicAPIKeyUsageResponse,
   ImageStudioQuota,
@@ -1760,47 +1757,49 @@ export const api = {
 	},
 	getPromptRiskProfile: (subjectType: string, subjectKey: string, eventPage = 1, eventPageSize = 20, trustEventPage = 1, trustEventPageSize = 20) =>
 		request<import('./types').PromptRiskProfileDetailResponse>(`/prompt-policy/risk-profiles/${encodeURIComponent(subjectType)}/${encodeURIComponent(subjectKey)}?event_page=${eventPage}&event_page_size=${eventPageSize}&trust_event_page=${trustEventPage}&trust_event_page_size=${trustEventPageSize}`),
-	upsertPromptRiskTrust: (subjectType: string, subjectKey: string, data: { duration_hours: number; risk_threshold: number; reason: string }) =>
-		request<{ policy: import('./types').PromptRiskTrustPolicy }>(`/prompt-policy/risk-profiles/${encodeURIComponent(subjectType)}/${encodeURIComponent(subjectKey)}/trust`, { method: 'PUT', body: JSON.stringify(data) }),
-	revokePromptRiskTrust: (subjectType: string, subjectKey: string) =>
-		request<{ policy: import('./types').PromptRiskTrustPolicy }>(`/prompt-policy/risk-profiles/${encodeURIComponent(subjectType)}/${encodeURIComponent(subjectKey)}/trust`, { method: 'DELETE' }),
 	unlockPromptConversation: (lockKey: string, reason = '管理员主动解锁', scope: 'conversation' | 'user_cooldown' = 'conversation') =>
 		request<{ lock: import('./types').PromptConversationLock; scope: string; unlocked_count: number }>(`/prompt-policy/conversation-locks/${encodeURIComponent(lockKey)}/unlock`, { method: 'POST', body: JSON.stringify({ reason, scope }) }),
-  testPromptFilter: (data: { text: string; endpoint?: string; model?: string }) =>
-    request<PromptFilterTestResponse>('/prompt-filter/test', { method: 'POST', body: JSON.stringify(data) }),
-  getPromptFilterSidecarStatus: () =>
-    request<import('./types').SidecarStatusResponse>('/prompt-filter/sidecar/status'),
-  clearPromptFilterSidecarCache: () =>
-    request<{ ok: boolean; gateway_cache_gen: number; cleared_sidecar_entries: number; sidecar_error?: string }>('/prompt-filter/sidecar/cache/clear', { method: 'POST' }),
-  testPromptReview: (data: PromptReviewTestRequest) =>
-    request<PromptReviewTestResponse>('/prompt-filter/review/test', { method: 'POST', body: JSON.stringify(data) }),
-  listPromptReviewModels: (data: { base_url?: string; api_key?: string; timeout_seconds?: number }) =>
-    request<{ endpoint: string; models: string[] }>('/prompt-filter/review/models', { method: 'POST', body: JSON.stringify(data) }),
-  getPromptReviewAPIKeys: () =>
-    request<PromptReviewAPIKeysResponse>('/prompt-filter/review/keys'),
-  deletePromptReviewAPIKey: (keyID: string) =>
-    request<PromptReviewAPIKeysResponse>(`/prompt-filter/review/keys/${encodeURIComponent(keyID)}`, { method: 'DELETE' }),
-  listPromptReviewProfiles: () =>
-    request<import('./types').PromptReviewProfilesResponse>('/prompt-filter/review/profiles'),
-  savePromptReviewProfile: (data: {
-    id?: string
-    name: string
-    base_url: string
-    model: string
-    request_mode: string
-    api_key?: string
-    adapter_json: string
-    timeout_seconds: number
-  }) =>
-    request<import('./types').PromptReviewProfile>('/prompt-filter/review/profiles', { method: 'POST', body: JSON.stringify(data) }),
-  activatePromptReviewProfile: (id: string) =>
-    request<import('./types').PromptReviewProfile>(`/prompt-filter/review/profiles/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
-  deletePromptReviewProfile: (id: string) =>
-    request<{ ok: boolean }>(`/prompt-filter/review/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  testPromptFilterRulePattern: (data: { pattern: string; text: string }) =>
-    request<PromptFilterRulePatternTestResponse>('/prompt-filter/rules/test', { method: 'POST', body: JSON.stringify(data) }),
-  getPromptFilterRules: () =>
-    request<PromptFilterRulesResponse>('/prompt-filter/rules'),
+  testKeywordPreblock: (draft: KeywordDraft, text: string) =>
+    request<KeywordHit>('/prompt-filter/keyword-preblock/test', {
+      method: 'POST', body: JSON.stringify(keywordTestPayload(draft, text)),
+    }),
+  getKeywordPreblockStats: (signal?: AbortSignal) =>
+    request<KeywordStats>('/prompt-filter/keyword-preblock/stats', { signal }),
+  getGuardV2Slots: (signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/slots', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), redirect: 'error',
+    }),
+  postGuardV2Slot: (update: SlotUpdate, signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/slots', {
+      method: 'POST', body: slotBody(update), redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    }),
+  getGuardV2Execution: (signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/execution', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), redirect: 'error',
+    }),
+  postGuardV2Execution: (action: ExecutionAction, signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/execution', {
+      method: 'POST', body: executionBody(action), redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
+    }),
+  getGuardV2Profile: (signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/profile', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), redirect: 'error',
+    }),
+  putGuardV2Profile: (update: import('./lib/guardV2Profile').ProfileUpdate, signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/profile', {
+      method: 'PUT', body: JSON.stringify(update), redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    }),
+  getGuardV2Status: (signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/guard-v2/status', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    }),
+  getLocalTemplateStatus: (signal: AbortSignal) =>
+    request<unknown>('/prompt-filter/sidecar/status', {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]), redirect: 'error',
+    }),
   runPromptIntelligence: () =>
     request<import('./types').PromptIntelligenceRun>('/prompt-filter/intelligence/run', { method: 'POST' }),
   getPromptIntelligenceHistory: (page = 1, pageSize = 20) =>
@@ -1820,16 +1819,6 @@ export const api = {
     request<import('./types').PromptIntelligenceAIProvidersResponse>('/prompt-filter/intelligence/ai-providers'),
   analyzePromptIntelligenceCandidate: (id: number, data: import('./types').PromptIntelligenceAIAnalysisRequest) =>
     request<import('./types').PromptIntelligenceAIAnalysisResponse>(`/prompt-filter/intelligence/candidates/${id}/analyze`, { method: 'POST', body: JSON.stringify(data) }),
-  suggestPromptIntelligenceCandidateDraft: (id: number, data: { provider: import('./types').PromptIntelligenceAIProvider; model?: string; api_key_id?: number }) =>
-    request<import('./types').PromptIntelligenceDraftSuggestion>(`/prompt-filter/intelligence/candidates/${id}/draft/suggest`, { method: 'POST', body: JSON.stringify(data), timeoutMs: 90_000 }),
-  applyPromptIntelligenceIdentityUpdate: (candidateId: number, evidenceId: number) =>
-    request<{ identity_update: import('./types').PromptIdentityUpdateResult }>(`/prompt-filter/intelligence/candidates/${candidateId}/identity-updates/${evidenceId}/apply`, { method: 'POST' }),
-  rollbackPromptIntelligenceIdentityUpdate: (candidateId: number, evidenceId: number) =>
-    request<{ identity_update: import('./types').PromptIdentityUpdateResult }>(`/prompt-filter/intelligence/candidates/${candidateId}/identity-updates/${evidenceId}/rollback`, { method: 'POST' }),
-  createPromptIntelligenceCandidateDraft: (id: number, data: import('./types').PromptIntelligenceRuleDraft) =>
-    request<{ candidate: import('./types').PromptIntelligenceCandidate; source_candidate_id: number }>(`/prompt-filter/intelligence/candidates/${id}/draft`, { method: 'POST', body: JSON.stringify(data) }),
-  publishPromptIntelligenceCandidate: (id: number) =>
-    request<{ candidate: import('./types').PromptIntelligenceCandidate; added: number; updated: number }>(`/prompt-filter/intelligence/candidates/${id}/publish`, { method: 'POST' }),
   dismissPromptIntelligenceCandidate: (id: number) =>
     request<import('./types').PromptIntelligenceCandidate>(`/prompt-filter/intelligence/candidates/${id}/dismiss`, { method: 'POST' }),
   getModels: () => request<ModelsResponse>('/models'),

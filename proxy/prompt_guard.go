@@ -2,211 +2,41 @@ package proxy
 
 import (
 	"context"
-	"fmt"
-	"log"
+	"regexp"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
-
-var defaultPromptGuardPipeline = promptfilter.NewGuardPipeline()
-
-const (
-	promptGuardShadowQueueCapacity = 4096
-	promptGuardShadowMaxBytes      = 64 * 1024 * 1024
-	promptGuardShadowTaskTimeout   = 15 * time.Second
-	promptGuardShadowDropLogEvery  = 5 * time.Second
-)
-
-var defaultPromptGuardShadowDispatcher = newPromptGuardShadowDispatcher()
-
-var (
-	promptGuardShadowEnqueued     atomic.Uint64
-	promptGuardShadowCompleted    atomic.Uint64
-	promptGuardShadowFallbackSync atomic.Uint64
-	promptGuardShadowDropped      atomic.Uint64
-	promptGuardShadowFailures     atomic.Uint64
-	promptGuardShadowLastDropLog  atomic.Int64
-)
-
-type promptGuardShadowAuditJob struct {
-	handler        *Handler
-	audit          promptfilter.DeferredAudit
-	auditContext   promptFilterAuditContext
-	envelope       promptfilter.RequestEnvelope
-	currentPreview string
-	currentChars   int
-	endpoint       string
-	model          string
-	source         string
-	errorCode      string
-	logMatches     bool
-	queuedAt       time.Time
-	retainedBytes  int64
-}
-
-type promptGuardShadowDispatcher struct {
-	queue chan promptGuardShadowAuditJob
-	mu    sync.Mutex
-
-	workers        int
-	desiredWorkers int
-	pendingJobs    int
-	pendingBytes   int64
-}
-
-type promptGuardShadowEnqueueStatus uint8
-
-const (
-	promptGuardShadowEnqueueInvalid promptGuardShadowEnqueueStatus = iota
-	promptGuardShadowEnqueueAccepted
-	promptGuardShadowEnqueueOverflow
-)
-
-func newPromptGuardShadowDispatcher() *promptGuardShadowDispatcher {
-	return &promptGuardShadowDispatcher{queue: make(chan promptGuardShadowAuditJob, promptGuardShadowQueueCapacity)}
-}
-
-func (d *promptGuardShadowDispatcher) enqueue(job promptGuardShadowAuditJob, workers int, queueLimit int) (promptGuardShadowEnqueueStatus, string) {
-	if d == nil || job.handler == nil || job.audit.SegmentCount() == 0 {
-		return promptGuardShadowEnqueueInvalid, "invalid_job"
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > 16 {
-		workers = 16
-	}
-	if queueLimit < 1 {
-		queueLimit = 1
-	}
-	if queueLimit > promptGuardShadowQueueCapacity {
-		queueLimit = promptGuardShadowQueueCapacity
-	}
-	job.retainedBytes = int64(job.audit.ByteSize() + len(job.currentPreview))
-	if job.retainedBytes <= 0 {
-		return promptGuardShadowEnqueueInvalid, "empty_job"
-	}
-	if job.retainedBytes > promptGuardShadowMaxBytes {
-		return promptGuardShadowEnqueueOverflow, "job_too_large"
-	}
-
-	d.mu.Lock()
-	if d.pendingJobs >= queueLimit {
-		d.mu.Unlock()
-		return promptGuardShadowEnqueueOverflow, "queue_limit"
-	}
-	if d.pendingBytes+job.retainedBytes > promptGuardShadowMaxBytes {
-		d.mu.Unlock()
-		return promptGuardShadowEnqueueOverflow, "retained_bytes_limit"
-	}
-	d.desiredWorkers = workers
-	startWorkers := d.desiredWorkers - d.workers
-	if startWorkers > 0 {
-		d.workers = workers
-	}
-	d.pendingJobs++
-	d.pendingBytes += job.retainedBytes
-	d.mu.Unlock()
-	for range startWorkers {
-		go d.worker()
-	}
-
-	select {
-	case d.queue <- job:
-		promptGuardShadowEnqueued.Add(1)
-		return promptGuardShadowEnqueueAccepted, ""
-	default:
-		d.complete(job.retainedBytes)
-		return promptGuardShadowEnqueueOverflow, "queue_channel_full"
-	}
-}
-
-func (d *promptGuardShadowDispatcher) worker() {
-	for job := range d.queue {
-		func() {
-			defer d.complete(job.retainedBytes)
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					promptGuardShadowFailures.Add(1)
-					log.Printf("prompt guard shadow audit panic: %v", recovered)
-				}
-			}()
-			ctx, cancel := context.WithTimeout(context.Background(), promptGuardShadowTaskTimeout)
-			err := runDeferredPromptGuardAudit(ctx, job)
-			cancel()
-			if err != nil {
-				promptGuardShadowFailures.Add(1)
-				log.Printf("prompt guard shadow audit failed: %v", err)
-				return
-			}
-			promptGuardShadowCompleted.Add(1)
-		}()
-		if d.retireWorkerIfExcess() {
-			return
-		}
-	}
-}
-
-func (d *promptGuardShadowDispatcher) retireWorkerIfExcess() bool {
-	if d == nil {
-		return true
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.workers <= d.desiredWorkers {
-		return false
-	}
-	d.workers--
-	return true
-}
-
-func (d *promptGuardShadowDispatcher) complete(retainedBytes int64) {
-	if d == nil {
-		return
-	}
-	d.mu.Lock()
-	if d.pendingJobs > 0 {
-		d.pendingJobs--
-	}
-	d.pendingBytes -= retainedBytes
-	if d.pendingBytes < 0 {
-		d.pendingBytes = 0
-	}
-	d.mu.Unlock()
-}
 
 type promptGuardEvaluation struct {
 	Config   promptfilter.Config
-	Envelope promptfilter.RequestEnvelope
+	Envelope promptfilter.RequestEnvelope // Independent evidence consumers only.
 	Decision promptfilter.Decision
 	Verdict  promptfilter.Verdict
-	// localGuardElapsed 是本地判定管线的耗时（不含会话/附件扩展与模型复核），
-	// 只用于 [PromptGuard-Stats] 聚合统计。
-	localGuardElapsed time.Duration
-}
-
-// recordPromptGuardCheck 把一次同步检查计入 [PromptGuard-Stats]：耗时只统计请求
-// 结构提取与本地判定管线，不含 I/O 型扩展与模型复核；拦截按最终动作计。
-func recordPromptGuardCheck(envelopeElapsed time.Duration, evaluation promptGuardEvaluation) {
-	promptfilter.RecordGuardCheck(envelopeElapsed+evaluation.localGuardElapsed, evaluation.Decision.Action == promptfilter.ActionBlock)
 }
 
 const (
-	promptTemplateBlockReasonCode       = "prompt_policy_template_block"
-	promptTemplateUnavailableReasonCode = "prompt_template_review_unavailable"
-	promptTemplateUnavailableMessage    = "Prompt review temporarily unavailable. Please retry later."
+	promptKeywordBlockReasonCode  = "prompt_policy_keyword_block"
+	promptTemplateBlockReasonCode = "prompt_policy_template_block"
+	// Keep the historical reason code for incomplete external review.
+	promptReviewUnavailableReasonCode = "prompt_template_review_unavailable"
+	promptReviewUnavailableMessage    = "Prompt review temporarily unavailable. Please retry later."
+	// Historical detector name used by conversation-lock eligibility checks.
+	promptGuardDetectorExternalReview = "external_review"
 )
 
-// A nil result continues the ordinary guard pipeline. Only candidate digests
-// leave the gateway, independently of the semantic sidecar's enable switch.
-func evaluatePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byte, text string) *promptGuardEvaluation {
+func promptGuardRequestContext(c *gin.Context) context.Context {
+	if c != nil && c.Request != nil {
+		return c.Request.Context()
+	}
+	return context.Background()
+}
+
+func (h *Handler) evaluatePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byte, text string) *promptGuardEvaluation {
 	if !cfg.Enabled || !cfg.Advanced.TemplateBlockEnabled {
 		return nil
 	}
@@ -217,650 +47,209 @@ func evaluatePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byt
 	} else {
 		digests = promptfilter.TemplateTextDigests(text)
 	}
-	if len(digests) == 0 {
-		return nil
+	return h.evaluatePromptTemplateDigests(c, cfg, digests, time.Since(startedAt))
+}
+
+func promptReviewUnavailable(cfg *promptfilter.Config) *promptGuardEvaluation {
+	return &promptGuardEvaluation{
+		Config: *cfg,
+		Decision: promptfilter.Decision{
+			Enabled:    true,
+			ReasonCode: promptReviewUnavailableReasonCode,
+			Errors:     []string{promptReviewUnavailableMessage},
+		},
+		Verdict: promptfilter.Verdict{Enabled: true, ReviewError: promptReviewUnavailableMessage},
 	}
-	digestElapsed := time.Since(startedAt)
-	sc := cfg.Advanced.Sidecar
-	blocked, err := CheckPromptTemplates(promptGuardRequestContext(c), sc, digests)
-	if err != nil {
-		if !sc.FailClosed {
-			return nil
-		}
-		// Keep transport errors and service response data out of all results.
-		return &promptGuardEvaluation{
-			Config: *cfg,
-			Decision: promptfilter.Decision{
-				Enabled:    true,
-				ReasonCode: promptTemplateUnavailableReasonCode,
-				Errors:     []string{promptTemplateUnavailableMessage},
-			},
-			Verdict: promptfilter.Verdict{Enabled: true, ReviewError: promptTemplateUnavailableMessage},
-		}
-	}
-	if !blocked {
-		return nil
-	}
-	// Only the current request is rejected. Retain no evidence for logging or learning.
+}
+
+func isPromptRequestOnlyBlock(reason string) bool {
+	return reason == promptTemplateBlockReasonCode || reason == promptKeywordBlockReasonCode || reason == guardV2BlockReasonCode
+}
+
+// Only the current request is rejected. Retain no evidence for logging or learning.
+func promptRequestOnlyBlock(cfg *promptfilter.Config, reason string, elapsed time.Duration) *promptGuardEvaluation {
 	decision := promptfilter.Decision{
 		Enabled:     true,
 		Mode:        promptfilter.GuardModeEnforce,
 		Profile:     promptfilter.BuiltinGuardProfile(cfg.Advanced.Guard.DefaultProfile).Name,
 		Action:      promptfilter.ActionBlock,
 		WouldAction: promptfilter.ActionBlock,
-		ReasonCode:  promptTemplateBlockReasonCode,
+		ReasonCode:  reason,
 	}
-	return &promptGuardEvaluation{
-		Config:            *cfg,
-		Decision:          decision,
-		Verdict:           decision.LegacyVerdict(),
-		localGuardElapsed: digestElapsed,
+	if reason == promptTemplateBlockReasonCode || reason == promptKeywordBlockReasonCode {
+		promptfilter.RecordGuardCheck(elapsed, true)
 	}
+	return &promptGuardEvaluation{Config: *cfg, Decision: decision, Verdict: decision.LegacyVerdict()}
 }
 
-func evaluateLivePromptTemplate(c *gin.Context, cfg *promptfilter.Config, body []byte, text string) *promptGuardEvaluation {
-	evaluation := evaluatePromptTemplate(c, cfg, body, text)
-	if evaluation != nil && evaluation.Decision.ReasonCode == promptTemplateBlockReasonCode {
-		recordPromptGuardCheck(0, *evaluation)
-	}
-	return evaluation
-}
+// Plain text and multipart prompts do not pass through the JSON extractor.
+// Keep fragments on opposite sides of inline image data in separate groups.
+var promptInlineImageURL = regexp.MustCompile(`(?i)data:image/[^\s\p{Z}\x{85}\v]*`)
 
-func (h *Handler) evaluatePromptGuard(c *gin.Context, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
-	cfg := h.promptFilterConfigForRequest(c)
-	return h.evaluatePromptGuardWithConfig(c, cfg, rawBody, signedBody, endpoint, model, transport)
-}
-
-func (h *Handler) evaluatePromptGuardWithConfig(c *gin.Context, cfg promptfilter.Config, rawBody []byte, signedBody []byte, endpoint string, model string, transport promptfilter.Transport) promptGuardEvaluation {
-	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
-	if evaluation := evaluateLivePromptTemplate(c, &cfg, rawBody, ""); evaluation != nil {
-		return *evaluation
-	}
-	envelopeStartedAt := time.Now()
-	notePromptRequestEnvelopeBuild(c)
-	envelope := promptfilter.BuildEnvelopeWithGuardContext(
-		rawBody,
-		endpoint,
-		requestedModel,
-		effectiveModel,
-		providerOverride,
-		providerOverrideSet,
-		trustedProfile,
-		profileOverride,
-		modeOverride,
-		transport,
-		cfg,
-	)
-	envelopeElapsed := time.Since(envelopeStartedAt)
-	applyPromptGuardProviderOverride(&envelope, cfg, trustedProfile, providerOverride, providerOverrideSet)
-	extensionErrors := make([]string, 0, 3)
-	var sessionPending *promptSessionCorrelationPending
-	adapterOnly := envelope.AdapterUnclassified && len(envelope.Segments) == 0
-	if !adapterOnly {
-		var err error
-		sessionPending, err = h.enrichPromptGuardSession(c, cfg, signedBody, &envelope)
-		if err != nil {
-			extensionErrors = append(extensionErrors, "session_correlation: "+err.Error())
+func promptKeywordTextSegments(segments []promptfilter.KeywordPreblockSegment) []promptfilter.KeywordPreblockSegment {
+	var out []promptfilter.KeywordPreblockSegment
+	for i, segment := range segments {
+		if !strings.Contains(segment.Text, ":") || !promptInlineImageURL.MatchString(segment.Text) {
+			if out != nil {
+				out = append(out, segment)
+			}
+			continue
 		}
-		if err := h.enrichPromptGuardAttachments(promptGuardRequestContext(c), cfg, &envelope); err != nil {
-			extensionErrors = append(extensionErrors, "attachment_parser: "+err.Error())
+		if out == nil {
+			out = append(make([]promptfilter.KeywordPreblockSegment, 0, len(segments)), segments[:i]...)
 		}
-	}
-	evaluation := h.evaluatePromptGuardEnvelope(c, cfg, envelope, trustedProfile, profileOverride, modeOverride)
-	recordPromptGuardCheck(envelopeElapsed, evaluation)
-	if !adapterOnly && evaluation.Decision.ApplicationPromptKind == "" {
-		if err := h.commitPromptGuardSession(c, cfg, sessionPending, evaluation.Decision); err != nil {
-			extensionErrors = append(extensionErrors, "session_commit: "+err.Error())
-		}
-	}
-	evaluation.Decision.Errors = append(evaluation.Decision.Errors, extensionErrors...)
-	return evaluation
-}
-
-func (h *Handler) evaluatePromptGuardText(c *gin.Context, text string, endpoint string, model string) promptGuardEvaluation {
-	cfg := h.promptFilterConfigForRequest(c)
-	return h.evaluatePromptGuardTextWithConfig(c, cfg, text, endpoint, model)
-}
-
-func (h *Handler) evaluatePromptGuardTextWithConfig(c *gin.Context, cfg promptfilter.Config, text string, endpoint string, model string) promptGuardEvaluation {
-	signedBody := ingressRequestBody(c, nil)
-	requestedModel, effectiveModel, trustedProfile, profileOverride, modeOverride, providerOverride, providerOverrideSet := h.resolvePromptGuardOverrides(c, cfg, signedBody, model)
-	if evaluation := evaluateLivePromptTemplate(c, &cfg, nil, text); evaluation != nil {
-		return *evaluation
-	}
-	envelopeStartedAt := time.Now()
-	envelope := promptfilter.BuildTextEnvelopeWithModelsAndConfig(
-		text,
-		endpoint,
-		requestedModel,
-		effectiveModel,
-		promptfilter.TransportHTTP,
-		cfg,
-	)
-	envelopeElapsed := time.Since(envelopeStartedAt)
-	applyPromptGuardProviderOverride(&envelope, cfg, trustedProfile, providerOverride, providerOverrideSet)
-	extensionErrors := make([]string, 0, 2)
-	var sessionPending *promptSessionCorrelationPending
-	adapterOnly := envelope.AdapterUnclassified && len(envelope.Segments) == 0
-	if !adapterOnly {
-		var err error
-		sessionPending, err = h.enrichPromptGuardSession(c, cfg, signedBody, &envelope)
-		if err != nil {
-			extensionErrors = append(extensionErrors, "session_correlation: "+err.Error())
-		}
-	}
-	evaluation := h.evaluatePromptGuardEnvelope(c, cfg, envelope, trustedProfile, profileOverride, modeOverride)
-	recordPromptGuardCheck(envelopeElapsed, evaluation)
-	if !adapterOnly && evaluation.Decision.ApplicationPromptKind == "" {
-		if err := h.commitPromptGuardSession(c, cfg, sessionPending, evaluation.Decision); err != nil {
-			extensionErrors = append(extensionErrors, "session_commit: "+err.Error())
-		}
-	}
-	evaluation.Decision.Errors = append(evaluation.Decision.Errors, extensionErrors...)
-	return evaluation
-}
-
-func promptGuardRequestContext(c *gin.Context) context.Context {
-	if c != nil && c.Request != nil {
-		return c.Request.Context()
-	}
-	return context.Background()
-}
-
-func (h *Handler) resolvePromptGuardOverrides(c *gin.Context, cfg promptfilter.Config, signedBody []byte, model string) (string, string, bool, string, string, promptfilter.ModelFamily, bool) {
-	requestedModel := model
-	effectiveModel := model
-	policyContext, verified := h.verifyNewAPIPolicyContext(c, cfg.Advanced.NewAPI, signedBody)
-	if !verified || !policyContext.MetaVerified {
-		return requestedModel, effectiveModel, false, "", "", promptfilter.ModelFamilyUnknown, false
-	}
-	if policyContext.Meta.RequestedModel != "" {
-		requestedModel = policyContext.Meta.RequestedModel
-	}
-	if effectiveModel == "" && policyContext.Meta.UpstreamModel != "" {
-		effectiveModel = policyContext.Meta.UpstreamModel
-	}
-	// NewAPI metadata can describe the original provider/protocol/model for
-	// audit attribution, but it is not an enforcement control plane. The global
-	// GuardPipeline is the sole authority for mode and review profile.
-	profileOverride := ""
-	modeOverride := ""
-	provider := promptfilter.ModelFamily(policyContext.Meta.Provider)
-	return requestedModel, effectiveModel, true, profileOverride, modeOverride, provider, provider != promptfilter.ModelFamilyUnknown
-}
-
-func applyPromptGuardProviderOverride(envelope *promptfilter.RequestEnvelope, cfg promptfilter.Config, trusted bool, provider promptfilter.ModelFamily, providerSet bool) {
-	if envelope == nil || !trusted || !providerSet || !cfg.Advanced.Guard.AllowTrustedOverrides {
-		return
-	}
-	switch provider {
-	case promptfilter.ModelFamilyOpenAI, promptfilter.ModelFamilyAnthropic, promptfilter.ModelFamilyXAI:
-		envelope.ModelFamily = provider
-	}
-}
-
-func (h *Handler) evaluatePromptGuardEnvelope(c *gin.Context, cfg promptfilter.Config, envelope promptfilter.RequestEnvelope, trustedProfile bool, profileOverride string, modeOverride string) promptGuardEvaluation {
-	ctx := context.Background()
-	if c != nil && c.Request != nil {
-		ctx = c.Request.Context()
-	}
-	guardStartedAt := time.Now()
-	decision := defaultPromptGuardPipeline.Evaluate(ctx, promptfilter.GuardRequest{
-		Envelope:        envelope,
-		Config:          cfg,
-		TrustedProfile:  trustedProfile,
-		ProfileOverride: profileOverride,
-		ModeOverride:    modeOverride,
-	})
-	guardElapsed := time.Since(guardStartedAt)
-	if cfg.Enabled && decision.Mode == promptfilter.GuardModeOff && decision.ReasonCode != promptfilter.ReasonCodeAdapterUnclassified {
-		legacy := h.evaluateLegacyPromptGuard(c, ctx, cfg, envelope, decision.Profile)
-		legacy.localGuardElapsed = guardElapsed
-		return legacy
-	}
-	verdict := decision.LegacyVerdict()
-	verdict.Mode = legacyModeForPromptGuard(decision.Mode)
-	// Normal audit evidence describes the direct current-user prompt. The narrow
-	// high-confidence tool-output enforcement exception instead records the exact
-	// triggering segment, avoiding an empty or misleading block log. Semantic
-	// review remains limited by promptGuardShouldInspect and cannot clear an
-	// auxiliary block using unrelated current-user text.
-	text := promptGuardAuditText(decision, envelope)
-	verdict.FullText = text
-	// TextPreview 只用于落库（模型复核读取的是 reviewText，不读预览），改为在
-	// 判定结束后、确有可能落库时再按上限安全截断生成，见 promptGuardPreviewMayBePersisted。
-	// 先清掉检测器信号自带的分段预览，保证预览总是描述审计文本。
-	verdict.TextPreview = ""
-	verdict.ExtractedChars = utf8.RuneCountInString(text)
-	// Normal entry review receives the current user request. A narrowly qualified
-	// upstream-compatibility block instead reviews the exact auxiliary evidence;
-	// that result may add context, but it cannot clear the deterministic block or
-	// turn auxiliary provenance into a user strike.
-	reviewText := promptGuardReviewText(decision, envelope)
-	compatibilityBlock := promptGuardAuxiliaryCompatibilityBlock(decision)
-	inspectCurrentPrompt := promptGuardShouldInspectWithEnvelope(decision, envelope, cfg)
-	sidecarText := text
-	if strings.TrimSpace(sidecarText) == "" && envelope.Structure.HasAssistantPrefill {
-		sidecarText = envelope.PrefillInspectText()
-	}
-	systemText := envelope.SystemRubricText()
-	if inspectCurrentPrompt {
-		advancedCfg := cfg
-		verdict = h.applyPromptSemanticProtectionWithEnvelope(c, sidecarText, systemText, &envelope, verdict, advancedCfg, decision.AuditScore)
-		if shouldReviewPromptGuardDecision(decision, verdict, cfg) {
-			if policy, subjectKey, trusted := h.promptRiskTrustPolicyForRequest(c); trusted && promptRiskTrustCanBypassReview(decision, verdict, reviewText) && !promptRiskTrustReviewRequired(c, cfg, policy, subjectKey) {
-				verdict.Reason = "adaptive trusted profile bypassed synchronous model review"
-				decision.ReasonCode = "adaptive_trust_review_bypass"
-				h.recordPromptRiskTrustBypass(c, policy, subjectKey, promptRiskTrustBypassedSignalNames(decision, verdict))
-			} else {
-				localTrustRisk := trusted && promptRiskTrustShouldSuspend(decision, verdict)
-				verdict = h.reviewPromptFilterVerdict(ctx, reviewText, verdict, cfg)
-				if trusted && verdict.ReviewError != "" {
-					promptRiskTrustReleaseReviewLease(subjectKey)
-				}
-				var terminalBypassed bool
-				verdict, terminalBypassed = applyPromptGuardTerminalModelBypass(verdict, envelope, cfg)
-				if terminalBypassed {
-					localTrustRisk = false
-				}
-				if compatibilityBlock {
-					verdict = retainPromptGuardAuxiliaryCompatibilityBlock(verdict)
-				}
-				if trusted && !localTrustRisk && verdict.ReviewModel != "" && verdict.ReviewError == "" && !verdict.ReviewFlagged && verdict.Action == promptfilter.ActionAllow {
-					h.recordPromptRiskTrustModelReview(c, policy, subjectKey)
-				}
-				reviewTrustRisk := promptRiskTrustReviewShouldSuspend(verdict)
-				if trusted && (localTrustRisk || reviewTrustRisk) {
-					h.suspendPromptRiskTrustPolicy(policy, subjectKey, "模型复核或本地高危规则命中")
-				}
+		for _, part := range promptInlineImageURL.Split(segment.Text, -1) {
+			if part != "" {
+				out = append(out, promptfilter.KeywordPreblockSegment{Source: segment.Source, Text: part})
 			}
 		}
-		if advancedCfg.Advanced.Risk.Enabled {
-			verdict = h.applyPromptRisk(c, verdict, advancedCfg)
+	}
+	if out != nil {
+		return out
+	}
+	return segments
+}
+
+// Share JSON extraction while preserving each local check's input boundaries.
+func (h *Handler) evaluateLivePromptPreblock(c *gin.Context, cfg *promptfilter.Config, body []byte, text string, segments []promptfilter.KeywordPreblockSegment) *promptGuardEvaluation {
+	if !cfg.Enabled || !promptfilter.KeywordPreblockEnabled(*cfg) {
+		return h.evaluatePromptTemplate(c, cfg, body, text)
+	}
+	state := promptRequestSecurityState(c)
+	if state != nil && state.keywordChecked {
+		return h.evaluatePromptTemplate(c, cfg, body, text)
+	}
+	var extraction time.Duration
+	if body != nil && cfg.Advanced.TemplateBlockEnabled && (state == nil || state.keywordOriginalBody == nil) {
+		start := time.Now()
+		var digests []string
+		digests, segments = promptfilter.TemplateDigestsAndKeywordSegments(jsonbody.View(body))
+		extraction = time.Since(start)
+		if evaluation := h.evaluatePromptTemplateDigests(c, cfg, digests, extraction); evaluation != nil {
+			return evaluation
 		}
-	}
-	decision = finalizePromptGuardDecision(decision, verdict)
-	if decision.ApplicationPromptKind != "" && (decision.PrimaryOrigin == "" || decision.PrimaryOrigin == promptfilter.OriginSessionContext) {
-		decision.ReasonCode = "application_prompt_" + decision.ApplicationPromptKind
-	}
-	verdict.Action = decision.Action
-	verdict.Score = decision.Score
-	verdict.RawScore = decision.RawScore
-	verdict.Reason = decision.Reason
-	mixedUnclassifiedAllowed := envelope.AdapterUnclassified &&
-		decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified &&
-		decision.Action == promptfilter.ActionAllow &&
-		!verdict.ReviewFlagged
-	if mixedUnclassifiedAllowed {
-		text = ""
-		verdict.FullText = ""
-		verdict.ExtractedChars = 0
-		verdict.TextPreview = ""
 	} else {
-		if strings.TrimSpace(text) == "" {
-			if strings.TrimSpace(sidecarText) != "" {
-				text = sidecarText
-			} else if strings.TrimSpace(systemText) != "" {
-				text = systemText
-			}
-			if text != "" {
-				verdict.FullText = text
-				verdict.ExtractedChars = utf8.RuneCountInString(text)
-			}
+		// Templates include decoded portable history. Keywords must never see
+		// gateway-generated instructions.
+		if evaluation := h.evaluatePromptTemplate(c, cfg, body, text); evaluation != nil {
+			return evaluation
 		}
-		if promptGuardPreviewMayBePersisted(decision, verdict) {
-			verdict.TextPreview = promptfilter.BoundedRedactedPreview(text, 500)
-		}
-	}
-	return promptGuardEvaluation{Config: cfg, Envelope: envelope, Decision: decision, Verdict: verdict, localGuardElapsed: guardElapsed}
-}
-
-// promptGuardPreviewMayBePersisted 是落库条件的超集：logPromptFilterVerdictWithDecision
-// 与 scheduleDeferredPromptGuardAudit 只在这些情况下才可能写入 TextPreview。干净放行
-// 且不落库的请求因此不再对全文跑脱敏正则。条件只会比实际落库更宽，不会漏掉需要
-// 预览的日志；命中、拦截、复核等审计证据仍随评估结果返回，与改前一致。
-func promptGuardPreviewMayBePersisted(decision promptfilter.Decision, verdict promptfilter.Verdict) bool {
-	if !verdict.Enabled {
-		return false
-	}
-	return len(verdict.Matched) > 0 ||
-		verdict.Action != promptfilter.ActionAllow ||
-		verdict.ReviewError != "" ||
-		verdict.Reviewed ||
-		promptFilterDecisionRequiresAudit(&decision) ||
-		decision.HasDeferredAudit()
-}
-
-func (h *Handler) scheduleDeferredPromptGuardAudit(c *gin.Context, endpoint string, model string, source string, errorCode string, evaluation promptGuardEvaluation) {
-	if h == nil || h.db == nil || source != "local_filter" || !evaluation.Config.LogMatches {
-		return
-	}
-	audit, ok := evaluation.Decision.DeferredAudit()
-	if !ok {
-		return
-	}
-	envelopeMeta := evaluation.Envelope
-	envelopeMeta.Segments = nil
-	job := promptGuardShadowAuditJob{
-		handler:        h,
-		audit:          audit,
-		auditContext:   h.capturePromptFilterAuditContext(c),
-		envelope:       envelopeMeta,
-		currentPreview: promptfilter.RedactedPreview(evaluation.Verdict.TextPreview, 500),
-		currentChars:   evaluation.Verdict.ExtractedChars,
-		endpoint:       endpoint,
-		model:          model,
-		source:         source,
-		errorCode:      errorCode,
-		logMatches:     evaluation.Config.LogMatches,
-		queuedAt:       time.Now(),
-	}
-	performance := evaluation.Config.Advanced.Guard.Performance
-	status, reason := defaultPromptGuardShadowDispatcher.enqueue(job, performance.ShadowWorkers, performance.ShadowQueueSize)
-	if status == promptGuardShadowEnqueueAccepted {
-		return
-	}
-	promptGuardShadowDropped.Add(1)
-	logPromptGuardShadowDrop(job, reason)
-}
-
-func logPromptGuardShadowDrop(job promptGuardShadowAuditJob, reason string) {
-	now := time.Now().UnixNano()
-	last := promptGuardShadowLastDropLog.Load()
-	if last != 0 && time.Duration(now-last) < promptGuardShadowDropLogEvery {
-		return
-	}
-	if !promptGuardShadowLastDropLog.CompareAndSwap(last, now) {
-		return
-	}
-	log.Printf(
-		"prompt guard shadow audit dropped: reason=%s dropped_total=%d segments=%d bytes=%d endpoint=%s model=%s",
-		reason,
-		promptGuardShadowDropped.Load(),
-		job.audit.SegmentCount(),
-		job.audit.ByteSize(),
-		job.endpoint,
-		job.model,
-	)
-}
-
-func runDeferredPromptGuardAudit(ctx context.Context, job promptGuardShadowAuditJob) error {
-	if job.handler == nil || job.audit.SegmentCount() == 0 {
-		return nil
-	}
-	if !promptGuardShadowLoggingEnabled(job) {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if wait := time.Since(job.queuedAt); wait >= 5*time.Second {
-		log.Printf("prompt guard shadow audit queue wait=%dms segments=%d bytes=%d endpoint=%s model=%s", wait.Milliseconds(), job.audit.SegmentCount(), job.audit.ByteSize(), job.endpoint, job.model)
-	}
-	decision := defaultPromptGuardPipeline.EvaluateDeferred(ctx, job.audit)
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("deferred evaluation deadline: %w", err)
-	}
-	if len(decision.Signals) == 0 && len(decision.Errors) == 0 {
-		return nil
-	}
-	decision.ReasonCode = "prompt_policy_shadow_async"
-	decision.Action = promptfilter.ActionAllow
-	decision.Score = 0
-	decision.RawScore = 0
-	decision.StrikeEligible = false
-	decision.Terminal = false
-	verdict := decision.LegacyVerdict()
-	verdict.Mode = legacyModeForPromptGuard(decision.Mode)
-	verdict.Action = promptfilter.ActionAllow
-	verdict.Score = 0
-	verdict.RawScore = 0
-	verdict.TextPreview = job.currentPreview
-	verdict.ExtractedChars = job.currentChars
-	verdict.Reason = decision.Reason
-	if len(decision.Errors) > 0 {
-		verdict.ReviewError = "shadow audit: " + strings.Join(decision.Errors, "; ")
-	}
-	// Configuration may change while this job waits or scans. The detector uses
-	// the immutable request-time snapshot, but a newly disabled master/logging
-	// switch must stop stale queued evidence from being persisted.
-	if !promptGuardShadowLoggingEnabled(job) {
-		return nil
-	}
-	if err := job.handler.logPromptFilterVerdictWithAuditContext(
-		ctx,
-		job.auditContext,
-		job.endpoint,
-		job.model,
-		job.source,
-		job.errorCode,
-		verdict,
-		&decision,
-		&job.envelope,
-		job.logMatches,
-	); err != nil {
-		return fmt.Errorf("persist deferred audit: %w", err)
-	}
-	return nil
-}
-
-func promptGuardShadowLoggingEnabled(job promptGuardShadowAuditJob) bool {
-	if job.handler == nil || !job.logMatches {
-		return false
-	}
-	if job.handler.store == nil {
-		return true
-	}
-	cfg := job.handler.store.GetPromptFilterConfig()
-	return cfg.Enabled && cfg.LogMatches
-}
-
-// Guard mode off disables the extensible pipeline, not the existing prompt
-// filter. The master prompt-filter switch remains the only way to turn all
-// input filtering off, so adopting GuardPipeline cannot accidentally create a
-// bypass through a trusted downstream mode override.
-func (h *Handler) evaluateLegacyPromptGuard(c *gin.Context, ctx context.Context, cfg promptfilter.Config, envelope promptfilter.RequestEnvelope, profile string) promptGuardEvaluation {
-	text := envelopeCurrentUserText(envelope)
-	verdict := promptfilter.InspectText(text, cfg)
-	sidecarText := text
-	if strings.TrimSpace(sidecarText) == "" && envelope.Structure.HasAssistantPrefill {
-		sidecarText = envelope.PrefillInspectText()
-	}
-	verdict = h.applyPromptSemanticProtectionWithEnvelope(c, sidecarText, envelope.SystemRubricText(), &envelope, verdict, cfg, 0)
-	if shouldReviewPromptFilterVerdict(verdict, cfg) {
-		if policy, subjectKey, trusted := h.promptRiskTrustPolicyForRequest(c); trusted && verdict.Action == promptfilter.ActionAllow && verdict.Score == 0 && verdict.RawScore == 0 && len(verdict.Matched) == 0 && strings.TrimSpace(text) != "" && !promptRiskTrustReviewRequired(c, cfg, policy, subjectKey) {
-			verdict.Reason = "adaptive trusted profile bypassed synchronous model review"
-			h.recordPromptRiskTrustBypass(c, policy, subjectKey, nil)
+		start := time.Now()
+		if body != nil {
+			if state != nil && state.keywordOriginalBody != nil {
+				body = state.keywordOriginalBody
+			}
+			segments = promptfilter.ExtractKeywordPreblockSegments(body)
 		} else {
-			localTrustRisk := trusted && (verdict.Action != promptfilter.ActionAllow || verdict.Score > 0 || verdict.RawScore > 0 || len(verdict.Matched) > 0)
-			verdict = h.reviewPromptFilterVerdict(ctx, text, verdict, cfg)
-			if trusted && verdict.ReviewError != "" {
-				promptRiskTrustReleaseReviewLease(subjectKey)
+			if segments == nil {
+				segments = []promptfilter.KeywordPreblockSegment{{Source: "prompt", Text: text}}
 			}
-			var terminalBypassed bool
-			verdict, terminalBypassed = applyPromptGuardTerminalModelBypass(verdict, envelope, cfg)
-			if terminalBypassed {
-				localTrustRisk = false
-			}
-			verdict = promptfilter.ApplyReviewMode(verdict, cfg.Mode)
-			if trusted && !localTrustRisk && verdict.ReviewModel != "" && verdict.ReviewError == "" && !verdict.ReviewFlagged && verdict.Action == promptfilter.ActionAllow {
-				h.recordPromptRiskTrustModelReview(c, policy, subjectKey)
-			}
-			reviewTrustRisk := promptRiskTrustReviewShouldSuspend(verdict)
-			if trusted && (localTrustRisk || reviewTrustRisk) {
-				h.suspendPromptRiskTrustPolicy(policy, subjectKey, "模型复核或本地高危规则命中")
-			}
+			segments = promptKeywordTextSegments(segments)
 		}
+		extraction = time.Since(start)
 	}
-	if cfg.Advanced.Risk.Enabled {
-		verdict = h.applyPromptRisk(c, verdict, cfg)
-	}
-	decision := promptfilter.Decision{
-		Enabled:        verdict.Enabled,
-		Mode:           promptfilter.GuardModeOff,
-		Profile:        profile,
-		Action:         verdict.Action,
-		WouldAction:    verdict.Action,
-		Score:          verdict.Score,
-		RawScore:       verdict.RawScore,
-		AuditScore:     verdict.Score,
-		AuditRawScore:  verdict.RawScore,
-		Reason:         verdict.Reason,
-		Terminal:       verdict.TerminalStrictHit || verdict.TerminalCategoryHit,
-		StrikeEligible: verdict.Action == promptfilter.ActionBlock && verdict.SensitiveIntent && (verdict.TerminalStrictHit || verdict.TerminalCategoryHit),
-	}
-	if len(verdict.Matched) > 0 {
-		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
-		decision.PrimaryDetector = "legacy_regex"
-	}
-	// The legacy filter scans only the current-user text, linked history included.
-	for _, segment := range envelope.Segments {
-		if (segment.Origin == promptfilter.OriginCurrentUser || (segment.Origin == promptfilter.OriginHistory && segment.Linked)) && strings.TrimSpace(segment.Text) != "" {
-			decision.SyncInspectedOrigins = decision.SyncInspectedOrigins.With(segment.Origin)
-		}
-	}
-	if decision.Terminal {
-		decision.ReasonCode = "terminal_policy_match"
-	} else if decision.Action == promptfilter.ActionBlock {
-		decision.ReasonCode = "prompt_policy_match"
-	} else if decision.Action == promptfilter.ActionWarn {
-		decision.ReasonCode = "prompt_policy_warning"
-	}
-	return promptGuardEvaluation{Config: cfg, Envelope: envelope, Decision: decision, Verdict: verdict}
+	return evaluatePromptKeywordSegments(state, cfg, segments, extraction)
 }
 
-func legacyModeForPromptGuard(mode string) string {
-	switch mode {
-	case promptfilter.GuardModeEnforce:
-		return promptfilter.ModeBlock
-	case promptfilter.GuardModeWarn:
-		return promptfilter.ModeWarn
+func evaluatePromptKeywordSegments(state *promptRequestSecurityContext, cfg *promptfilter.Config, segments []promptfilter.KeywordPreblockSegment, extraction time.Duration) *promptGuardEvaluation {
+	start := time.Now()
+	hit := promptfilter.MatchKeywordPreblock(*cfg, segments)
+	promptfilter.RecordKeywordPreblock(hit)
+	if !hit.Matched || hit.Mode != promptfilter.KeywordPreblockModeBlock {
+		if state != nil && state.sessionBodyMessages {
+			state.keywordChecked = true
+		}
+		return nil
+	}
+	evaluation := promptRequestOnlyBlock(cfg, promptKeywordBlockReasonCode, extraction+time.Since(start))
+	evaluation.Decision.PrimaryOrigin = promptfilter.SegmentOrigin(hit.Source)
+	return evaluation
+}
+
+// Standalone search queries are independent turns, not a single joined prompt.
+// Keep known queries eligible for prechecks even if V2 cannot cover the body.
+func (h *Handler) evaluateAlphaSearchPreblock(c *gin.Context, cfg *promptfilter.Config, body []byte) *promptGuardEvaluation {
+	keywords := promptfilter.KeywordPreblockEnabled(*cfg)
+	if !keywords && !cfg.Advanced.TemplateBlockEnabled {
+		return nil
+	}
+	start := time.Now()
+	queries := jsonbody.GetView(body, "commands.search_query")
+	if !queries.IsArray() {
+		return nil
+	}
+	var digests []string
+	var segments []promptfilter.KeywordPreblockSegment
+	queries.ForEach(func(_, query gjson.Result) bool {
+		q := query.Get("q")
+		if q.Type == gjson.String {
+			if cfg.Advanced.TemplateBlockEnabled {
+				digests = append(digests, promptfilter.TemplateTextDigests(q.Str)...)
+			}
+			if keywords {
+				segments = append(segments, promptfilter.KeywordPreblockSegment{Source: "current_user", Text: q.Str})
+			}
+		}
+		return true
+	})
+	extraction := time.Since(start)
+	if evaluation := h.evaluatePromptTemplateDigests(c, cfg, digests, extraction); evaluation != nil {
+		return evaluation
+	}
+	if len(segments) == 0 {
+		return nil
+	}
+	return evaluatePromptKeywordSegments(promptRequestSecurityState(c), cfg, promptKeywordTextSegments(segments), extraction)
+}
+
+// The connection/request selection is pinned separately from per-key scope,
+// which is refreshed for every WS frame. No executor means prechecks only.
+func (h *Handler) promptExternalExecutor(c *gin.Context, cfg promptfilter.Config) *guardV2Executor {
+	if !cfg.Enabled || (c != nil && (promptRequestSecurityState(c).localOnly || c.GetBool("prompt_intelligence_internal"))) {
+		return nil
+	}
+	return h.requestGuardV2(c)
+}
+
+func (h *Handler) evaluatePromptInput(c *gin.Context, cfg promptfilter.Config, body []byte, text, endpoint string, segments []promptfilter.KeywordPreblockSegment, transport promptfilter.Transport) *promptGuardEvaluation {
+	if !cfg.Enabled {
+		return nil
+	}
+	var preblock *promptGuardEvaluation
+	if endpoint == "/v1/alpha/search" && transport == promptfilter.TransportHTTP {
+		preblock = h.evaluateAlphaSearchPreblock(c, &cfg, body)
+	} else {
+		preblock = h.evaluateLivePromptPreblock(c, &cfg, body, text, segments)
+	}
+	if preblock != nil {
+		return preblock
+	}
+	executor := h.promptExternalExecutor(c, cfg)
+	if executor == nil {
+		return nil
+	}
+	var evaluation promptGuardEvaluation
+	switch {
+	case transport == promptfilter.TransportWebSocket:
+		in, scope := guardV2WSProject(body, endpoint)
+		evaluation = executor.evaluateProjection(c, &cfg, in, scope)
+	case body != nil:
+		evaluation = executor.body(c, &cfg, body, endpoint)
 	default:
-		return promptfilter.ModeMonitor
+		evaluation = executor.text(c, &cfg, text, endpoint, segments)
 	}
+	return &evaluation
 }
 
-func promptGuardHasReviewableEnforcement(decision promptfilter.Decision) bool {
-	if decision.Action == promptfilter.ActionAllow {
-		return false
-	}
-	return decision.PrimaryOrigin == promptfilter.OriginCurrentUser || decision.PrimaryOrigin == promptfilter.OriginApplicationCandidate
-}
-
-func promptGuardShouldInspect(decision promptfilter.Decision, cfg promptfilter.Config) bool {
-	if decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified {
-		return false
-	}
-	if promptfilter.NormalizeReviewConfig(cfg.Review).Ready() {
-		return true
-	}
-	if promptGuardHasReviewableEnforcement(decision) {
-		return true
-	}
-	if decision.Action != promptfilter.ActionAllow || !cfg.Advanced.Sidecar.ScanCleanEnabled {
-		return false
-	}
-	// A verified ambient application prompt has already had its fixed policy
-	// boilerplate removed. Its dynamic candidate is therefore safe to send to a
-	// configured semantic scanner even when the local rules found no match.
-	return decision.ApplicationPromptKind == "" || strings.TrimSpace(decision.ReviewText) != ""
-}
-
-func promptGuardShouldInspectWithEnvelope(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope, cfg promptfilter.Config) bool {
-	adapterOnly := envelope.AdapterUnclassified &&
-		len(envelope.Segments) == 0 &&
-		!envelope.Structure.HasAssistantPrefill &&
-		strings.TrimSpace(envelope.SystemRubricText()) == ""
-	if decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified && adapterOnly {
-		return false
-	}
-	if decision.ApplicationPromptKind != "" && strings.TrimSpace(decision.ReviewText) == "" {
-		return false
-	}
-	if cfg.Advanced.Sidecar.Enabled {
-		if (envelope.Structure.HasAssistantPrefill && strings.TrimSpace(envelope.PrefillInspectText()) != "") ||
-			strings.TrimSpace(envelope.SystemRubricText()) != "" ||
-			sidecarRequiresImageReview(cfg.Advanced.Sidecar, &envelope.Structure) {
-			return true
-		}
-		if (decision.Score > 0 || decision.AuditScore > 0) && max(decision.Score, decision.AuditScore) >= cfg.Advanced.Sidecar.MinScore {
-			return true
-		}
-	}
-	if decision.ReasonCode == promptfilter.ReasonCodeAdapterUnclassified {
-		// Mixed request with known current-user segments alongside an unknown block:
-		// evaluate the same clean/review/enforcement rules without skipping on
-		// adapter_unclassified.
-		normalized := decision
-		normalized.ReasonCode = ""
-		return promptGuardShouldInspect(normalized, cfg)
-	}
-	return promptGuardShouldInspect(decision, cfg)
-}
-
+// Used only by independent audit evidence extraction, never for dispatch.
 func promptGuardReviewText(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope) string {
-	if decision.ApplicationPromptKind != "" || decision.PrimaryOrigin == promptfilter.OriginApplicationCandidate || decision.PrimaryOrigin == promptfilter.OriginCurrentUser || promptGuardAuxiliaryCompatibilityBlock(decision) {
-		if candidate := strings.TrimSpace(decision.ReviewText); candidate != "" {
+	if candidate := strings.TrimSpace(decision.ReviewText); candidate != "" {
+		if decision.ApplicationPromptKind != "" || decision.PrimaryOrigin == promptfilter.OriginApplicationCandidate || decision.PrimaryOrigin == promptfilter.OriginCurrentUser ||
+			(decision.Action == promptfilter.ActionBlock && !decision.StrikeEligible && !decision.Terminal && (decision.PrimaryOrigin == promptfilter.OriginToolOutput || promptContextBlockDecision(decision))) {
 			return candidate
 		}
 	}
 	return envelopeCurrentUserText(envelope)
-}
-
-func promptGuardAuxiliaryCompatibilityBlock(decision promptfilter.Decision) bool {
-	// An explicitly enforced auxiliary layer (prompt_context_blocked) is held to
-	// the same rule as the tool-output compatibility block: review sees the
-	// exact auxiliary evidence and cannot clear the deterministic block.
-	return decision.Action == promptfilter.ActionBlock &&
-		(decision.PrimaryOrigin == promptfilter.OriginToolOutput || promptContextBlockDecision(decision)) &&
-		!decision.StrikeEligible && !decision.Terminal &&
-		strings.TrimSpace(decision.ReviewText) != ""
-}
-
-func retainPromptGuardAuxiliaryCompatibilityBlock(verdict promptfilter.Verdict) promptfilter.Verdict {
-	verdict.Action = promptfilter.ActionBlock
-	verdict.TerminalStrictHit = false
-	verdict.TerminalCategoryHit = false
-	verdict.SensitiveIntent = false
-	if !verdict.ReviewFlagged {
-		verdict.Reason = "upstream compatibility guard retained auxiliary risk block"
-	}
-	return verdict
-}
-
-func applyPromptGuardTerminalModelBypass(verdict promptfilter.Verdict, envelope promptfilter.RequestEnvelope, cfg promptfilter.Config) (promptfilter.Verdict, bool) {
-	if !verdict.Reviewed || verdict.ReviewError != "" || verdict.ReviewFlagged ||
-		(!verdict.TerminalStrictHit && !verdict.TerminalCategoryHit) {
-		return verdict, false
-	}
-	requestedModel := strings.ToLower(strings.TrimSpace(envelope.RequestedModel))
-	if requestedModel == "" {
-		return verdict, false
-	}
-	matched := false
-	for _, model := range cfg.Advanced.Enforcement.TerminalBypassModels {
-		if strings.EqualFold(strings.TrimSpace(model), requestedModel) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		return verdict, false
-	}
-	verdict.Action = promptfilter.ActionAllow
-	verdict.TerminalStrictHit = false
-	verdict.TerminalCategoryHit = false
-	verdict.Reason = "clean prompt review cleared terminal match for exempt requested model"
-	return verdict, true
-}
-
-func promptGuardAuditText(decision promptfilter.Decision, envelope promptfilter.RequestEnvelope) string {
-	if decision.Action == promptfilter.ActionBlock && (decision.PrimaryOrigin == promptfilter.OriginToolOutput || promptContextBlockDecision(decision)) {
-		if evidence := strings.TrimSpace(decision.ReviewText); evidence != "" {
-			return evidence
-		}
-	}
-	return promptGuardReviewText(decision, envelope)
 }
 
 func envelopeCurrentUserText(envelope promptfilter.RequestEnvelope) string {
@@ -873,89 +262,4 @@ func envelopeCurrentUserText(envelope promptfilter.RequestEnvelope) string {
 		}
 	}
 	return strings.Join(parts, "\n")
-}
-
-func shouldReviewPromptGuardDecision(decision promptfilter.Decision, verdict promptfilter.Verdict, cfg promptfilter.Config) bool {
-	return shouldReviewPromptFilterVerdict(verdict, cfg)
-}
-
-// promptGuardDetectorExternalReview 标记这样一种 block:本地过滤器放行,唯一
-// 证据是外部审核模型打了 flag。
-const promptGuardDetectorExternalReview = "external_review"
-
-func finalizePromptGuardDecision(decision promptfilter.Decision, verdict promptfilter.Verdict) promptfilter.Decision {
-	preSemanticAction := decision.Action
-	decision.Score = verdict.Score
-	decision.RawScore = verdict.RawScore
-	if strings.TrimSpace(verdict.Reason) != "" {
-		decision.Reason = verdict.Reason
-	}
-	isSidecarFailClosed := strings.HasPrefix(verdict.ReviewError, "sidecar:") && verdict.Action == promptfilter.ActionBlock
-	sidecarEscalated := (verdict.ReviewModel == "semantic-sidecar" || isSidecarFailClosed) &&
-		preSemanticAction == promptfilter.ActionAllow &&
-		verdict.Action != promptfilter.ActionAllow
-	finalAction := verdict.Action
-	switch decision.Mode {
-	case promptfilter.GuardModeOff:
-		finalAction = promptfilter.ActionAllow
-	case promptfilter.GuardModeShadow:
-		if !sidecarEscalated {
-			finalAction = promptfilter.ActionAllow
-		}
-	case promptfilter.GuardModeWarn:
-		if !sidecarEscalated && finalAction == promptfilter.ActionBlock {
-			finalAction = promptfilter.ActionWarn
-		}
-	}
-	if sidecarEscalated && decision.ApplicationPromptKind != "" {
-		finalAction = promptfilter.ActionAllow
-		decision.PrimaryOrigin = promptfilter.OriginApplicationCandidate
-	}
-	decision.Action = finalAction
-	if sidecarEscalated && finalAction != promptfilter.ActionAllow && decision.ApplicationPromptKind == "" {
-		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
-		decision.PrimaryDetector = promptGuardDetectorExternalReview
-		decision.StrikeEligible = false
-	} else if verdict.Reviewed && verdict.ReviewFlagged && finalAction != promptfilter.ActionAllow && len(verdict.Matched) == 0 &&
-		(decision.PrimaryOrigin == "" || decision.PrimaryOrigin == promptfilter.OriginCurrentUser) {
-		decision.PrimaryOrigin = promptfilter.OriginCurrentUser
-		decision.PrimaryDetector = promptGuardDetectorExternalReview
-		decision.StrikeEligible = false
-	}
-	if decision.ApplicationPromptKind != "" && finalAction != promptfilter.ActionAllow && decision.PrimaryOrigin == "" {
-		decision.PrimaryOrigin = promptfilter.OriginApplicationCandidate
-	}
-	if decision.PrimaryOrigin == promptfilter.OriginApplicationCandidate {
-		decision.StrikeEligible = false
-	}
-	if verdict.Reviewed && !verdict.ReviewFlagged && finalAction == promptfilter.ActionAllow {
-		decision.Terminal = false
-		decision.StrikeEligible = false
-	}
-	if finalAction != promptfilter.ActionBlock {
-		decision.StrikeEligible = false
-	}
-	if finalAction == promptfilter.ActionWarn {
-		decision.ReasonCode = "prompt_policy_warning"
-	} else if finalAction == promptfilter.ActionBlock && sidecarEscalated {
-		if isSidecarFailClosed {
-			decision.ReasonCode = "prompt_policy_sidecar_fail_closed"
-		} else {
-			decision.ReasonCode = "prompt_policy_sidecar_block"
-		}
-	} else if finalAction == promptfilter.ActionBlock && strings.TrimSpace(decision.ReasonCode) == "" {
-		decision.ReasonCode = "prompt_policy_classifier"
-	} else if finalAction == promptfilter.ActionAllow && len(decision.Signals) > 0 {
-		decision.ReasonCode = "prompt_policy_shadow"
-	}
-	if finalAction == promptfilter.ActionAllow && verdict.Reviewed && verdict.ReviewFlagged && verdict.ReviewModel == "semantic-sidecar" {
-		decision.ReasonCode = "prompt_policy_sidecar_shadow"
-		decision.PrimaryDetector = "semantic_sidecar"
-		if decision.ApplicationPromptKind != "" {
-			decision.PrimaryOrigin = promptfilter.OriginApplicationCandidate
-		} else {
-			decision.PrimaryOrigin = promptfilter.OriginCurrentUser
-		}
-	}
-	return decision
 }

@@ -592,6 +592,11 @@ func main() {
 	}
 	log.Printf("单账号并发上限: %d", settings.MaxConcurrency)
 
+	if os.Getenv("PROMPT_GUARD_V2_ENABLED") == "true" {
+		ctrl := proxy.NewGuardV2Control()
+		handler.SetGuardV2Control(ctrl)
+		adminHandler.SetGuardV2Control(ctrl)
+	}
 	handler.RegisterRoutes(r)
 	adminHandler.RegisterExternalImageRoutes(r, handler)
 	imageWorkers, queueErr := admin.ImageJobWorkerCount()

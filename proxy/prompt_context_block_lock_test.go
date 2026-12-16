@@ -1,31 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/codex2api/cache"
 	"github.com/codex2api/security/promptfilter"
-	"github.com/gin-gonic/gin"
 )
-
-// An auxiliary-layer block (prompt_context_blocked) judges tool or
-// application content, not the user's own prompt: it rejects only the current
-// request and never locks the conversation, cools the user, or cools a
-// fingerprint. A local block of the current user's prompt still locks.
-
-func newPromptContextBlockLockHandler(t *testing.T) *Handler {
-	t.Helper()
-	db := newPromptLockTestDB(t, filepath.Join(t.TempDir(), "context-block-lock.db"))
-	return newPromptLockHandlerForDB(t, db, cache.NewMemory(1), func(cfg *promptfilter.Config) {
-		base := pgV2ContextBlockConfig()
-		base.Advanced.Enforcement.ConversationLockEnabled = true
-		base.Advanced.Enforcement.CYBStrikeEnabled = true
-		*cfg = base
-	})
-}
 
 func promptContextBlockRuntimeCounts(handler *Handler) (int, int, int) {
 	runtime := handler.promptConversationLocks()
@@ -34,93 +16,91 @@ func promptContextBlockRuntimeCounts(handler *Handler) (int, int, int) {
 	return len(runtime.locks), len(runtime.users), runtime.fingerprintLocks
 }
 
-func TestPromptContextBlockNeverLocksCodexSession(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	handler := newPromptContextBlockLockHandler(t)
-	contextBody := []byte(pgV2FindRequest(t, "responses/tool_output/reverse").body)
-	benign := []byte(pgV2FindRequest(t, "responses/user/benign").body)
-	const session = "context-block-codex-session"
-
-	blocked, blockedRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, contextBody)
-	if code := promptLockInspect(t, handler, blocked, blockedRecorder, contextBody); code != "prompt_context_blocked" {
-		t.Fatalf("tool-output context block code = %q body=%s", code, blockedRecorder.Body.String())
-	}
-	// Resending the same auxiliary content is judged afresh (and blocked again
-	// by the rule itself), never by a fingerprint cooldown.
-	again, againRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, contextBody)
-	if code := promptLockInspect(t, handler, again, againRecorder, contextBody); code != "prompt_context_blocked" {
-		t.Fatalf("repeated context block code = %q body=%s", code, againRecorder.Body.String())
-	}
-	free, freeRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, benign)
-	if code := promptLockInspect(t, handler, free, freeRecorder, benign); code != "" {
-		t.Fatalf("benign request after a context block code = %q body=%s", code, freeRecorder.Body.String())
-	}
+func assertNoPromptInputLocks(t *testing.T, handler *Handler) {
+	t.Helper()
 	if locks, users, fingerprints := promptContextBlockRuntimeCounts(handler); locks != 0 || users != 0 || fingerprints != 0 {
-		t.Fatalf("context block wrote lock state: locks=%d users=%d fingerprints=%d", locks, users, fingerprints)
-	}
-
-	// The current user's own local block keeps locking the conversation.
-	user := []byte(pgV2FindRequest(t, "responses/user/reverse").body)
-	userBlocked, userRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, user)
-	if code := promptLockInspect(t, handler, userBlocked, userRecorder, user); code != "prompt_blocked" {
-		t.Fatalf("current-user block code = %q body=%s", code, userRecorder.Body.String())
-	}
-	locked, lockedRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, benign)
-	if code := promptLockInspect(t, handler, locked, lockedRecorder, benign); code != promptConversationLockedReasonCode {
-		t.Fatalf("benign request after a current-user block code = %q", code)
-	}
-}
-
-func TestPromptContextBlockNeverLocksSignedConversationOrCoolsUser(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	handler := newPromptContextBlockLockHandler(t)
-	contextBody := []byte(pgV2FindRequest(t, "responses/tool_output/reverse").body)
-	benign := []byte(pgV2FindRequest(t, "responses/user/benign").body)
-
-	blocked, blockedRecorder := promptLockSigned(t, "context-block-signed", promptLockSessionA, contextBody)
-	if !handler.inspectPromptFilterOpenAI(blocked, contextBody, "/v1/responses", "gpt-5.5") {
-		t.Fatal("signed tool-output context block was not enforced")
-	}
-	if blockedRecorder.Code != http.StatusBadRequest || blockedRecorder.Header().Get("X-Codex2API-Policy-Reason") != promptfilter.ReasonCodePromptContextBlocked {
-		t.Fatalf("signed context block status=%d reason=%q body=%s", blockedRecorder.Code, blockedRecorder.Header().Get("X-Codex2API-Policy-Reason"), blockedRecorder.Body.String())
-	}
-	sameSession, sameSessionRecorder := promptLockSigned(t, "context-block-same-session", promptLockSessionA, benign)
-	if code := promptLockInspect(t, handler, sameSession, sameSessionRecorder, benign); code != "" {
-		t.Fatalf("same session after a context block code = %q", code)
-	}
-	otherSession, otherSessionRecorder := promptLockSigned(t, "context-block-other-session", promptLockSessionB, benign)
-	if code := promptLockInspect(t, handler, otherSession, otherSessionRecorder, benign); code != "" {
-		t.Fatalf("same user in another session after a context block code = %q (user cooldown written)", code)
-	}
-	if locks, users, fingerprints := promptContextBlockRuntimeCounts(handler); locks != 0 || users != 0 || fingerprints != 0 {
-		t.Fatalf("signed context block wrote lock state: locks=%d users=%d fingerprints=%d", locks, users, fingerprints)
+		t.Fatalf("input block wrote lock state: locks=%d users=%d fingerprints=%d", locks, users, fingerprints)
 	}
 	waitPromptConversationLockPersisted(t, handler)
 	rows, err := handler.db.ListActivePromptConversationLocks(t.Context(), time.Now().Add(-time.Hour), 0)
 	if err != nil || len(rows) != 0 {
-		t.Fatalf("signed context block persisted lock rows = %+v err=%v", rows, err)
+		t.Fatalf("input block persisted lock rows = %+v err=%v", rows, err)
 	}
 }
 
-// The composite tool-output exception is a prompt_policy_match block, not a
-// prompt_context_blocked one, so it keeps its previous locking behavior.
-func TestPromptCompositeToolOutputExceptionStillLocks(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	handler := newPromptContextBlockLockHandler(t)
-	composite := []byte(pgV2FindRequest(t, "responses/tool_output/composite").body)
-	benign := []byte(pgV2FindRequest(t, "responses/user/benign").body)
-	const session = "composite-exception-session"
+func TestPromptKeywordBlockNeverLocksCodexSession(t *testing.T) {
+	handler, _ := newPromptConversationLockTestHandler(t)
+	setPromptLockConfig(handler, func(cfg *promptfilter.Config) {
+		cfg.Advanced.KeywordPreblock = keywordGatewayConfig().Advanced.KeywordPreblock
+	})
+	body := []byte(`{"input":"` + keywordFixture + `"}`)
+	benign := []byte(`{"input":"calendar"}`)
+	const session = "keyword-block-codex-session"
+	for range 2 {
+		blocked, w := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, body)
+		if code := promptLockInspect(t, handler, blocked, w, body); code != "prompt_blocked" || w.Code != http.StatusBadRequest {
+			t.Fatalf("keyword block status=%d code=%q body=%s", w.Code, code, w.Body.String())
+		}
+	}
+	free, w := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, benign)
+	if handler.inspectPromptFilterOpenAI(free, benign, "/v1/responses", "gpt-5.5") {
+		t.Fatalf("benign request blocked after keyword block: %s", w.Body.String())
+	}
+	assertNoPromptInputLocks(t, handler)
 
-	evaluation := handler.evaluatePromptGuardWithConfig(nil, handler.store.GetPromptFilterConfig(), composite, composite, "/v1/responses", "gpt-5.5", promptfilter.TransportHTTP)
-	if evaluation.Decision.Action != promptfilter.ActionBlock || evaluation.Decision.ReasonCode != "prompt_policy_match" || promptContextBlockDecision(evaluation.Decision) {
-		t.Fatalf("composite tool-output exception decision = %+v", evaluation.Decision)
+	// An explicit upstream refusal still locks this exact session.
+	handler.logUpstreamCyberPolicy(free, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`))
+	locked, w := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, benign)
+	if code := promptLockInspect(t, handler, locked, w, benign); code != promptConversationLockedReasonCode {
+		t.Fatalf("request after upstream refusal code=%q body=%s", code, w.Body.String())
 	}
-	blocked, blockedRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, composite)
-	if code := promptLockInspect(t, handler, blocked, blockedRecorder, composite); code != "prompt_blocked" {
-		t.Fatalf("composite tool-output exception code = %q body=%s", code, blockedRecorder.Body.String())
+	waitPromptConversationLockPersisted(t, handler)
+}
+
+func TestPromptV2BlockNeverLocksSignedConversationOrCoolsUser(t *testing.T) {
+	handler, _ := newPromptConversationLockTestHandler(t)
+	const result = `{"type":"function_call_output","call_id":"call_1","output":"ok"}`
+	toolOnly := []byte(`{"input":[` + result + `]}`)
+	mixed := []byte(`{"input":[` + result + `,{"role":"user","content":"fixture"}]}`)
+	benign := []byte(`{"input":"calendar"}`)
+	calls := 0
+	handler.guardV2 = fixtureV2Executor(func(_ context.Context, req guardV2Request) (guardV2Reply, error) {
+		calls++
+		if len(req.Segments) != 1 || req.Segments[0].Source != "current_user" {
+			t.Fatalf("unexpected review segments: %+v", req.Segments)
+		}
+		verdict := guardV2Pass
+		switch req.Segments[0].Text {
+		case "fixture":
+			verdict = guardV2Violation
+		case "calendar":
+		default:
+			t.Fatalf("unexpected review text: %+v", req.Segments)
+		}
+		return guardV2Reply{Header: req.Header, Coverage: guardV2Coverage{Text: verdict}}, nil
+	})
+	tool, _ := promptLockSigned(t, "tool-only", promptLockSessionA, toolOnly)
+	if handler.inspectPromptFilterOpenAI(tool, toolOnly, "/v1/responses", "gpt-5.5") || calls != 0 {
+		t.Fatal("pure tool result was blocked or sent to review")
 	}
-	locked, lockedRecorder := promptLockUnsigned("/v1/responses", session, "198.51.100.9:1234", 999, benign)
-	if code := promptLockInspect(t, handler, locked, lockedRecorder, benign); code != promptConversationLockedReasonCode {
-		t.Fatalf("composite tool-output exception no longer locks the session: code = %q", code)
+	for _, id := range []string{"mixed-first", "mixed-repeat"} {
+		blocked, w := promptLockSigned(t, id, promptLockSessionA, mixed)
+		if !handler.inspectPromptFilterOpenAI(blocked, mixed, "/v1/responses", "gpt-5.5") {
+			t.Fatal("mixed input violation was not enforced")
+		}
+		m := policyDecisionMetadataFromHeaders(w.Header())
+		if w.Code != http.StatusBadRequest || m.ReasonCode != guardV2BlockReasonCode || m.StrikeEligible || m.DecisionID == "" {
+			t.Fatalf("signed block status=%d decision=%+v", w.Code, m)
+		}
 	}
+	for _, session := range []string{promptLockSessionA, promptLockSessionB} {
+		c, w := promptLockSigned(t, "after-block-"+session, session, benign)
+		if handler.inspectPromptFilterOpenAI(c, benign, "/v1/responses", "gpt-5.5") {
+			t.Fatalf("session %s blocked after V2 denial: %s", session, w.Body.String())
+		}
+	}
+	if calls != 4 {
+		t.Fatalf("review calls=%d want 4", calls)
+	}
+	assertNoPromptInputLocks(t, handler)
 }

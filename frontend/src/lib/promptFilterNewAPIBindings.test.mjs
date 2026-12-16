@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { extractBalancedBody } from './sourceBoundary.mjs'
 
 const componentSource = readFileSync(new URL('../components/PromptFilterNewAPIBindings.tsx', import.meta.url), 'utf8')
 const pageSource = readFileSync(new URL('../pages/PromptFilter.tsx', import.meta.url), 'utf8')
 const apiSource = readFileSync(new URL('../api.ts', import.meta.url), 'utf8')
 const typesSource = readFileSync(new URL('../types.ts', import.meta.url), 'utf8')
 
-test('identity binding only narrows prompt scope without overriding GuardPipeline thresholds', () => {
+test('identity binding can only narrow the global prompt scope', () => {
   assert.equal(componentSource.includes('requireSignedIdentity: false'), true)
-  assert.equal(componentSource.includes('全局阈值和审核档位仍由 GuardPipeline 管理'), true)
-  for (const fragment of ['promptFilterScope', "'inherit'", "'local_only'", "'off'", '仅本地检测：跳过远程模型复核']) {
+  assert.equal(componentSource.includes('检查范围只能收窄全局策略'), true)
+  for (const fragment of ['promptFilterScope', "'inherit'", "'local_only'", "'off'", '仅前置检查：不外审']) {
     assert.equal(componentSource.includes(fragment), true, `binding editor missing prompt scope control: ${fragment}`)
   }
   for (const fragment of ['policyMode', 'policyProfile', 'policy_mode', 'policy_profile', '策略模式']) {
@@ -55,17 +54,13 @@ test('key bindings are embedded in an optional NewAPI adapter panel', () => {
   assert.equal(componentSource.includes('<Card'), false, 'embedded binding editor must not create a second top-level card')
   assert.equal(pageSource.includes('getPromptFilterNewAPISecret'), false)
   assert.equal(pageSource.includes("setBool('newapi', 'enabled'"), false)
-  const recommendedPreset = extractBalancedBody(
-    pageSource,
-    'const applyRecommendedProtection',
-    'applyRecommendedProtection body',
-  )
+  assert.doesNotMatch(pageSource, /applyRecommendedProtection/)
   for (const fragment of [
     "recommendedStrength === 'penalty'",
     "t('promptFilter.penaltyRequiresNewAPI')",
     'prompt_filter_review_enabled: true',
   ]) {
-    assert.equal(recommendedPreset.includes(fragment), false, `generic local preset still contains a deployment-specific dependency: ${fragment}`)
+    assert.equal(pageSource.includes(fragment), false, `generic local preset still contains a deployment-specific dependency: ${fragment}`)
   }
 })
 

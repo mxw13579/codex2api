@@ -7,44 +7,51 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 )
 
-func TestPromptRiskTrustAdminGrantDetailAndRevoke(t *testing.T) {
+func TestPromptRiskTrustAdminHistoryIsReadOnly(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db, err := database.New("sqlite", filepath.Join(t.TempDir(), "admin-risk-trust.db"))
 	if err != nil {
-		t.Fatalf("database.New: %v", err)
+		t.Fatal(err)
 	}
 	defer db.Close()
 	if err := db.InsertPromptFilterLog(t.Context(), &database.PromptFilterLogInput{
 		Source: "local_filter", Action: "allow", ReviewModel: "review-model", ReviewFlagged: false,
 		NewAPIPolicyStatus: "verified", NewAPIPlatform: "gateway-a", NewAPIUserID: "trusted-admin-user",
 	}); err != nil {
-		t.Fatalf("InsertPromptFilterLog: %v", err)
+		t.Fatal(err)
 	}
-	profiles, total, err := db.ListPromptRiskProfiles(t.Context(), database.PromptRiskProfileQuery{Page: 1, PageSize: 10, SubjectType: database.PromptRiskSubjectNewAPIUser})
-	if err != nil || total != 1 || len(profiles) != 1 {
-		t.Fatalf("profiles=%#v total=%d err=%v", profiles, total, err)
+	key := database.PromptRiskNewAPIUserSubjectKey("gateway-a", "trusted-admin-user")
+	policy, err := db.UpsertPromptRiskTrustPolicy(t.Context(), database.PromptRiskTrustPolicyInput{
+		SubjectType: database.PromptRiskSubjectNewAPIUser, SubjectKey: key,
+		Reason: "legacy fixture", RiskThreshold: 35, ValidUntil: time.Now().UTC().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	profile := profiles[0]
-	h := &Handler{db: db}
+	h := &Handler{db: db, adminSecretEnv: "fixture-admin", adminAuthThrottle: newAdminAuthThrottle()}
 	router := gin.New()
-	router.PUT("/api/admin/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.UpsertPromptRiskTrustPolicy)
-	router.GET("/api/admin/prompt-policy/risk-profiles/:subject_type/:subject_key", h.GetPromptRiskProfile)
-	router.DELETE("/api/admin/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.RevokePromptRiskTrustPolicy)
-	path := "/api/admin/prompt-policy/risk-profiles/newapi_user/" + profile.SubjectKey + "/trust"
-	grant := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(`{"duration_hours":24,"risk_threshold":35,"reason":"paid user first-token optimization"}`))
-	req.Header.Set("Content-Type", "application/json")
-	router.ServeHTTP(grant, req)
-	if grant.Code != http.StatusOK || !strings.Contains(grant.Body.String(), `"status":"active"`) {
-		t.Fatalf("grant status=%d body=%s", grant.Code, grant.Body.String())
+	h.RegisterRoutes(router)
+	path := "/api/admin/prompt-policy/risk-profiles/newapi_user/" + key
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, path+"/trust", strings.NewReader(`{"duration_hours":24,"risk_threshold":35,"reason":"fixture"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Admin-Key", "fixture-admin")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s trust status=%d", method, w.Code)
+		}
 	}
 	detail := httptest.NewRecorder()
-	router.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/api/admin/prompt-policy/risk-profiles/newapi_user/"+profile.SubjectKey, nil))
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("X-Admin-Key", "fixture-admin")
+	router.ServeHTTP(detail, req)
 	if detail.Code != http.StatusOK {
 		t.Fatalf("detail status=%d body=%s", detail.Code, detail.Body.String())
 	}
@@ -54,12 +61,12 @@ func TestPromptRiskTrustAdminGrantDetailAndRevoke(t *testing.T) {
 		} `json:"profile"`
 		TrustEvents []database.PromptRiskTrustEvent `json:"trust_events"`
 	}
-	if err := json.Unmarshal(detail.Body.Bytes(), &response); err != nil || response.Profile.TrustPolicy == nil || len(response.TrustEvents) != 1 {
-		t.Fatalf("detail response=%s err=%v", detail.Body.String(), err)
+	if err := json.Unmarshal(detail.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
 	}
-	revoke := httptest.NewRecorder()
-	router.ServeHTTP(revoke, httptest.NewRequest(http.MethodDelete, path, nil))
-	if revoke.Code != http.StatusOK || !strings.Contains(revoke.Body.String(), `"status":"revoked"`) {
-		t.Fatalf("revoke status=%d body=%s", revoke.Code, revoke.Body.String())
+	got := response.Profile.TrustPolicy
+	if got == nil || got.ID != policy.ID || got.Status != database.PromptRiskTrustStatusActive ||
+		len(response.TrustEvents) != 1 || response.TrustEvents[0].EventType != database.PromptRiskTrustEventGranted {
+		t.Fatalf("unexpected trust history: %+v events=%+v", got, response.TrustEvents)
 	}
 }

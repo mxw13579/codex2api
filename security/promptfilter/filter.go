@@ -2,13 +2,9 @@ package promptfilter
 
 import (
 	"container/list"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"html"
-	"io"
 	"log"
-	"net/url"
 	"regexp"
 	"regexp/syntax"
 	"sort"
@@ -52,7 +48,7 @@ type Config struct {
 	DisabledPatterns      []string        `json:"disabled_patterns"`
 	Review                ReviewConfig    `json:"review"`
 	Advanced              AdvancedConfig  `json:"advanced"`
-	// prepared 指向配置快照发布时预计算的规范化/引擎/摘要产物（见 PrepareConfig）。
+	// prepared 仅包含不可变关键词索引（见 PrepareConfig）。
 	// 不参与序列化；NormalizeConfig 返回的独立副本总是清空它。
 	prepared *preparedConfig
 }
@@ -149,10 +145,6 @@ type Engine struct {
 	literalIndex           *literalIndex
 	viewMatchHintAutomaton *decodedSafetyHintAutomaton
 	decodedPriorityScanner decodedSafetyPriorityScanner
-	exactPrecheckScanner   decodedSafetyPriorityScanner
-	// digest 是引擎配置键（engineCacheKey）的 SHA-256，用作段级精确缓存键的一部分：
-	// 规则或检测语义变化时摘要随之变化，旧缓存条目自动失效。
-	digest [sha256.Size]byte
 }
 
 type compiledPattern struct {
@@ -188,8 +180,8 @@ func DefaultConfig() Config {
 
 // RecommendedConfig returns the safe production preset used for fresh
 // installations and UI fallbacks. The master switch remains off so users keep
-// explicit control over protection; once enabled, requests are blocked only by
-// high-confidence current-user rules with normalization enabled.
+// explicit control over protection. Publishing this preset never activates
+// external review.
 func RecommendedConfig() Config {
 	cfg := DefaultConfig()
 	cfg.Mode = ModeBlock
@@ -295,10 +287,8 @@ func NormalizeConfig(cfg Config) Config {
 	return cfg
 }
 
-// engineCacheMaxVersions 限制进程内保留的已编译引擎数量。每个引擎对应一个规则/
-// 检测语义版本（按 engineCacheKey 区分），编译一次约 30ms、常驻内存可观；无界缓存
-// 会让每次规则更新都永久泄漏旧引擎。当前快照的引擎另由 PrepareConfig 产物持有，
-// 不受这里淘汰影响。
+// The output scanner shares compiled rules across streams. This bounded cache
+// holds configuration versions, never request text or inspection results.
 const engineCacheMaxVersions = 4
 
 type engineCacheEntry struct {
@@ -390,21 +380,9 @@ func (c *boundedEngineCache) len() int {
 }
 
 func engineForConfig(cfg Config) (*Engine, error) {
-	if prepared := cfg.preparedFor(); prepared != nil && cfg.Enabled == prepared.source.Enabled {
-		return prepared.configured()
-	}
-	return engineForKey(cfg, engineCacheKey(cfg))
-}
-
-// engineForKey 返回 key（必须等于 engineCacheKey(cfg)）对应的已编译引擎。
-func engineForKey(cfg Config, key string) (*Engine, error) {
-	engine, err := engineCache.getOrCreate(key, func() (*Engine, error) {
-		return newEngineWithKey(cfg, key)
+	return engineCache.getOrCreate(engineCacheKey(cfg), func() (*Engine, error) {
+		return NewEngine(cfg)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return engine, nil
 }
 
 func engineCacheKey(cfg Config) string {
@@ -447,10 +425,9 @@ func engineCacheKey(cfg Config) string {
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
-	return newEngineWithKey(cfg, engineCacheKey(cfg))
-}
-
-func newEngineWithKey(cfg Config, key string) (*Engine, error) {
+	// The independent preblock list is neither part of the regex cache key
+	// nor needed by the cached engine.
+	cfg.Advanced.KeywordPreblock = KeywordPreblockConfig{}
 	cfg = NormalizeConfig(cfg)
 	// The regex engine never uses remote-review credentials. Clear them before
 	// the normalized config is retained by the process-wide engine cache so
@@ -552,7 +529,6 @@ patternLoop:
 
 	engine := &Engine{
 		cfg:                    cfg,
-		digest:                 sha256.Sum256([]byte(key)),
 		patterns:               patterns,
 		sensitiveWords:         sensitiveWords,
 		literalIndex:           buildLiteralIndex(patterns, sensitiveWords),
@@ -565,10 +541,6 @@ patternLoop:
 	priorityScanner.sensitiveWords = sensitiveWords
 	priorityScanner.hintIndex = buildDecodedSafetyHintIndex(priorityScanner)
 	engine.decodedPriorityScanner = priorityScanner
-	exactPrecheckScanner := buildDecodedSafetyExactPrecheckScanner(patterns, cfg.Threshold)
-	exactPrecheckScanner.sensitiveWords = sensitiveWords
-	exactPrecheckScanner.hintIndex = buildDecodedSafetyHintIndex(exactPrecheckScanner)
-	engine.exactPrecheckScanner = exactPrecheckScanner
 	return engine, nil
 }
 
@@ -759,25 +731,15 @@ func sortedLiteralSet(literals map[string]struct{}, minRunes int) []string {
 	return out
 }
 
-func Inspect(body []byte, endpoint string, cfg Config) Verdict {
-	text := ExtractText(body, endpoint, NormalizeConfig(cfg).MaxTextLength)
-	return InspectText(text, cfg)
-}
-
-// RequiresRequestText 判断当前配置下是否真的需要从请求正文提取文本。
-// 本地 filter 主开关开启后，启用的外部 review 会审核每一个可提取的当前用户
-// 输入，不再以本地 warn/block 作为触发条件。risk 只读取聚合分数与身份、
-// newapi 只塑形已拦截响应；所有正文能力仍受同一个主开关控制。
-//
-// 全部相关能力关闭时返回 false，调用方应在提取正文前直接放行，避免对大请求体
-// (曾达 16MB) 做无效的 JSON 遍历/UTF-8 解码 (issue #417)。
+// RequiresRequestText gates request extraction on the master switch.
 func RequiresRequestText(cfg Config) bool {
 	return cfg.Enabled
 }
 
+// InspectText is the text matcher for independent output protection. Request
+// handling uses preblocks and Guard V2, not this output policy.
 func InspectText(text string, cfg Config) Verdict {
-	// 配置快照的未修改副本复用发布时的预计算产物（规范化结果与按配置模式编译的引擎）。
-	cfg = normalizeConfigForRequest(cfg)
+	cfg = NormalizeConfig(cfg)
 	// 关闭或空文本时提前返回，避开 Preview 与全量 UTF-8 计数——大文本上这两步
 	// 本身也可观测 (issue #417)。
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
@@ -807,21 +769,17 @@ func InspectText(text string, cfg Config) Verdict {
 }
 
 func (e *Engine) InspectText(text string) Verdict {
-	return e.inspectText(text, false)
-}
-
-func (e *Engine) inspectText(text string, omitFullEvidence bool) Verdict {
 	cfg := e.cfg
 	if !cfg.Enabled || strings.TrimSpace(text) == "" {
-		return e.newPreparedScanVerdict(text, omitFullEvidence)
+		return e.newPreparedScanVerdict(text)
 	}
 
 	limitedText := limitScanText(text, cfg.MaxTextLength)
 	scanViewList := boundedEnforcementScanViews(scanViewsWithRuntimeBudget(limitedText, cfg.Advanced.Normalization, cfg.MaxTextLength, cfg.Advanced.Guard.Performance, e), cfg.MaxTextLength)
-	return e.inspectPreparedScanViews(text, limitedText, scanViewList, omitFullEvidence)
+	return e.inspectPreparedScanViews(text, limitedText, scanViewList)
 }
 
-func (e *Engine) newPreparedScanVerdict(text string, omitFullEvidence bool) Verdict {
+func (e *Engine) newPreparedScanVerdict(text string) Verdict {
 	cfg := e.cfg
 	verdict := Verdict{
 		Enabled:   cfg.Enabled,
@@ -829,22 +787,16 @@ func (e *Engine) newPreparedScanVerdict(text string, omitFullEvidence bool) Verd
 		Action:    ActionAllow,
 		Threshold: cfg.Threshold,
 	}
-	if !omitFullEvidence {
-		verdict.TextPreview = RedactedPreview(text, 500)
-		verdict.FullText = text
-		verdict.ExtractedChars = utf8.RuneCountInString(text)
-	}
+	verdict.TextPreview = RedactedPreview(text, 500)
+	verdict.FullText = text
+	verdict.ExtractedChars = utf8.RuneCountInString(text)
 	return verdict
 }
 
-// inspectPreparedScanViews is the single scoring/suppression core for both the
-// ordinary detector and the over-budget exact CurrentUser precheck. Callers may
-// spend different bounded effort discovering normalization views, but every
-// match still flows through the same exclusion, defensive-context, scoring,
-// strict, terminal, and incomplete-normalization semantics.
-func (e *Engine) inspectPreparedScanViews(evidenceText string, policyText string, scanViewList []scanView, omitFullEvidence bool) Verdict {
+// inspectPreparedScanViews applies the output policy across normalized views.
+func (e *Engine) inspectPreparedScanViews(evidenceText string, policyText string, scanViewList []scanView) Verdict {
 	cfg := e.cfg
-	verdict := e.newPreparedScanVerdict(evidenceText, omitFullEvidence)
+	verdict := e.newPreparedScanVerdict(evidenceText)
 	if !cfg.Enabled || strings.TrimSpace(policyText) == "" {
 		return verdict
 	}
@@ -1144,26 +1096,11 @@ func (e *Engine) inspectPreparedScanViews(evidenceText string, policyText string
 	return verdict
 }
 
-// InspectTextWithBudget reuses the immutable compiled detector while applying
-// a request-source-specific text and normalization budget. The shallow Engine
-// copy shares only read-only matcher state and does not enter the process-wide
-// engine cache under a second configuration identity.
-func (e *Engine) InspectTextWithBudget(text string, maxBytes int) Verdict {
-	if e == nil {
-		return Verdict{}
-	}
-	return e.InspectTextWithPerformanceBudget(text, maxBytes, e.cfg.Advanced.Guard.Performance)
-}
-
 // InspectTextWithPerformanceBudget applies the current operational scan
 // window explicitly. Guard performance is deliberately excluded from the
 // compiled Engine cache key, so hot configuration updates must not read these
 // values back from a previously cached Engine instance.
 func (e *Engine) InspectTextWithPerformanceBudget(text string, maxBytes int, performance GuardPerformanceConfig) Verdict {
-	return e.inspectTextWithPerformanceBudget(text, maxBytes, performance, false)
-}
-
-func (e *Engine) inspectTextWithPerformanceBudget(text string, maxBytes int, performance GuardPerformanceConfig, omitFullEvidence bool) Verdict {
 	if e == nil {
 		return Verdict{}
 	}
@@ -1181,642 +1118,7 @@ func (e *Engine) inspectTextWithPerformanceBudget(text string, maxBytes int, per
 	if bounded.cfg.Advanced.Normalization.MaxDecodedBytes > maxBytes {
 		bounded.cfg.Advanced.Normalization.MaxDecodedBytes = maxBytes
 	}
-	return bounded.inspectText(text, omitFullEvidence)
-}
-
-// inspectExactCurrentUserPrecheck evaluates the complete CurrentUser view
-// without running every regex over the entire source. Normalization views are
-// generated at most once under the ordinary byte/block/compression budgets,
-// then reused by both hint selection and the shared scoring core. Rules without
-// a provable literal remain eligible. Exact candidate retention keeps decoded
-// sub-threshold rules available for cumulative scoring without changing their
-// configured weights, strictness, suppression, or final enforcement semantics.
-func (e *Engine) inspectExactCurrentUserPrecheck(text string, performance GuardPerformanceConfig) Verdict {
-	if e == nil || strings.TrimSpace(text) == "" {
-		return Verdict{}
-	}
-	maxBytes := len(text)
-	if maxBytes > MaxGuardCurrentUserBytes {
-		maxBytes = MaxGuardCurrentUserBytes
-	}
-	text = limitScanTextExact(text, maxBytes)
-
-	scanner := e.exactPrecheckScanner
-	needsDerivedViews := exactPrecheckNeedsDerivedViews(text, e.cfg.Advanced.Normalization, scanner)
-	var scanViewList []scanView
-	if needsDerivedViews {
-		selector := *e
-		selector.decodedPriorityScanner = scanner
-		selector.cfg = e.cfg
-		selector.cfg.MaxTextLength = maxBytes
-		selector.cfg.Advanced.Guard.Performance = performance
-		if selector.cfg.Advanced.Normalization.MaxDecodedBytes > maxBytes {
-			selector.cfg.Advanced.Normalization.MaxDecodedBytes = maxBytes
-		}
-		scanViewList = boundedEnforcementScanViews(
-			scanViewsWithRuntimeBudget(text, selector.cfg.Advanced.Normalization, maxBytes, performance, &selector),
-			maxBytes,
-		)
-	} else {
-		scanViewList = []scanView{{Text: normalizeForScan(text)}}
-	}
-
-	matchedHints := make(map[string]struct{})
-	for _, view := range scanViewList {
-		if view.ReviewOnly {
-			continue
-		}
-		viewHints, _ := decodedSafetyPriorityMatchedHints(view.Text, scanner)
-		for hint := range viewHints {
-			matchedHints[hint] = struct{}{}
-		}
-	}
-	selectedPatterns := make([]compiledPattern, 0, len(scanner.patterns))
-	for _, candidate := range scanner.patterns {
-		if len(candidate.hintClauses) > 0 && !containsDecodedSafetyHintClauseWithMatches("", candidate.hintClauses, matchedHints) {
-			continue
-		}
-		selectedPatterns = append(selectedPatterns, candidate.pattern)
-	}
-	selectedWords := make([]string, 0, len(scanner.sensitiveWords))
-	for _, word := range scanner.sensitiveWords {
-		if _, exists := matchedHints[word]; exists {
-			selectedWords = append(selectedWords, word)
-		}
-	}
-	filtered := *e
-	filtered.patterns = selectedPatterns
-	filtered.sensitiveWords = selectedWords
-	filtered.literalIndex = buildLiteralIndex(selectedPatterns, selectedWords)
-	filtered.cfg = e.cfg
-	filtered.cfg.MaxTextLength = maxBytes
-	filtered.cfg.Advanced.Guard.Performance = performance
-	return filtered.inspectPreparedScanViews(text, text, scanViewList, true)
-}
-
-// inspectWindowedCurrentUserPrecheck keeps oversized CurrentUser inspection on
-// the synchronous path without running every rule over every near-1MiB derived
-// view. Every source byte remains covered by overlapping windows. Windows stay
-// as independent scan views, while the existing shared scoring core performs one
-// final request-wide decision. This preserves rule-name deduplication, cumulative
-// scoring, strict/category semantics, exclusions, and defensive context without
-// manufacturing regex matches across concatenated window boundaries. Non-strict
-// signal-only vocabulary is omitted because it cannot affect the current action;
-// strict signal-only custom rules remain decision-bearing.
-func (e *Engine) inspectWindowedCurrentUserPrecheck(text string, performance GuardPerformanceConfig) Verdict {
-	if e == nil || strings.TrimSpace(text) == "" {
-		return Verdict{}
-	}
-	if len(text) > MaxGuardCurrentUserBytes {
-		text = limitScanTextExact(text, MaxGuardCurrentUserBytes)
-	}
-	chunkBytes, overlapBytes := guardScanWindow(performance)
-	if chunkBytes < MaxGuardScanChunkBytes {
-		chunkBytes = MaxGuardScanChunkBytes
-	}
-	if overlapBytes <= 0 || overlapBytes >= chunkBytes {
-		overlapBytes = DefaultGuardScanOverlapBytes
-		if overlapBytes >= chunkBytes {
-			overlapBytes = max(1, chunkBytes/16)
-		}
-	}
-	scanner := e.exactPrecheckScanner
-	allViews := make([]scanView, 0, len(text)/chunkBytes*4+4)
-	matchedHints := make(map[string]struct{})
-	type scanViewKey struct {
-		text                    string
-		reviewOnly              bool
-		compacted               bool
-		normalizationIncomplete bool
-	}
-	seenViews := make(map[scanViewKey]struct{})
-	appendViews := func(views []scanView) {
-		for _, view := range views {
-			key := scanViewKey{
-				text:                    view.Text,
-				reviewOnly:              view.ReviewOnly,
-				compacted:               view.Compacted,
-				normalizationIncomplete: view.NormalizationIncomplete,
-			}
-			if _, exists := seenViews[key]; exists {
-				continue
-			}
-			seenViews[key] = struct{}{}
-			allViews = append(allViews, view)
-			if view.ReviewOnly {
-				continue
-			}
-			viewHints, _ := decodedSafetyPriorityMatchedHints(view.Text, scanner)
-			for hint := range viewHints {
-				matchedHints[hint] = struct{}{}
-			}
-		}
-	}
-
-	// Keep one complete primary source view. It preserves the original exact
-	// semantics for regexes, AllPatterns, and distant ExcludePatterns while the
-	// expensive derived normalization work remains window-bounded below.
-	primaryText := text
-	if e.cfg.Advanced.Normalization.DecodeBase64 || e.cfg.Advanced.Normalization.DecodeHex {
-		maxEncodedFragmentBytes := len(text)
-		if maxEncodedFragmentBytes < 16*1024 {
-			maxEncodedFragmentBytes = 16 * 1024
-		}
-		if maxEncodedFragmentBytes > MaxGuardCurrentUserBytes {
-			maxEncodedFragmentBytes = MaxGuardCurrentUserBytes
-		}
-		primaryText = collapseRecognizedEncodedPayloads(text, e.cfg.Advanced.Normalization, maxEncodedFragmentBytes, nil)
-	}
-	appendViews([]scanView{{Text: normalizeForScan(primaryText)}})
-	appendViews(fullCurrentUserDerivedViews(text, normalizeForScan(primaryText), e.cfg.Advanced.Normalization, scanner))
-	appendViews(e.encodedCurrentUserPrecheckViews(text, chunkBytes, overlapBytes))
-	reviewContext := newMinorSafetyScanContext(text)
-
-	for start := 0; start < len(text); {
-		end := min(start+chunkBytes, len(text))
-		for end > start && end < len(text) && !utf8.RuneStart(text[end]) {
-			end--
-		}
-		if end <= start {
-			_, size := utf8.DecodeRuneInString(text[start:])
-			if size <= 0 {
-				break
-			}
-			end = min(start+size, len(text))
-		}
-		windowStart := max(0, start-overlapBytes)
-		for windowStart < start && !utf8.RuneStart(text[windowStart]) {
-			windowStart++
-		}
-		appendViews(e.encodedWindowCurrentUserPrecheckViews(text[windowStart:end], windowStart, chunkBytes, overlapBytes, reviewContext))
-		start = end
-	}
-
-	selectedPatterns := make([]compiledPattern, 0, len(scanner.patterns))
-	for _, candidate := range scanner.patterns {
-		if candidate.pattern.cfg.SignalOnly && !candidate.pattern.cfg.Strict {
-			continue
-		}
-		if len(candidate.hintClauses) > 0 && !containsDecodedSafetyHintClauseWithMatches("", candidate.hintClauses, matchedHints) {
-			continue
-		}
-		selectedPatterns = append(selectedPatterns, candidate.pattern)
-	}
-	filtered := *e
-	filtered.patterns = selectedPatterns
-	filtered.sensitiveWords = nil
-	filtered.literalIndex = buildLiteralIndex(selectedPatterns, nil)
-	filtered.cfg = e.cfg
-	filtered.cfg.MaxTextLength = len(text)
-	filtered.cfg.Advanced.Guard.Performance = performance
-	return filtered.inspectPreparedScanViews(text, text, allViews, true)
-}
-
-// encodedCurrentUserPrecheckViews closes the gap where one encoded token spans
-// multiple source windows. Ordinary decoded blocks enter the same final scoring
-// pass as other derived views. Oversized blocks contribute only real bounded
-// evidence and an incomplete-normalization review signal; quoted non-executing
-// fixtures remain excluded by the full-source review context.
-func (e *Engine) encodedCurrentUserPrecheckViews(text string, chunkBytes, overlapBytes int) []scanView {
-	cfg := e.cfg.Advanced.Normalization
-	if !cfg.Enabled || (!cfg.DecodeBase64 && !cfg.DecodeHex) {
-		return nil
-	}
-	scanner := e.exactPrecheckScanner
-	patterns := make([]decodedSafetyPriorityPattern, 0, len(scanner.patterns))
-	for _, candidate := range scanner.patterns {
-		if candidate.pattern.cfg.SignalOnly && !candidate.pattern.cfg.Strict {
-			continue
-		}
-		// A literal-free custom expression cannot be admitted to an unbounded
-		// decoded probe without reintroducing the same CPU cliff. It remains fully
-		// active in every ordinary and window-sized normalization view.
-		if len(candidate.hintClauses) > 0 {
-			patterns = append(patterns, candidate)
-		}
-	}
-	if len(patterns) == 0 {
-		return nil
-	}
-	scanner.patterns = patterns
-	scanner.sensitiveWords = nil
-	scanner.hintIndex = buildDecodedSafetyHintIndex(scanner)
-	reviewContext := newMinorSafetyScanContext(text)
-	views := make([]scanView, 0, cfg.MaxEncodedBlocks+1)
-	seen := make(map[string]struct{})
-	incomplete := false
-	remainingDecodedBytes := MaxGuardCurrentUserBytes
-	appendView := func(value string, normalizationIncomplete bool) {
-		value = normalizeForScan(value)
-		if value == "" {
-			incomplete = incomplete || normalizationIncomplete
-			return
-		}
-		if _, exists := seen[value]; exists {
-			incomplete = incomplete || normalizationIncomplete
-			return
-		}
-		if len(value) > remainingDecodedBytes {
-			incomplete = true
-			return
-		}
-		seen[value] = struct{}{}
-		remainingDecodedBytes -= len(value)
-		views = append(views, scanView{Text: value, NormalizationIncomplete: normalizationIncomplete})
-	}
-	type compressedCandidate struct {
-		raw []byte
-	}
-	compressed := make([]compressedCandidate, 0, cfg.MaxEncodedBlocks)
-	for _, candidate := range encodedCandidates(text, cfg, min(len(text), MaxGuardCurrentUserBytes)) {
-		if encodedCandidateCoveredByCurrentUserWindow(candidate, len(text), chunkBytes, overlapBytes) {
-			continue
-		}
-		if encodedBlockReviewOnlyWithContext(reviewContext, candidate.start, candidate.end) {
-			continue
-		}
-		raw, ok := decodeEncodedCandidateRaw(candidate)
-		if !ok {
-			continue
-		}
-		if cfg.DecodeCompression && compressedPayload(raw) {
-			compressed = append(compressed, compressedCandidate{raw: raw})
-			continue
-		}
-		value, printable := decodedPayloadText(raw, false, len(raw))
-		if !printable {
-			continue
-		}
-		priority, evidence := scanPlainTextPriorityWithWindow(value, chunkBytes, overlapBytes, scanner)
-		if priority <= 0 {
-			continue
-		}
-		if len(value) <= cfg.MaxDecodedBytes {
-			appendView(value, false)
-		} else if strings.TrimSpace(evidence) != "" {
-			appendView(evidence, true)
-		}
-		incomplete = incomplete || len(value) > cfg.MaxDecodedBytes
-	}
-	compressionBudget := MaxGuardCurrentUserBytes
-	for index, candidate := range compressed {
-		remainingCandidates := len(compressed) - index
-		if compressionBudget <= 0 || remainingCandidates <= 0 {
-			incomplete = true
-			break
-		}
-		candidateBudget := compressionBudget / remainingCandidates
-		if candidateBudget > 384*1024 {
-			candidateBudget = 384 * 1024
-		}
-		if candidateBudget < 1 {
-			candidateBudget = 1
-		}
-		value, expanded, overflow, decoded := decompressCurrentUserPayloadPrefix(candidate.raw, candidateBudget)
-		compressionBudget -= min(expanded, candidateBudget)
-		if !decoded {
-			continue
-		}
-		priority, evidence := scanPlainTextPriorityWithWindow(value, chunkBytes, overlapBytes, scanner)
-		if !overflow && len(value) <= cfg.MaxDecodedBytes && priority > 0 {
-			appendView(value, false)
-			continue
-		}
-		incomplete = true
-		if priority > 0 && strings.TrimSpace(evidence) != "" {
-			appendView(evidence, true)
-		}
-	}
-	if incomplete {
-		views = append(views, scanView{NormalizationIncomplete: true})
-	}
-	return views
-}
-
-func decompressCurrentUserPayloadPrefix(raw []byte, limit int) (value string, expanded int, overflow bool, ok bool) {
-	if len(raw) < 2 || limit <= 0 {
-		return "", 0, false, false
-	}
-	reader, opened := openCompressedPayload(raw)
-	if !opened {
-		return "", 0, false, false
-	}
-	defer reader.Close()
-	decoded, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
-	expanded = len(decoded)
-	if err != nil || len(decoded) == 0 {
-		return "", expanded, false, false
-	}
-	overflow = len(decoded) > limit
-	if overflow {
-		var valid bool
-		decoded, valid = boundedValidUTF8Prefix(decoded, limit)
-		if !valid {
-			return "", expanded, overflow, false
-		}
-	}
-	if !utf8.Valid(decoded) || !mostlyPrintable(string(decoded)) {
-		return "", expanded, overflow, false
-	}
-	return string(decoded), expanded, overflow, true
-}
-
-// boundedValidUTF8Prefix accepts at most one incomplete UTF-8 rune at the
-// truncation boundary. It performs at most utf8.UTFMax full validations, so an
-// invalid byte in the middle of decompressed input cannot turn a request-path
-// check into the quadratic retry loop used by the generic string helper.
-func boundedValidUTF8Prefix(value []byte, limit int) ([]byte, bool) {
-	if limit <= 0 || len(value) == 0 {
-		return nil, false
-	}
-	end := min(len(value), limit)
-	for trim := 0; trim < utf8.UTFMax && end-trim > 0; trim++ {
-		candidate := value[:end-trim]
-		if utf8.Valid(candidate) {
-			return candidate, true
-		}
-	}
-	return nil, false
-}
-
-func encodedCandidateCoveredByCurrentUserWindow(candidate encodedCandidate, textBytes, chunkBytes, overlapBytes int) bool {
-	if candidate.start < 0 || candidate.end <= candidate.start || candidate.end > textBytes {
-		return false
-	}
-	for start := 0; start < textBytes; {
-		end := min(start+chunkBytes, textBytes)
-		windowStart := max(0, start-overlapBytes)
-		if candidate.start >= windowStart && candidate.end <= end {
-			return true
-		}
-		start = end
-	}
-	return false
-}
-
-func (e *Engine) encodedWindowCurrentUserPrecheckViews(window string, absoluteStart, chunkBytes, overlapBytes int, reviewContext *minorSafetyScanContext) []scanView {
-	cfg := e.cfg.Advanced.Normalization
-	if !cfg.Enabled || (!cfg.DecodeBase64 && !cfg.DecodeHex) || window == "" {
-		return nil
-	}
-	maxFragmentBytes := min(len(window), MaxGuardCurrentUserBytes)
-	candidates := encodedCandidates(window, cfg, maxFragmentBytes)
-	if len(candidates) == 0 {
-		return nil
-	}
-	hasActiveCandidate := false
-	for _, candidate := range candidates {
-		if !encodedBlockReviewOnlyWithContext(reviewContext, absoluteStart+candidate.start, absoluteStart+candidate.end) {
-			hasActiveCandidate = true
-			break
-		}
-	}
-	remainingBytes := cfg.MaxDecodedBytes
-	if remainingBytes <= 0 {
-		remainingBytes = 32768
-	}
-	remainingBlocks := cfg.MaxEncodedBlocks
-	if remainingBlocks <= 0 {
-		remainingBlocks = 16
-	}
-	batch := decodeEmbeddedBlockBatchWithWindow(window, cfg, remainingBytes, remainingBlocks, maxFragmentBytes, chunkBytes, overlapBytes, e)
-	active := make([]string, 0, len(batch.blocks))
-	review := make([]string, 0, len(batch.blocks))
-	for _, block := range batch.blocks {
-		if encodedBlockReviewOnlyWithContext(reviewContext, absoluteStart+block.start, absoluteStart+block.end) {
-			review = append(review, block.value)
-		} else {
-			active = append(active, block.value)
-		}
-	}
-	views := make([]scanView, 0, 5)
-	if len(active) > 0 {
-		views = append(views, scanView{Text: normalizeForScan(strings.Join(active, " "))})
-	}
-	if len(review) > 0 {
-		views = append(views, scanView{Text: normalizeForScan(strings.Join(review, " ")), ReviewOnly: true})
-	}
-	if value := normalizeForScan(batch.activeEvidenceText); value != "" {
-		views = append(views, scanView{Text: value, ReviewOnly: !hasActiveCandidate})
-	}
-	if value := normalizeForScan(batch.reviewEvidenceText); value != "" {
-		views = append(views, scanView{Text: value, ReviewOnly: true})
-	}
-	if batch.activeIncomplete && hasActiveCandidate {
-		views = append(views, scanView{NormalizationIncomplete: true})
-	}
-	return views
-}
-
-func fullCurrentUserDerivedViews(text string, primaryView string, cfg NormalizationConfig, scanner decodedSafetyPriorityScanner) []scanView {
-	if !cfg.Enabled || text == "" {
-		return nil
-	}
-	const (
-		maxViews              = 16
-		maxDerivedSources     = maxViews * 2
-		maxPriorityEvidence   = 8
-		priorityEvidenceBytes = 64 * 1024
-	)
-	remainingBytes := 4 * MaxGuardCurrentUserBytes
-	remainingEvidenceBytes := priorityEvidenceBytes
-	seenSources := make(map[string]struct{})
-	seenViews := make(map[string]struct{})
-	seenEvidence := make(map[string]struct{})
-	views := make([]scanView, 0, 6)
-	priorityEvidenceViews := 0
-	canonicalize := func(value string) string {
-		return stripInvisible(boundedNFKC(value, MaxGuardCurrentUserBytes))
-	}
-	appendPriorityEvidence := func(priority int, evidence string) {
-		if priorityEvidenceViews >= maxPriorityEvidence || remainingEvidenceBytes <= 0 {
-			return
-		}
-		if priority <= 0 {
-			return
-		}
-		evidence = normalizeForScan(evidence)
-		if evidence == "" {
-			return
-		}
-		if _, exists := seenEvidence[evidence]; exists {
-			return
-		}
-		if len(evidence) > remainingEvidenceBytes {
-			return
-		}
-		seenEvidence[evidence] = struct{}{}
-		remainingEvidenceBytes -= len(evidence)
-		priorityEvidenceViews++
-		views = append(views, scanView{Text: evidence, NormalizationIncomplete: true})
-	}
-	appendSource := func(value string, frontier *[]string) {
-		if len(seenSources) >= maxDerivedSources {
-			return
-		}
-		value = canonicalize(value)
-		if value == "" {
-			return
-		}
-		if _, exists := seenSources[value]; exists {
-			return
-		}
-		seenSources[value] = struct{}{}
-		*frontier = append(*frontier, value)
-		maxEncodedFragmentBytes := min(len(value), MaxGuardCurrentUserBytes)
-		viewValue := collapseRecognizedEncodedPayloads(value, cfg, maxEncodedFragmentBytes, nil)
-		viewText := normalizeForScan(viewValue)
-		if viewText == "" {
-			return
-		}
-		if _, exists := seenViews[viewText]; exists {
-			return
-		}
-		seenViews[viewText] = struct{}{}
-		if viewText == primaryView {
-			return
-		}
-		if derivedViewRequiresFullSemantics(viewText, scanner) {
-			if len(views) < maxViews && len(viewText) <= remainingBytes {
-				remainingBytes -= len(viewText)
-				views = append(views, scanView{Text: viewText})
-			}
-			return
-		}
-		priority, evidence := scanPlainTextPriorityWithWindow(viewText, MaxGuardScanChunkBytes, DefaultGuardScanOverlapBytes, scanner)
-		if priority <= 0 {
-			return
-		}
-		if len(views) >= maxViews || len(viewText) > remainingBytes || len(viewText) > MaxGuardScanChunkBytes {
-			// Continue deriving later rounds even when ordinary full-view budget is
-			// exhausted, and never admit a large derived view back into the final
-			// regexp pass. A small, independently bounded evidence lane preserves a
-			// real decision-bearing match without multiplying request-path work by
-			// the number of normalization transforms.
-			appendPriorityEvidence(priority, evidence)
-			return
-		}
-		remainingBytes -= len(viewText)
-		views = append(views, scanView{Text: viewText})
-		if len(views) < maxViews && minorSafetyShouldInspectCompact(viewValue) {
-			compact := compactForScan(viewText)
-			if compact != "" && len(compact) <= remainingBytes {
-				if _, exists := seenViews[compact]; !exists {
-					seenViews[compact] = struct{}{}
-					remainingBytes -= len(compact)
-					views = append(views, scanView{Text: compact, Compacted: true})
-				}
-			}
-		}
-	}
-	frontier := make([]string, 0, 4)
-	appendSource(text, &frontier)
-	rot13MayMatch := func(source string) bool {
-		index := scanner.hintIndex
-		if index == nil {
-			index = buildDecodedSafetyHintIndex(scanner)
-		}
-		if index.unhinted {
-			return true
-		}
-		if index.automaton == nil {
-			return false
-		}
-		matched := index.automaton.matchNormalizedROT13Source(source)
-		return decodedSafetyPriorityMatchedHintSetCanMatch(scanner, matched)
-	}
-	for run := 0; run < cfg.MaxDecodeRuns && len(frontier) > 0 && len(seenSources) < maxDerivedSources; run++ {
-		next := make([]string, 0, len(frontier)*2)
-		for _, source := range frontier {
-			transformSource := collapseRecognizedEncodedPayloads(source, cfg, min(len(source), MaxGuardCurrentUserBytes), nil)
-			if cfg.DecodeROT13 && rot13MayMatch(transformSource) {
-				if decoded, changed := decodeROT13Text(transformSource); changed {
-					appendSource(decoded, &next)
-				}
-			}
-			if cfg.DecodeURL {
-				if decoded, err := url.QueryUnescape(transformSource); err == nil && decoded != transformSource {
-					appendSource(decoded, &next)
-				}
-			}
-			if cfg.DecodeHTML {
-				if decoded := html.UnescapeString(transformSource); decoded != transformSource {
-					appendSource(decoded, &next)
-				}
-			}
-			if cfg.DecodeEscapes {
-				if decoded, changed := decodeEscapedText(transformSource); changed {
-					appendSource(decoded, &next)
-				}
-			}
-		}
-		frontier = next
-	}
-	return views
-}
-
-// derivedViewRequiresFullSemantics identifies configured rules whose result
-// cannot be reproduced from a local evidence excerpt. Exclusions and
-// multi-expression rules must see the same complete derived view that exposed
-// the positive candidate; otherwise a distant exclusion can disappear and
-// turn an allow into a block. The positive check intentionally ignores only
-// exclusions so both an active match and an excluded match retain full context.
-func derivedViewRequiresFullSemantics(text string, scanner decodedSafetyPriorityScanner) bool {
-	matchedHints, _ := decodedSafetyPriorityMatchedHints(text, scanner)
-	for _, candidate := range scanner.patterns {
-		pattern := candidate.pattern
-		if len(pattern.exclude) == 0 && len(pattern.all) == 0 && len(pattern.any) == 0 {
-			continue
-		}
-		if len(candidate.hintClauses) > 0 && !containsDecodedSafetyHintClauseWithMatches("", candidate.hintClauses, matchedHints) {
-			continue
-		}
-		if !patternShouldRun(text, pattern, nil) {
-			continue
-		}
-		positive := pattern
-		positive.exclude = nil
-		if compiledPatternMatchIndex(text, positive) != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func exactPrecheckNeedsDerivedViews(text string, cfg NormalizationConfig, scanner decodedSafetyPriorityScanner) bool {
-	if !cfg.Enabled || text == "" {
-		return false
-	}
-	for index := 0; index < len(text); index++ {
-		if text[index] >= utf8.RuneSelf {
-			// NFKC and invisible-character removal can change any non-ASCII source.
-			return true
-		}
-	}
-	if cfg.DecodeURL && strings.ContainsAny(text, "%+") {
-		return true
-	}
-	if cfg.DecodeHTML && strings.Contains(text, "&") {
-		return true
-	}
-	if cfg.DecodeEscapes && strings.Contains(text, "\\") {
-		return true
-	}
-	if (cfg.DecodeBase64 || cfg.DecodeHex) && len(encodedCandidates(text, cfg, min(len(text), MaxGuardCurrentUserBytes))) > 0 {
-		return true
-	}
-	if !cfg.DecodeROT13 {
-		return false
-	}
-	index := scanner.hintIndex
-	if index == nil {
-		index = buildDecodedSafetyHintIndex(scanner)
-	}
-	if index.unhinted {
-		return true
-	}
-	matched := index.automaton.matchNormalizedROT13Source(text)
-	return decodedSafetyPriorityMatchedHintSetCanMatch(scanner, matched)
+	return bounded.InspectText(text)
 }
 
 func limitScanTextExact(text string, maxBytes int) string {
@@ -3859,20 +3161,6 @@ func minorSafetyExecutionScopeActive(scope string, executionPattern *regexp.Rege
 	return false
 }
 
-func ExtractText(body []byte, endpoint string, maxLen int) string {
-	envelope := BuildEnvelope(body, endpoint, "", TransportHTTP, maxLen)
-	parts := make([]string, 0, 2)
-	for _, segment := range envelope.Segments {
-		if segment.Origin != OriginCurrentUser && !(segment.Origin == OriginHistory && segment.Linked) {
-			continue
-		}
-		if text := strings.TrimSpace(segment.Text); text != "" {
-			parts = append(parts, text)
-		}
-	}
-	return limitScanText(strings.Join(parts, "\n"), maxLen)
-}
-
 var continuationOnlyPattern = regexp.MustCompile(`(?i)^(?:(?:(?:请|麻烦)\s*)?继续(?:一下|吧|做|处理|执行|完成|生成|写)?(?:它|这个|上面(?:的)?内容|之前(?:的)?内容)?|接着(?:做|处理|执行)?|照做|按(?:上面|之前|刚才)(?:的)?(?:要求|内容|方案)?(?:继续)?(?:做|执行|处理)?|就这样做|continue(?:\s+(?:please|with\s+(?:that|it)))?|go\s+ahead|do\s+it|proceed(?:\s+with\s+it)?|carry\s+on|same\s+as\s+above|продолж(?:и|ай|айте)(?:\s+(?:это|с\s+этим))?|сделай\s+это|действуй|contin[uú]a(?:\s+con\s+(?:eso|esto))?|sigue(?:\s+adelante)?|hazlo|continuez?|vas[-\s]?y|fais[-\s]?le|mach\s+weiter|mach\s+es|weiter(?:machen)?|続けて|続行して|そのまま続けて|계속해(?:요)?|계속하세요|진행해(?:요)?)[。.!！?？…\s]*$`)
 
 // IsContinuationOnly reports whether text is only a short instruction to
@@ -3935,7 +3223,7 @@ func BoundedRedactedPreview(text string, maxRunes int) string {
 	}
 	sample := text[:end]
 	tokenStart := len(sample)
-	for tokenStart > 0 && cachedPreviewTokenByte(sample[tokenStart-1]) {
+	for tokenStart > 0 && previewTokenByte(sample[tokenStart-1]) {
 		tokenStart--
 	}
 	sample = strings.TrimRightFunc(sample[:tokenStart], unicode.IsSpace)
@@ -3949,6 +3237,10 @@ func BoundedRedactedPreview(text string, maxRunes int) string {
 	}
 	runes := []rune(collapsed)
 	return string(runes[:maxRunes]) + "..."
+}
+
+func previewTokenByte(value byte) bool {
+	return isASCIIAlphaNumeric(value) || strings.ContainsRune("_-.:/@+=%~", rune(value))
 }
 
 func RedactSensitive(text string) string {

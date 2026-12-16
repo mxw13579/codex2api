@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1973,6 +1974,9 @@ func TestPromptFilterAdvancedSettingsRoundTripPreservesUnknownFields(t *testing.
 	settings.PromptFilterAdvancedConfig = `{
 		"normalization":{"enabled":true,"future_decoder":"v2"},
 		"guard":{"mode":"shadow","future_guard":{"enabled":true}},
+		"sidecar":{"enabled":true,"future_option":42},
+		"enforcement":{"conversation_lock_enabled":true,"future_option":17},
+		"template_block_enabled":false,
 		"future_root":{"revision":7}
 	}`
 	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
@@ -1998,10 +2002,29 @@ func TestPromptFilterAdvancedSettingsRoundTripPreservesUnknownFields(t *testing.
 		return response.PromptFilterAdvancedConfig
 	}
 
-	assertUnknownAdvancedFields(t, getAdvanced())
+	assertPublic := func(raw string, enabled bool) {
+		t.Helper()
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"guard", "normalization", "future_root"} {
+			if _, exists := doc[key]; exists {
+				t.Fatalf("non-editable field %q returned to settings client", key)
+			}
+		}
+		var sidecar map[string]json.RawMessage
+		if err := json.Unmarshal(doc["sidecar"], &sidecar); err != nil || sidecar["enabled"] != nil || sidecar["future_option"] != nil {
+			t.Fatalf("unexpected public sidecar settings: %s", doc["sidecar"])
+		}
+		if string(doc["template_block_enabled"]) != strconv.FormatBool(enabled) {
+			t.Fatalf("template_block_enabled = %s, want %t", doc["template_block_enabled"], enabled)
+		}
+	}
+	assertPublic(getAdvanced(), false)
 
 	patchBytes, err := json.Marshal(map[string]string{
-		"prompt_filter_advanced_config": `{"guard":{"mode":"enforce"}}`,
+		"prompt_filter_advanced_config": `{"template_block_enabled":true,"enforcement":{"local_block_message":"fixture block"}}`,
 	})
 	if err != nil {
 		t.Fatalf("marshal update: %v", err)
@@ -2019,19 +2042,18 @@ func TestPromptFilterAdvancedSettingsRoundTripPreservesUnknownFields(t *testing.
 	if err := json.Unmarshal(recorder.Body.Bytes(), &updateResponse); err != nil {
 		t.Fatalf("decode PUT response: %v", err)
 	}
-	assertUnknownAdvancedFields(t, updateResponse.PromptFilterAdvancedConfig)
-	assertAdvancedGuardMode(t, updateResponse.PromptFilterAdvancedConfig, "enforce")
-	assertUnknownAdvancedFields(t, getAdvanced())
-	assertAdvancedGuardMode(t, getAdvanced(), "enforce")
+	assertPublic(updateResponse.PromptFilterAdvancedConfig, true)
+	assertPublic(getAdvanced(), true)
 
 	persisted, err := db.GetSystemSettings(context.Background())
 	if err != nil {
 		t.Fatalf("GetSystemSettings: %v", err)
 	}
 	assertUnknownAdvancedFields(t, persisted.PromptFilterAdvancedConfig)
-	assertAdvancedGuardMode(t, persisted.PromptFilterAdvancedConfig, "enforce")
-	if got := store.GetPromptFilterConfig().Advanced.Guard.Mode; got != "enforce" {
-		t.Fatalf("runtime guard.mode = %q, want enforce", got)
+	savedRaw := persisted.PromptFilterAdvancedConfig
+	advanced := store.GetPromptFilterConfig().Advanced
+	if !advanced.TemplateBlockEnabled || advanced.Enforcement.LocalBlockMessage != "fixture block" || !advanced.Enforcement.ConversationLockEnabled {
+		t.Fatal("live patch did not preserve independent conversation controls in runtime")
 	}
 	// An unrelated partial update must not reserialize the typed runtime config
 	// and erase fields unknown to this binary.
@@ -2047,7 +2069,9 @@ func TestPromptFilterAdvancedSettingsRoundTripPreservesUnknownFields(t *testing.
 	if err != nil {
 		t.Fatalf("GetSystemSettings after unrelated update: %v", err)
 	}
-	assertUnknownAdvancedFields(t, persisted.PromptFilterAdvancedConfig)
+	if persisted.SiteName != "Raw Config Test" || persisted.PromptFilterAdvancedConfig != savedRaw {
+		t.Fatal("unrelated save must update the site name and leave the stored document byte-for-byte intact")
+	}
 }
 
 func TestPromptFilterAdvancedSettingsRejectInvalidJSONWithoutReplacingLastValidState(t *testing.T) {
@@ -2057,7 +2081,7 @@ func TestPromptFilterAdvancedSettingsRejectInvalidJSONWithoutReplacingLastValidS
 	tc := cache.NewMemory(4)
 	t.Cleanup(func() { _ = tc.Close() })
 	settings := defaultBootstrapSettings()
-	settings.PromptFilterAdvancedConfig = `{"guard":{"mode":"shadow"},"future_root":{"revision":9}}`
+	settings.PromptFilterAdvancedConfig = `{"template_block_enabled":true,"future_root":{"revision":9}}`
 	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
@@ -2066,8 +2090,10 @@ func TestPromptFilterAdvancedSettingsRejectInvalidJSONWithoutReplacingLastValidS
 	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
 
 	beforeRaw := store.GetPromptFilterAdvancedConfig()
-	beforeMode := store.GetPromptFilterConfig().Advanced.Guard.Mode
-	payload, err := json.Marshal(map[string]string{"prompt_filter_advanced_config": `{"guard":`})
+	if !store.GetPromptFilterConfig().Advanced.TemplateBlockEnabled {
+		t.Fatal("template check not enabled by fixture")
+	}
+	payload, err := json.Marshal(map[string]string{"prompt_filter_advanced_config": `{"template_block_enabled":`})
 	if err != nil {
 		t.Fatalf("marshal invalid update: %v", err)
 	}
@@ -2082,8 +2108,8 @@ func TestPromptFilterAdvancedSettingsRejectInvalidJSONWithoutReplacingLastValidS
 	if got := store.GetPromptFilterAdvancedConfig(); got != beforeRaw {
 		t.Fatalf("runtime raw config changed after invalid JSON\nbefore=%s\nafter=%s", beforeRaw, got)
 	}
-	if got := store.GetPromptFilterConfig().Advanced.Guard.Mode; got != beforeMode {
-		t.Fatalf("runtime guard.mode = %q, want unchanged %q", got, beforeMode)
+	if !store.GetPromptFilterConfig().Advanced.TemplateBlockEnabled {
+		t.Fatal("invalid JSON disabled the active template check")
 	}
 	persisted, err := db.GetSystemSettings(context.Background())
 	if err != nil {
@@ -2100,37 +2126,30 @@ func assertUnknownAdvancedFields(t *testing.T, raw string) {
 	if err := json.Unmarshal([]byte(raw), &root); err != nil {
 		t.Fatalf("decode advanced config: %v raw=%s", err, raw)
 	}
-	if _, ok := root["future_root"]; !ok {
-		t.Fatalf("future_root missing from %s", raw)
+	if string(root["future_root"]) != `{"revision":7}` || string(root["template_block_enabled"]) != "true" {
+		t.Fatalf("root settings not preserved or updated: %s", raw)
 	}
 	var normalization map[string]json.RawMessage
 	if err := json.Unmarshal(root["normalization"], &normalization); err != nil {
 		t.Fatalf("decode normalization: %v", err)
 	}
-	if _, ok := normalization["future_decoder"]; !ok {
-		t.Fatalf("future_decoder missing from %s", root["normalization"])
+	if string(normalization["future_decoder"]) != `"v2"` || string(normalization["enabled"]) != "true" {
+		t.Fatalf("normalization changed: %s", root["normalization"])
 	}
 	var guard map[string]json.RawMessage
 	if err := json.Unmarshal(root["guard"], &guard); err != nil {
 		t.Fatalf("decode guard: %v", err)
 	}
-	if _, ok := guard["future_guard"]; !ok {
-		t.Fatalf("future_guard missing from %s", root["guard"])
+	if string(guard["future_guard"]) != `{"enabled":true}` || string(guard["mode"]) != `"shadow"` {
+		t.Fatalf("retired guard changed: %s", root["guard"])
 	}
-}
-
-func assertAdvancedGuardMode(t *testing.T, raw, want string) {
-	t.Helper()
-	var document struct {
-		Guard struct {
-			Mode string `json:"mode"`
-		} `json:"guard"`
+	var sidecar, enforcement map[string]json.RawMessage
+	if err := json.Unmarshal(root["sidecar"], &sidecar); err != nil || string(sidecar["enabled"]) != "true" || string(sidecar["future_option"]) != "42" {
+		t.Fatalf("stored sidecar changed: %s", root["sidecar"])
 	}
-	if err := json.Unmarshal([]byte(raw), &document); err != nil {
-		t.Fatalf("decode advanced config: %v", err)
-	}
-	if document.Guard.Mode != want {
-		t.Fatalf("guard.mode = %q, want %q raw=%s", document.Guard.Mode, want, raw)
+	if err := json.Unmarshal(root["enforcement"], &enforcement); err != nil || string(enforcement["future_option"]) != "17" ||
+		string(enforcement["conversation_lock_enabled"]) != "true" || string(enforcement["local_block_message"]) != `"fixture block"` {
+		t.Fatalf("enforcement patch lost settings: %s", root["enforcement"])
 	}
 }
 

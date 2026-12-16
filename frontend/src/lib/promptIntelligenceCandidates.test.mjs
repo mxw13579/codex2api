@@ -10,8 +10,6 @@ test('prompt intelligence uses the persistent candidate lifecycle API', () => {
   for (const fragment of [
     '/prompt-filter/intelligence/candidates?',
     '/prompt-filter/intelligence/candidates/${id}/evidence',
-    '/prompt-filter/intelligence/candidates/${id}/draft',
-    '/prompt-filter/intelligence/candidates/${id}/publish',
     '/prompt-filter/intelligence/candidates/${id}/dismiss',
   ]) {
     assert.equal(apiSource.includes(fragment), true, `missing candidate API: ${fragment}`)
@@ -22,39 +20,34 @@ test('prompt intelligence uses the persistent candidate lifecycle API', () => {
 })
 
 test('pending evidence cannot be published and every lifecycle action stays in the review queue', () => {
-  assert.equal(pageSource.includes("candidate.lifecycle_status === 'pending' && candidate.kind === 'pattern'"), true)
+  assert.doesNotMatch(apiSource, /intelligence\/candidates\/\$\{id\}\/(publish|draft)/)
   assert.equal(pageSource.includes("candidate.lifecycle_status === 'pending' ?"), true)
   assert.equal(pageSource.includes('getPromptIntelligenceCandidateEvidence(candidate.id)'), true)
-  assert.equal(pageSource.includes('publishPromptIntelligenceCandidate(candidate.id)'), true)
+  assert.doesNotMatch(pageSource, /publishPromptIntelligenceCandidate/)
   assert.equal(pageSource.includes('dismissPromptIntelligenceCandidate(dismissTarget.id)'), true)
   assert.equal(pageSource.includes('result.staged'), true)
   assert.equal(pageSource.includes("candidate.kind === 'evidence' && (candidate.lifecycle_status === 'pending' || candidate.ai_analyzed)"), true)
-  assert.equal(pageSource.includes('createPromptIntelligenceCandidateDraft(draftTarget.id'), true)
-  assert.equal(pageSource.includes('saveDraft'), true)
+  assert.doesNotMatch(pageSource, /createPromptIntelligenceCandidateDraft|saveDraft/)
 })
 
 test('legacy automatic rule admission is not exposed as a setting', () => {
   assert.equal(pageSource.includes("t('promptFilter.intelligence.autoAdd')"), false)
   assert.equal(pageSource.includes('config.intelligence.auto_add'), false)
   assert.equal(pageSource.includes("setBool('intelligence', 'auto_add'"), false)
-  assert.equal(pageSource.includes("{ path: ['intelligence', 'auto_add'], remove: true }"), true, 'legacy data should be cleaned when advanced settings are next saved')
+  assert.doesNotMatch(pageSource, /auto_add/, 'retired settings must not be overwritten or deleted')
 })
 
-test('CY evidence AI analysis keeps rule publishing and identity updates behind separate controls', () => {
+test('CY evidence AI analysis is suggestion-only and uses the account pool', () => {
   for (const fragment of [
     '/prompt-filter/intelligence/ai-providers',
     '/prompt-filter/intelligence/candidates/${id}/analyze',
-    '/prompt-filter/intelligence/candidates/${candidateId}/identity-updates/${evidenceId}/apply',
-    '/prompt-filter/intelligence/candidates/${candidateId}/identity-updates/${evidenceId}/rollback',
   ]) {
     assert.equal(apiSource.includes(fragment), true, `missing controlled AI API: ${fragment}`)
   }
-  assert.equal(pageSource.includes("useState<PromptIdentityUpdateMode>('suggest')"), true)
-  assert.equal(pageSource.includes("persisted?.identity_update.mode === 'guarded_auto' ? 'guarded_auto' : 'suggest'"), true)
-  assert.equal(pageSource.includes("value: 'guarded_auto'"), true)
-  assert.equal(pageSource.includes('applyPromptIntelligenceIdentityUpdate'), true)
-  assert.equal(pageSource.includes('rollbackPromptIntelligenceIdentityUpdate'), true)
-  assert.equal(pageSource.includes('publishPromptIntelligenceCandidate(candidate.id)'), true, 'rule publication must remain a distinct action')
+  assert.match(pageSource, /identity_update_mode: 'suggest'/)
+  assert.match(pageSource, /provider: 'account_pool'/)
+  assert.doesNotMatch(pageSource, /guarded_auto|aiProviderReview|provider: 'review'/)
+  assert.doesNotMatch(apiSource, /identity-updates|publishPromptIntelligenceCandidate/)
 })
 
 test('persisted AI learning results are restored and visibly marked without rerunning analysis', () => {
@@ -77,7 +70,9 @@ test('applied identity attribution is closed and remains reviewable', () => {
     "candidateLifecycleLabel(candidate)",
     "candidate.kind === 'evidence' && (candidate.lifecycle_status === 'pending' || candidate.ai_analyzed)",
     "aiResult.identity_update.rolled_back",
-    "Boolean(aiResult.identity_update.block_reason)",
+    "aiResult.identity_update.block_reason",
+    "aiResult.identity_update.applied",
+    "Boolean(aiResult?.identity_update.applied)",
     "aiTarget.lifecycle_status !== 'pending'",
   ]) {
     assert.equal(pageSource.includes(fragment), true, `missing closed-loop identity UI: ${fragment}`)

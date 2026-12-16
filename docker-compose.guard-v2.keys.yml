@@ -1,0 +1,15 @@
+# Optional second -f after the standalone or rolling V2 Compose file. Mounting does not
+# authorize egress. Activation with external enabled sends a provider probe!
+# Use an absolute host path outside the repo, regular file mode 0400 or 0600.
+services:
+  guard-sidecar:
+    environment:
+      GUARD_V2_KEYS_FILE: /run/secrets/guard-v2-keys
+      GUARD_V2_EXTERNAL_ENABLED: "${GUARD_V2_EXTERNAL_ENABLED:-false}"
+    volumes:
+      - type: bind
+        source: "${GUARD_V2_KEYS_HOST_FILE:?Set the absolute path to a controlled keys file}"
+        target: /run/secrets/guard-v2-keys
+        read_only: true
+        bind:
+          create_host_path: false

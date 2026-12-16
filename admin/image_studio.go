@@ -326,7 +326,7 @@ func (h *Handler) CreateImageGenerationJob(c *gin.Context) {
 	}
 	paramsJSON, _ := json.Marshal(req)
 	keyID, keyName, keyMasked := imageJobAPIKeyMeta(apiKey)
-	if h.inspectImageStudioPromptFilter(c, proxy.AppendImageStyleToPrompt(req.Prompt, req.Style), req.Model, keyID, keyName, keyMasked) {
+	if h.inspectImageStudioPromptFilter(c, req.Prompt, req.Style, req.Model, keyID, keyName, keyMasked) {
 		return
 	}
 	if h.imageQueue != nil {
@@ -435,7 +435,7 @@ func (h *Handler) CreateImageEditJob(c *gin.Context) {
 	}
 	paramsJSON, _ := json.Marshal(req)
 	keyID, keyName, keyMasked := imageJobAPIKeyMeta(apiKey)
-	if h.inspectImageStudioPromptFilter(c, proxy.AppendImageStyleToPrompt(req.Prompt, req.Style), req.Model, keyID, keyName, keyMasked) {
+	if h.inspectImageStudioPromptFilter(c, req.Prompt, req.Style, req.Model, keyID, keyName, keyMasked) {
 		return
 	}
 	if h.imageQueue != nil {

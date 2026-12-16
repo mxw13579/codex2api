@@ -149,13 +149,13 @@ function BindingFormFields({
           value={form.promptFilterScope}
           onValueChange={(promptFilterScope) => setForm({ ...form, promptFilterScope: promptFilterScope as PromptFilterScope })}
           options={[
-            { value: 'inherit', label: '继承全局：本地检测 + 远程模型复核' },
-            { value: 'local_only', label: '仅本地检测：跳过远程模型复核' },
+            { value: 'inherit', label: '继承全局：按配置执行前置检查和已激活的外审' },
+            { value: 'local_only', label: '仅前置检查：不外审' },
             { value: 'off', label: '完全跳过：不执行 Prompt 检查' },
           ]}
         />
         <span className="block text-xs leading-5 text-muted-foreground">
-          “仅本地检测”仍会执行高危规则、会话关联、审计记录与风险画像；“完全跳过”只保留 API Key 和签名身份校验，适合明确受控的内部调用方。
+          “仅前置检查”按总开关和各层配置执行模板、关键词检查，不进行外审。“完全跳过”不执行 Prompt 检查，不绕过 API Key 和签名身份校验。
         </span>
       </label>
     </div>
@@ -242,7 +242,7 @@ export default function PromptFilterNewAPIBindings() {
     if (createForm.promptFilterScope === 'off') {
       const approved = await confirm({
         title: '确认让该 Key 跳过全部 Prompt 检查？',
-        description: '该 Key 的请求将不执行本地高危规则和远程模型复核。API Key 鉴权及可选的 NewAPI 签名身份校验仍会保留。',
+        description: '该 Key 的请求将跳过模板、关键词及外审。API Key 鉴权及可选的 NewAPI 签名身份校验仍会保留。',
         confirmText: '确认完全跳过',
         tone: 'warning',
       })
@@ -286,7 +286,7 @@ export default function PromptFilterNewAPIBindings() {
     if (editing.prompt_filter_scope !== 'off' && editForm.promptFilterScope === 'off') {
       const approved = await confirm({
         title: '确认让该 Key 跳过全部 Prompt 检查？',
-        description: '保存后，该 Key 将不再执行本地高危规则和远程模型复核。API Key 鉴权及可选的 NewAPI 签名身份校验仍会保留。',
+        description: '保存后，该 Key 将跳过模板、关键词及外审。API Key 鉴权及可选的 NewAPI 签名身份校验仍会保留。',
         confirmText: '确认完全跳过',
         tone: 'warning',
       })
@@ -386,7 +386,7 @@ export default function PromptFilterNewAPIBindings() {
             </div>
             <p className="mt-1 text-sm leading-6 text-muted-foreground">
               将签名身份与实际请求使用的 Codex2API Key 对应起来，并可为指定 Key 缩小 Prompt 检查范围。
-              全局阈值和审核档位仍由 GuardPipeline 管理，调用方不能通过请求头或元数据修改此策略。
+              检查范围只能收窄全局策略，调用方不能通过请求头或元数据修改此策略。
             </p>
           </div>
           <div className="flex gap-2">
@@ -467,7 +467,7 @@ export default function PromptFilterNewAPIBindings() {
                             </Badge>
                             <Badge variant={binding.prompt_filter_scope === 'off' ? 'destructive' : 'outline'}>
                               {binding.prompt_filter_scope === 'local_only'
-                                ? '仅本地检测'
+                                ? '仅前置检查'
                                 : binding.prompt_filter_scope === 'off'
                                   ? '跳过 Prompt 检查'
                                   : '继承全局审核'}
@@ -526,7 +526,7 @@ export default function PromptFilterNewAPIBindings() {
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>编辑审计身份绑定</DialogTitle>
-            <DialogDescription>管理调用方身份及该 Key 的检查范围；全局拦截阈值和审核档位仍由统一 GuardPipeline 管理。</DialogDescription>
+            <DialogDescription>管理调用方身份及该 Key 的检查范围；不会启用外审或改变全局设置。</DialogDescription>
           </DialogHeader>
           <BindingFormFields form={editForm} setForm={setEditForm} apiKeys={apiKeys.filter((key) => key.id === editing?.api_key_id)} editing />
           <DialogFooter>

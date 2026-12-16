@@ -366,18 +366,18 @@
   ],
   "s5_signed_local_block": [
     {
-      "name": "local_block",
+      "name": "keyword_block",
       "blocked": true,
       "status": 400,
       "headers": {
         "X-Codex2API-Policy-Action": "block",
         "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
         "X-Codex2API-Policy-Profile": "balanced",
-        "X-Codex2API-Policy-Reason": "terminal_policy_match",
+        "X-Codex2API-Policy-Reason": "prompt_policy_keyword_block",
         "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
         "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Severity": "critical",
-        "X-Codex2API-Policy-Strike-Eligible": "true",
+        "X-Codex2API-Policy-Severity": "medium",
+        "X-Codex2API-Policy-Strike-Eligible": "false",
         "X-Codex2API-Policy-Violation": "true"
       },
       "body": {
@@ -385,16 +385,16 @@
           "code": "request_policy_violation",
           "details": {
             "action": "block",
-            "decision_id": "dec_1d481c82d1c8c6ebbfaaa23e",
+            "decision_id": "dec_0e19c1b0e9f102938117a4f2",
             "evidence_sha256": "\u003csignature\u003e",
             "profile": "balanced",
-            "reason_code": "terminal_policy_match",
-            "request_id": "golden-s5-blatant",
+            "reason_code": "prompt_policy_keyword_block",
+            "request_id": "golden-s5-keyword",
             "response_signature": "\u003csignature\u003e",
-            "rule_version": "1bde694e51fecb12",
-            "severity": "critical",
+            "rule_version": "3b4c6ecfe57ce36a",
+            "severity": "medium",
             "signature_version": "v1",
-            "strike_eligible": true
+            "strike_eligible": false
           },
           "message": "Request contains content blocked by prompt filter",
           "type": "invalid_request_error"
@@ -402,50 +402,8 @@
       }
     },
     {
-      "name": "evasive_same_session",
-      "blocked": true,
-      "status": 400,
-      "headers": {
-        "Retry-After": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Action": "block",
-        "X-Codex2API-Policy-Decision-ID": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Profile": "balanced",
-        "X-Codex2API-Policy-Reason": "conversation_cyber_locked",
-        "X-Codex2API-Policy-Request-ID": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Response-Signature": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Scope": "conversation",
-        "X-Codex2API-Policy-Severity": "critical",
-        "X-Codex2API-Policy-Strike-Eligible": "false",
-        "X-Codex2API-Policy-Violation": "true"
-      },
-      "body": {
-        "error": {
-          "code": "conversation_cyber_locked",
-          "details": {
-            "action": "block",
-            "audit_reference": "\u003cid\u003e",
-            "decision_id": "local-block:\u003cuuid\u003e",
-            "evidence_sha256": "\u003csignature\u003e",
-            "expires_at": "\u003ctime\u003e",
-            "locked_at": "\u003ctime\u003e",
-            "manual_unlock_path": "/admin/prompt-filter/profiles",
-            "profile": "balanced",
-            "reason_code": "conversation_cyber_locked",
-            "request_id": "golden-s5-evasive",
-            "response_signature": "\u003csignature\u003e",
-            "restriction_scope": "conversation",
-            "retry_after_seconds": "\u003cpositive\u003e",
-            "rule_version": "1bde694e51fecb12",
-            "severity": "critical",
-            "signature_version": "v1",
-            "strike_eligible": false,
-            "trigger_reason_code": "conversation_cyber_locked"
-          },
-          "message": "当前对话因本地高风险规则已锁定，剩余约 \u003cremaining\u003e；后续请求不会转发或重复累计处罚。触发原因：conversation_cyber_locked；审计编号：\u003cuuid\u003e；管理员可在「Prompt 检查 → 风险画像 → 会话详情」审核并手动解锁。错误码：conversation_cyber_locked。",
-          "type": "invalid_request_error"
-        }
-      }
+      "name": "clean_same_session",
+      "blocked": false
     },
     {
       "name": "clean_other_session",
@@ -454,7 +412,7 @@
   ],
   "s6_codex_session_local_block": [
     {
-      "name": "local_block",
+      "name": "keyword_block",
       "blocked": true,
       "status": 400,
       "body": {
@@ -466,31 +424,8 @@
       }
     },
     {
-      "name": "evasive_same_session",
-      "blocked": true,
-      "status": 400,
-      "headers": {
-        "Retry-After": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Expires-At": "\u003cpresent\u003e",
-        "X-Codex2API-Policy-Restriction-Scope": "conversation"
-      },
-      "body": {
-        "error": {
-          "code": "conversation_cyber_locked",
-          "details": {
-            "audit_reference": "\u003cid\u003e",
-            "decision_id": "local-block:\u003cuuid\u003e",
-            "expires_at": "\u003ctime\u003e",
-            "locked_at": "\u003ctime\u003e",
-            "reason_code": "conversation_cyber_locked",
-            "restriction_scope": "conversation",
-            "retry_after_seconds": "\u003cpositive\u003e",
-            "trigger_reason_code": "conversation_cyber_locked"
-          },
-          "message": "当前对话因多次触发上游安全策略已暂停，约 \u003cremaining\u003e 后恢复；请稍后重试或新建对话。错误码：conversation_cyber_locked。",
-          "type": "invalid_request_error"
-        }
-      }
+      "name": "clean_same_session",
+      "blocked": false
     },
     {
       "name": "clean_other_session",

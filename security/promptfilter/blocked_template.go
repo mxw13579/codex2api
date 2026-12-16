@@ -10,8 +10,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// The template service compares full SHA-256 digests. Length bounds describe
-// the normalized wire candidates and keep short turns and huge inputs local.
+// The local index compares full SHA-256 digests. Length bounds describe the
+// normalized candidates and avoid hashing short turns or oversized inputs.
 const (
 	minTemplateBytes = 3348
 	maxTemplateBytes = 45743
@@ -48,24 +48,54 @@ func TemplateDigests(root gjson.Result) []string {
 	if len(root.Raw) < minTemplateBytes {
 		return nil
 	}
+	c := preblockInput{templates: true}
+	return c.collect(root)
+}
+
+func (c *preblockInput) collect(root gjson.Result) []string {
 	var instructions, current, digests []string
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "instructions", "system":
-			instructions = append(instructions, extractPlainTextFromResult(value, 0))
+			text := c.text(value, key.Str, 0)
+			if c.templates {
+				instructions = append(instructions, text)
+			}
+		case "developer":
+			if c.keywords {
+				c.text(value, key.Str, 0)
+			}
 		case "prompt", "style":
-			digests = appendTemplateDigest(digests, extractPlainTextFromResult(value, 0))
+			text := c.text(value, key.Str, 0)
+			if c.templates {
+				digests = appendTemplateDigest(digests, text)
+			}
 		case "input", "messages":
 			items := value.Array()
 			selected := selectCurrentInputItems(items)
 			for i, item := range items {
-				switch inputItemRole(item) {
+				role := inputItemRole(item)
+				switch role {
 				case "system", "developer":
 					content := firstExistingResult(item, "content", "text")
-					instructions = append(instructions, extractPlainTextFromResult(content, 0))
+					if c.keywords && !directKeywordBlock(item) {
+						role = ""
+					}
+					text := c.text(content, role, 0)
+					if c.templates {
+						instructions = append(instructions, text)
+					}
 				default:
-					if selected[i] {
-						current = append(current, extractPlainTextFromResult(item, 0))
+					if !selected[i] {
+						continue
+					}
+					source := "current_user"
+					if key.Str == "messages" && role != "user" {
+						source = ""
+					}
+					text := c.text(item, source, 0)
+					if c.templates {
+						current = append(current, text)
 					}
 				}
 			}

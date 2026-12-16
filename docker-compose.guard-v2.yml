@@ -1,0 +1,60 @@
+# Standalone candidate, NOT an overlay for an existing gateway or rolling slot.
+# Use a clean environment and --env-file /dev/null -f docker-compose.guard-v2.yml.
+# Keep all credentials outside the build contexts. Never print rendered config.
+name: codex2api-guard-v2
+
+services:
+  codex2api:
+    image: codex2api-guard-v2-gateway:${BUILD_VERSION:-dev}
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILD_VERSION: "${BUILD_VERSION:-dev}"
+    ports:
+      - "127.0.0.1:${GUARD_V2_GATEWAY_PORT:-18080}:8080"
+    environment:
+      CODEX_PORT: "8080"
+      DATABASE_DRIVER: sqlite
+      DATABASE_PATH: /data/codex2api.db
+      CACHE_DRIVER: memory
+      ADMIN_SECRET: "${GUARD_V2_ADMIN_SECRET:?Set a dedicated candidate admin secret}"
+      # Enables external review controls only. Template checks and V2 share the loopback URL.
+      PROMPT_GUARD_V2_ENABLED: "true"
+      PROMPT_GUARD_V2_SIDECAR_URL: http://127.0.0.1:18081
+      PROMPT_FILTER_SIDECAR_API_KEY: "${PROMPT_FILTER_SIDECAR_API_KEY:?Set an internal gateway-to-sidecar token}"
+    volumes:
+      - gateway-data:/data
+      - gateway-logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 60s
+    stop_grace_period: 120s
+    restart: unless-stopped
+
+  guard-sidecar:
+    image: codex2api-guard-v2-sidecar:${BUILD_VERSION:-dev}
+    pull_policy: never
+    build:
+      context: ./sidecar/guard-sidecar
+      dockerfile: Dockerfile
+    # Recreate both services together when replacing the gateway namespace.
+    network_mode: service:codex2api
+    environment:
+      GUARD_RUNTIME_MODE: v2
+      GUARD_TEMPLATE_ONLY: "false"
+      PROMPT_FILTER_SIDECAR_API_KEY: "${PROMPT_FILTER_SIDECAR_API_KEY:?Set an internal gateway-to-sidecar token}"
+      GUARD_V2_PROFILE_DB: /var/lib/guard-v2/profile.sqlite3
+      GUARD_V2_EXTERNAL_ENABLED: "false"
+    volumes:
+      - guard-v2-data:/var/lib/guard-v2
+    restart: unless-stopped
+
+volumes:
+  gateway-data:
+  gateway-logs:
+  guard-v2-data:

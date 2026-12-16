@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, Literal, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.blocked_templates import TEMPLATE_GROUPS, match_template
+from app.capabilities import Capabilities, RulesResult
 from app.config import Settings, load_settings
-from app.l0_scanner import scan_l0, window_for_qwen
-from app.policy import compute_policy_digest, parse_runtime_policy
-from app.template_cache import TemplateLRUCache, build_cache_key, build_effective_text
+from app.l0_scanner import scan_l0
+
+if TYPE_CHECKING:
+    from app.moderation import ModerationProvider
+    from app.moderation.bindings import V2SendBindings
+    from app.moderation.openai_http import OpenAIHTTPPool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,16 +80,12 @@ class GuardStructure(BaseModel):
     has_assistant_prefill: bool = False
 
 
-class GuardCheckRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+class RulesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
-    direction: Optional[str] = "input"
-    text: Optional[str] = ""
-    system_text: Optional[str] = ""
-    local_score: Optional[int] = 0
-    matched_rules: Optional[list[Any]] = Field(default_factory=list)
-    structure: Optional[GuardStructure] = None
-    policy: Optional[dict[str, Any]] = None
+    text: str
+    system_text: str = ""
+    structure: GuardStructure = Field(default_factory=GuardStructure)
 
 
 class TemplateCheckRequest(BaseModel):
@@ -95,18 +97,6 @@ class TemplateCheckRequest(BaseModel):
 class TemplateCheckResponse(BaseModel):
     action: Literal["allow", "block"]
     tier: Literal["TEMPLATE"] = "TEMPLATE"
-
-
-class GuardCheckResponse(BaseModel):
-    action: str
-    raw_action: str = "allow"
-    score: int
-    confidence: float
-    categories: list[str]
-    reason: str
-    tier: str = "L0"
-    latency_ms: float = 0.0
-    tier_latencies_ms: dict[str, float] = Field(default_factory=dict)
 
 
 def _calc_avg_p95(samples: list[float]) -> tuple[float, float]:
@@ -336,21 +326,31 @@ class SidecarMetrics:
 
 
 class SidecarState:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, v2_bindings: V2SendBindings | None = None) -> None:
         self.settings = settings
-        self.cache = TemplateLRUCache(
-            max_entries=settings.lru_max_entries,
-            ttl_seconds=settings.lru_ttl_seconds,
-        )
-        self.template_only = os.getenv("GUARD_TEMPLATE_ONLY", "").strip().lower() == "true"
+        self.mode = settings.runtime_mode
+        if self.mode not in ("template_only", "rules_only", "v2"):
+            raise ValueError("invalid GUARD_RUNTIME_MODE")
+        if self.mode != "v2" and os.getenv("GUARD_TEMPLATE_ONLY", "").strip().lower() == "true":
+            self.mode = "template_only"
+        self.v2_provider: ModerationProvider | None = None
+        self.v2_http_pool: OpenAIHTTPPool | None = None
+        self.v2_active_revision = 0
+        self.v2_activation_lock = asyncio.Lock()
+        if self.mode == "v2":
+            from app.v2_profile import ProfileStorageError, V2ProfileStore
+            from app.v2_status import V2Status
+
+            senders = () if v2_bindings is None else v2_bindings.senders()
+            self.v2_has_bindings = bool(senders)
+            try:
+                self.v2_profiles = V2ProfileStore(senders, database_path=settings.v2_profile_db)
+            except ProfileStorageError:
+                # Keep independent checks available, never replace a failed DB with memory.
+                self.v2_profiles = None
+            self.v2_status = V2Status()
         self.l1a = None
         self.l1b = None
-        if not self.template_only:
-            from app.l1a_bge import L1ABgeClassifier
-            from app.l1b_qwen_guard import L1BQwenGuard
-
-            self.l1a = L1ABgeClassifier(settings)
-            self.l1b = L1BQwenGuard(settings)
         self.metrics = SidecarMetrics()
         self.models_loaded: bool = False
 
@@ -365,6 +365,11 @@ def _require_state() -> SidecarState:
 
 
 def _verify_bearer_auth(settings: Settings, authorization: Optional[str]) -> None:
+    if settings.runtime_mode == "v2":
+        if not settings.api_key.strip() or not settings.api_key.isascii():
+            raise HTTPException(status_code=503, detail="internal authentication unavailable")
+        if authorization and not authorization.isascii():
+            raise HTTPException(status_code=401, detail="invalid authorization header")
     if not settings.api_key:
         return
     if not authorization or not authorization.startswith("Bearer "):
@@ -397,81 +402,50 @@ async def _stats_logger_loop(state: SidecarState, stop_event: asyncio.Event) -> 
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
             break
         except asyncio.TimeoutError:
-            snap = state.metrics.snapshot(
-                in_flight_l1b=state.l1b.in_flight if state.l1b is not None else 0,
-                cache_size=state.cache.size(),
-                cache_max_entries=state.settings.lru_max_entries,
-                l1b_workers=state.settings.l1b_workers,
-                l1b_omp_threads=state.settings.l1b_omp_threads,
-            )
+            snap = state.metrics.snapshot(in_flight_l1b=0, cache_size=0, cache_max_entries=0)
             res = snap["resources"]
-            l1a_t = snap["tiers"]["l1a"]
             logger.info(
-                "[GuardSidecar-Stats] total=%d cache_hits=%d l0_blk=%d l0_ok=%d "
-                "l1a_blk=%d l1a_warn=%d l1a_fast=%d l1b_calls=%d l1b_blk=%d l1b_warn=%d "
-                "q_budget=%d in_flight=%d avg_ms=%.2f p95_ms=%.2f cpu=%.1f%% rss=%.1fMB cache=%d",
-                snap["total_requests"],
-                snap["cache_hits"],
-                snap["l0_blocks"],
-                snap["l0_allows"],
-                snap["l1a_blocks"],
-                snap["l1a_warns"],
-                l1a_t["fast_path_allows"],
-                snap["l1b_calls"],
-                snap["l1b_blocks"],
-                snap["l1b_warns"],
-                snap["queue_budget_exceeded"],
-                snap["in_flight_l1b"],
-                snap["avg_latency_ms"],
-                snap["p95_latency_ms"],
-                res["cpu_percent"],
-                res["rss_mb"],
-                snap["cache_size"],
+                "[GuardSidecar-Stats] templates=%d template_blocks=%d cpu=%.1f%% rss=%.1fMB",
+                snap["template_checks"], snap["template_blocks"], res["cpu_percent"], res["rss_mb"],
             )
-
-
-def _load_and_warmup_sync(state: SidecarState) -> None:
-    t0 = time.monotonic()
-    rss_before, _, _ = _read_proc_status_metrics()
-
-    logger.info("Loading L1-A BGE ONNX INT8 model from %s", state.settings.bge_model_dir)
-    state.l1a.load()
-    state.l1a.warmup()
-    t1 = time.monotonic()
-    rss_after_l1a, _, _ = _read_proc_status_metrics()
-    logger.info("L1-A ready in %.2fs (rss=%.1fMB)", t1 - t0, rss_after_l1a)
-
-    logger.info("Loading L1-B Qwen3Guard-Stream-0.6B from %s", state.settings.qwen_model_dir)
-    state.l1b.load()
-    logger.info("Running L1-B warmup forward passes at [256, 512, 768] tokens")
-    state.l1b.warmup(lengths=(256, 512, 768))
-    t2 = time.monotonic()
-    rss_after_l1b, _, _ = _read_proc_status_metrics()
-
-    l1a_delta = max(0.0, rss_after_l1a - rss_before)
-    l1b_delta = max(0.0, rss_after_l1b - rss_after_l1a)
-    state.metrics.set_model_memory_breakdown(rss_before, l1a_delta, l1b_delta)
-    logger.info(
-        "L1-B ready in %.2fs (total startup %.2fs, rss_base=%.1fMB l1a=+%.1fMB l1b=+%.1fMB total=%.1fMB)",
-        t2 - t1,
-        t2 - t0,
-        rss_before,
-        l1a_delta,
-        l1b_delta,
-        rss_after_l1b,
-    )
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _state
     settings = load_settings()
-    state = SidecarState(settings)
-    _state = state
+    is_v2 = settings.runtime_mode == "v2"
+    pool = None
+    try:
+        if is_v2 and settings.v2_external_enabled and settings.v2_keys_file:
+            try:
+                from app.moderation.openai_http import OpenAIHTTPPool
 
-    if not state.template_only:
-        await asyncio.to_thread(_load_and_warmup_sync, state)
-        state.models_loaded = True
+                pool = OpenAIHTTPPool.from_file(settings.v2_keys_file)
+            except Exception:
+                logger.warning("V2 external moderation pool unavailable")
+        kwargs = {} if pool is None else {"v2_bindings": pool.bindings}
+        if is_v2 and settings.v2_profile_db:
+            state = await asyncio.to_thread(SidecarState, settings, **kwargs)
+        else:
+            state = SidecarState(settings, **kwargs)
+        state.v2_http_pool = pool
+        try:
+            async with _running_state(state):
+                yield
+        finally:
+            state.v2_http_pool = None
+    finally:
+        if pool is not None:
+            try:
+                await pool.aclose()
+            except Exception:
+                logger.warning("V2 external moderation pool shutdown failed")
+
+
+@asynccontextmanager
+async def _running_state(state: SidecarState):
+    global _state
+    _state = state
 
     stop_event = asyncio.Event()
     stats_task = asyncio.create_task(_stats_logger_loop(state, stop_event))
@@ -487,18 +461,21 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         _state = None
-        if state.l1b is not None:
-            state.l1b.shutdown()
-        state.models_loaded = False
 
 
 app = FastAPI(title="codex2api-guard-sidecar", version="1.2.1", lifespan=lifespan)
 
 
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default 422 includes rejected input, even before route dispatch.
+    return JSONResponse(status_code=422, content={"detail": "invalid guard request"})
+
+
 @app.get("/health")
 async def health() -> JSONResponse:
     models_loaded = _state is not None and _state.models_loaded
-    ready = models_loaded or (_state is not None and _state.template_only)
+    ready = _state is not None
     return JSONResponse(
         status_code=200 if ready else 503,
         content={
@@ -510,25 +487,18 @@ async def health() -> JSONResponse:
     )
 
 
-@app.get("/metrics")
-async def metrics() -> dict[str, Any]:
-    if _state is None:
-        return SidecarMetrics().snapshot(in_flight_l1b=0, cache_size=0)
-    return _state.metrics.snapshot(
-        in_flight_l1b=_state.l1b.in_flight if _state.l1b is not None else 0,
-        cache_size=_state.cache.size(),
-        cache_max_entries=_state.settings.lru_max_entries,
-        l1b_workers=_state.settings.l1b_workers,
-        l1b_omp_threads=_state.settings.l1b_omp_threads,
-    )
-
-
-@app.post("/v1/guard/cache/clear")
-async def clear_cache(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+@app.get("/v1/guard/capabilities")
+async def capabilities(authorization: Optional[str] = Header(default=None)) -> Capabilities:
     state = _require_state()
     _verify_bearer_auth(state.settings, authorization)
-    cleared = state.cache.clear()
-    return {"ok": True, "cleared_entries": cleared}
+    return Capabilities.for_runtime(state.mode, provider_ready=state.v2_provider is not None)
+
+
+@app.get("/metrics")
+async def metrics() -> dict[str, Any]:
+    counters = _state.metrics if _state is not None else SidecarMetrics()
+    return counters.snapshot(in_flight_l1b=0, cache_size=0, cache_max_entries=0,
+                             l1b_workers=0, l1b_omp_threads=0)
 
 
 @app.post(
@@ -557,194 +527,293 @@ async def template_check(
     return TemplateCheckResponse(action="block" if blocked else "allow")
 
 
-@app.post("/v1/guard/check", response_model=GuardCheckResponse)
-async def guard_check(
-    req: GuardCheckRequest,
-    authorization: Optional[str] = Header(default=None),
-) -> GuardCheckResponse:
+def _rules_request_schema() -> dict[str, Any]:
+    # This manually validated body is embedded in OpenAPI, not a schema root.
+    schema = RulesRequest.model_json_schema()
+    schema["properties"]["structure"] = schema.pop("$defs")["GuardStructure"]
+    return schema
+
+
+@app.post("/v1/guard/rules/check", openapi_extra={
+    "requestBody": {"required": True, "content": {"application/json": {"schema": _rules_request_schema()}}},
+})
+async def rules_check(request: Request, authorization: Optional[str] = Header(default=None)) -> RulesResult:
     state = _require_state()
     _verify_bearer_auth(state.settings, authorization)
-    if state.template_only:
-        raise HTTPException(status_code=503, detail="models disabled in template-only mode")
-    if not state.models_loaded:
-        raise HTTPException(status_code=503, detail="models still loading")
+    if state.mode != "rules_only":
+        raise HTTPException(status_code=503, detail="standalone rules disabled")
+    try:
+        req = RulesRequest.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="invalid rules request") from None
 
-    t_start = time.monotonic()
-    state.metrics.inc("total_requests")
+    settings = state.settings
+    total_chars = len(req.text) + len(req.system_text) + int(bool(req.text and req.system_text))
+    if len(req.system_text) > settings.max_system_chars or total_chars > settings.max_text_chars:
+        raise HTTPException(status_code=413, detail="rules input too long")
+    from app.template_cache import build_effective_text
 
-    runtime_policy = parse_runtime_policy(req.policy)
-    policy_digest = compute_policy_digest(runtime_policy)
+    text = build_effective_text(req.text, req.system_text, settings.max_system_chars, settings.max_text_chars)
+    start = time.monotonic()
+    result = await asyncio.to_thread(scan_l0, text, req.system_text, req.structure.model_dump())
+    state.metrics.record_tier_latency("l0", (time.monotonic() - start) * 1000)
+    verdict = result.verdict
+    if verdict is None or verdict.action == "allow":
+        return RulesResult(rule_signal="none", categories=[])
+    response = RulesResult(rule_signal=verdict.action, categories=verdict.categories)
+    state.metrics.inc(f"l0_{verdict.action}s")
+    state.metrics.record_category_verdict(verdict.action, verdict.categories)
+    return response
 
-    struct_dict = req.structure.model_dump() if req.structure is not None else {}
-    has_coding_tools = bool(struct_dict.get("has_coding_tools", False))
-    has_image = bool(struct_dict.get("has_image", False))
-    current_has_image = bool(struct_dict.get("current_has_image", False))
-    has_assistant_prefill = bool(struct_dict.get("has_assistant_prefill", False))
 
-    req_text = req.text or ""
-    req_system_text = req.system_text or ""
-    effective_text = build_effective_text(
-        text=req_text,
-        system_text=req_system_text,
-        max_system_chars=state.settings.max_system_chars,
-        max_total_chars=state.settings.max_text_chars,
-    )
+_V2_MAX_BODY = 8 * 1024 * 1024
 
-    # Layer -1: In-process dual-mode LRU cache (keyed by policy_digest)
-    cache_key = build_cache_key(effective_text, struct_dict, policy_digest=policy_digest)
-    cached = state.cache.get(cache_key)
-    if cached is not None:
-        state.metrics.inc("cache_hits")
-        total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-        state.metrics.record_latency(total_ms)
-        out = dict(cached)
-        out["latency_ms"] = total_ms
-        out.setdefault("tier", "CACHE")
-        out.setdefault("raw_action", out.get("action", "allow"))
-        out.setdefault("tier_latencies_ms", {})
-        return GuardCheckResponse(**out)
 
-    tier_latencies: dict[str, float] = {}
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key")
+        obj[key] = value
+    return obj
 
-    # Tier L0: Linear fast-gate scanner
-    t_l0 = time.monotonic()
-    l0_res = scan_l0(effective_text, req_system_text, struct_dict, policy=runtime_policy)
-    l0_ms = round((time.monotonic() - t_l0) * 1000.0, 2)
-    tier_latencies["l0"] = l0_ms
-    state.metrics.record_tier_latency("l0", l0_ms)
 
-    if l0_res.verdict is not None:
-        verdict_dict = l0_res.verdict.to_dict()
-        act = verdict_dict["action"]
-        if act == "block":
-            state.metrics.inc("l0_blocks")
-        elif act == "warn":
-            state.metrics.inc("l0_warns")
-        elif act == "shadow":
-            state.metrics.inc("l0_shadows")
+def _authenticated_v2(request: Request) -> SidecarState:
+    state = _require_state()
+    if state.mode != "v2":
+        raise HTTPException(status_code=503, detail="v2 check unavailable")
+    headers = request.headers.getlist("authorization")
+    _verify_bearer_auth(state.settings, headers[0] if len(headers) == 1 else None)
+    return state
+
+
+@app.get("/v1/guard/v2/status")
+async def v2_status(request: Request) -> JSONResponse:
+    state = _authenticated_v2(request)
+    try:
+        return JSONResponse(state.v2_status.snapshot(state.v2_provider), headers={"Cache-Control": "no-store"})
+    except Exception:
+        raise HTTPException(status_code=503, detail="v2 status unavailable") from None
+
+
+_PROFILE_MAX_BODY = 8 * 1024
+_PROFILE_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _profile_error(status: int) -> JSONResponse:
+    detail = {
+        400: "invalid v2 profile request",
+        401: "unauthorized",
+        409: "v2 profile revision conflict",
+        503: "v2 profile unavailable",
+    }[status]
+    return JSONResponse({"detail": detail}, status_code=status, headers=_PROFILE_HEADERS)
+
+
+async def _profile_body(request: Request) -> dict[str, Any] | None:
+    limit = _PROFILE_MAX_BODY if request.method in ("PUT", "POST") else 0
+    if request.scope.get("query_string") or "content-encoding" in request.headers:
+        raise ValueError
+    if limit:
+        types = request.headers.getlist("content-type")
+        if len(types) != 1:
+            raise ValueError
+        parts = [part.strip().lower() for part in types[0].split(";")]
+        if parts[0] != "application/json" or parts[1:] not in ([], ["charset=utf-8"], ['charset="utf-8"']):
+            raise ValueError
+    lengths = request.headers.getlist("content-length")
+    if lengths and (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()
+                    or int(lengths[0]) > limit):
+        raise ValueError
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise ValueError
+        body.extend(chunk)
+    if lengths and len(body) != int(lengths[0]):
+        raise ValueError
+    if not limit:
+        return None
+    payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+    if not isinstance(payload, dict):
+        raise ValueError
+    return payload
+
+
+@app.get("/v1/guard/v2/profile")
+@app.put("/v1/guard/v2/profile")
+async def v2_profile(request: Request) -> JSONResponse:
+    try:
+        state = _authenticated_v2(request)
+    except HTTPException as exc:
+        return _profile_error(401 if exc.status_code == 401 else 503)
+    if state.v2_profiles is None:
+        return _profile_error(503)
+
+    from app.v2_profile import ProfileStorageError
+
+    try:
+        try:
+            payload = await _profile_body(request)
+        except (ValueError, RecursionError):
+            return _profile_error(400)
+        if payload is None:
+            result = await asyncio.to_thread(state.v2_profiles.snapshot)
         else:
-            state.metrics.inc("l0_allows")
-        state.metrics.record_category_verdict(act, verdict_dict.get("categories", []))
-        total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-        verdict_dict["tier"] = "L0"
-        verdict_dict["latency_ms"] = total_ms
-        verdict_dict["tier_latencies_ms"] = dict(tier_latencies)
-        state.cache.set(cache_key, verdict_dict)
-        state.metrics.record_latency(total_ms)
-        return GuardCheckResponse(**verdict_dict)
+            # The store validates the complete draft; saving never activates it.
+            try:
+                result = await asyncio.to_thread(state.v2_profiles.save, payload)
+            except ValueError:
+                return _profile_error(400)
+            except RuntimeError:
+                return _profile_error(409)
+        return JSONResponse(result, headers=_PROFILE_HEADERS)
+    except ProfileStorageError:
+        return _profile_error(503)
+    except Exception:
+        return _profile_error(503)
 
-    # Tier L1-A: BGE ONNX INT8 prototype similarity classifier
-    t_l1a = time.monotonic()
-    l1a_decision = await asyncio.to_thread(
-        state.l1a.classify,
-        effective_text,
-        has_coding_tools,
-        current_has_image,
-        l0_res.has_code_artifacts,
-        l0_res.has_structured_output_hint,
-        runtime_policy,
-    )
-    l1a_ms = round((time.monotonic() - t_l1a) * 1000.0, 2)
-    tier_latencies["l1a"] = l1a_ms
-    state.metrics.record_tier_latency("l1a", l1a_ms)
 
-    if l1a_decision.action == "block":
-        verdict_dict = l1a_decision.to_verdict_dict()
-        state.metrics.inc("l1a_blocks")
-        state.metrics.record_category_verdict("block", verdict_dict.get("categories", []))
-        total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-        verdict_dict["tier"] = "L1-A"
-        verdict_dict["latency_ms"] = total_ms
-        verdict_dict["tier_latencies_ms"] = dict(tier_latencies)
-        state.cache.set(cache_key, verdict_dict)
-        state.metrics.record_latency(total_ms)
-        return GuardCheckResponse(**verdict_dict)
+class _SlotVersion(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    generation: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int = Field(ge=0, le=2147483647)
 
-    if l1a_decision.action == "warn":
-        state.metrics.inc("l1a_warns")
-    elif l1a_decision.action == "shadow":
-        state.metrics.inc("l1a_shadows")
 
-    # Smart L1-B Routing / Fast-Path Short-Circuit
-    routing = runtime_policy.routing
-    skip_l1b = False
-    skip_reason = ""
-    if routing.l1b_mode == "disabled":
-        skip_l1b = True
-        skip_reason = "L1-A allow (L1-B disabled)"
-    elif has_coding_tools and not current_has_image and not has_assistant_prefill and not l1a_decision.l1a_warn:
-        if routing.coding_fast_path_mode == "skip_l1b":
-            skip_l1b = True
-            skip_reason = "L1-A coding lane fast-path allow (skip_l1b)"
-        elif routing.coding_fast_path_mode == "smart" and not l0_res.has_risk_anchor:
-            sample_bucket = int(cache_key[:4], 16) % 100
-            if sample_bucket >= routing.coding_sample_percent:
-                skip_l1b = True
-                skip_reason = "L1-A smart coding fast-path allow"
+class _SlotUpdate(_SlotVersion):
+    slot: int = Field(ge=1, le=64)
+    enabled: bool
 
-    if skip_l1b:
-        verdict_dict = l1a_decision.to_verdict_dict()
-        if verdict_dict["action"] == "allow":
-            verdict_dict["reason"] = skip_reason
-            state.metrics.inc("l1a_fast_path_allows")
+
+_SlotCounter = Annotated[int, Field(ge=0, le=2**53 - 1)]
+
+
+class _SlotStats(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    slot: int
+    enabled: bool
+    calls: _SlotCounter
+    in_flight: _SlotCounter
+    http_ok: _SlotCounter
+    failed: _SlotCounter
+    cancelled: _SlotCounter
+
+
+class _SlotSnapshot(_SlotVersion):
+    slots: list[_SlotStats] = Field(min_length=1, max_length=64)
+
+
+def _slots_error(status: int) -> JSONResponse:
+    detail = {400: "invalid v2 slots request", 401: "unauthorized",
+              409: "v2 slots conflict", 503: "v2 slots unavailable"}[status]
+    return JSONResponse({"detail": detail}, status_code=status, headers=_PROFILE_HEADERS)
+
+
+@app.get("/v1/guard/v2/slots")
+@app.post("/v1/guard/v2/slots")
+async def v2_slots(request: Request) -> JSONResponse:
+    try:
+        state = _authenticated_v2(request)
+    except HTTPException as exc:
+        return _slots_error(401 if exc.status_code == 401 else 503)
+    if (not request.client or request.client.host not in ("127.0.0.1", "::1")
+            or not hmac.compare_digest(request.headers["authorization"], "Bearer " + state.settings.api_key)):
+        return _slots_error(401)
+    try:
+        payload = await _profile_body(request)
+        if payload is not None:
+            _SlotUpdate.model_validate(payload)
+    except (ValueError, RecursionError):
+        return _slots_error(400)
+    except Exception:
+        return _slots_error(503)
+
+    pool = state.v2_http_pool
+    if pool is None:
+        return _slots_error(503)
+    try:
+        if payload is None:
+            result = pool.slot_snapshot()
         else:
-            state.metrics.record_category_verdict(verdict_dict["action"], verdict_dict.get("categories", []))
-        total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-        verdict_dict["tier"] = "L1-A"
-        verdict_dict["latency_ms"] = total_ms
-        verdict_dict["tier_latencies_ms"] = dict(tier_latencies)
-        state.cache.set(cache_key, verdict_dict)
-        state.metrics.record_latency(total_ms)
-        return GuardCheckResponse(**verdict_dict)
+            async with state.v2_activation_lock:
+                try:
+                    result = pool.set_slot(payload)
+                except ValueError:
+                    return _slots_error(400)
+                except RuntimeError:
+                    return _slots_error(409)
+        snapshot = _SlotSnapshot.model_validate(result)
+        for index, row in enumerate(snapshot.slots, 1):
+            if row.slot != index or row.calls != row.in_flight + row.http_ok + row.failed + row.cancelled:
+                return _slots_error(503)
+        return JSONResponse(snapshot.model_dump(), headers=_PROFILE_HEADERS)
+    except Exception:
+        return _slots_error(503)
 
-    # Tier L1-B: UTF-8-safe 3-segment windowing + Qwen3Guard-Stream-0.6B
-    windowed_ids = await asyncio.to_thread(
-        window_for_qwen,
-        effective_text,
-        state.l1b.encode_text,
-        state.settings.qwen_max_tokens,
-    )
-    l1b_exec = await state.l1b.evaluate_async(
-        windowed_ids=windowed_ids,
-        has_coding_tools=has_coding_tools,
-        has_image=has_image,
-        current_has_image=current_has_image,
-        has_assistant_prefill=has_assistant_prefill,
-        l1a_decision=l1a_decision,
-        policy=runtime_policy,
-    )
 
-    verdict_dict = dict(l1b_exec.verdict)
-    verdict_dict.setdefault("raw_action", verdict_dict.get("action", "allow"))
-    if l1b_exec.budget_exceeded:
-        state.metrics.inc("queue_budget_exceeded")
-        verdict_dict["tier"] = "QUEUE_BUDGET"
-        state.metrics.record_category_verdict(verdict_dict["action"], verdict_dict.get("categories", []))
-        # Never cache transient queue-budget-exceeded verdicts in Layer -1 LRU
-    else:
-        tier_latencies["l1b"] = round(l1b_exec.infer_ms, 2)
-        state.metrics.record_tier_latency("l1b", l1b_exec.infer_ms, queue_ms=l1b_exec.queue_wait_ms)
-        state.metrics.inc("l1b_calls")
-        act = verdict_dict["action"]
-        if act == "block":
-            state.metrics.inc("l1b_blocks")
-        elif act == "warn":
-            state.metrics.inc("l1b_warns")
-        elif act == "shadow":
-            state.metrics.inc("l1b_shadows")
-        else:
-            state.metrics.inc("l1b_allows")
-        state.metrics.record_category_verdict(act, verdict_dict.get("categories", []))
-        verdict_dict["tier"] = "L1-B" if (not l1a_decision.l1a_warn or act == "block" or "L1-B" in verdict_dict.get("reason", "")) else "L1-A"
-        total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-        verdict_dict["latency_ms"] = total_ms
-        verdict_dict["tier_latencies_ms"] = dict(tier_latencies)
-        state.cache.set(cache_key, verdict_dict)
-        state.metrics.record_latency(total_ms)
-        return GuardCheckResponse(**verdict_dict)
+@app.post("/v1/guard/v2/activate")
+async def v2_activate(request: Request) -> JSONResponse:
+    try:
+        state = _authenticated_v2(request)
+    except HTTPException as exc:
+        return _profile_error(401 if exc.status_code == 401 else 503)
+    if not hmac.compare_digest(request.headers["authorization"], "Bearer " + state.settings.api_key):
+        return _profile_error(401)
+    try:
+        payload = await _profile_body(request)
+    except (ValueError, RecursionError):
+        return _profile_error(400)
+    except Exception:
+        return _profile_error(503)
+    from app.v2_profile import ProfileStorageError, _MAX_REVISION
 
-    total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-    verdict_dict["latency_ms"] = total_ms
-    verdict_dict["tier_latencies_ms"] = dict(tier_latencies)
-    state.metrics.record_latency(total_ms)
-    return GuardCheckResponse(**verdict_dict)
+    if payload is None or payload.keys() != {"revision"}:
+        return _profile_error(400)
+    revision = payload["revision"]
+    if type(revision) is not int or not 1 <= revision <= _MAX_REVISION:
+        return _profile_error(400)
+    if not state.settings.v2_external_enabled or not state.v2_has_bindings or state.v2_profiles is None:
+        return _profile_error(503)
+
+    try:
+        from app.v2_activation import ActivationUnavailable, activate_provider
+    except ImportError:
+        return _profile_error(503)
+    try:
+        result = await activate_provider(state, revision)
+        return JSONResponse(result, headers=_PROFILE_HEADERS)
+    except (ActivationUnavailable, ProfileStorageError):
+        return _profile_error(503)
+    except RuntimeError:
+        return _profile_error(409)
+    except Exception:
+        return _profile_error(503)
+
+
+@app.post("/v1/guard/v2/check")
+async def v2_check(request: Request) -> JSONResponse:
+    state = _authenticated_v2(request)
+
+    body = bytearray()
+    try:
+        length = request.headers.get("content-length")
+        if length is not None and int(length) > _V2_MAX_BODY:
+            raise HTTPException(status_code=413, detail="v2 request too large")
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _V2_MAX_BODY:
+                raise HTTPException(status_code=413, detail="v2 request too large")
+            body.extend(chunk)
+        payload = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+        if not isinstance(payload, dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=422, detail="invalid v2 request") from None
+
+    try:
+        from app.v2_pipeline import evaluate_v2
+
+        return JSONResponse(await evaluate_v2(payload, state.v2_provider, status=state.v2_status))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid v2 request") from None
+    except Exception:
+        raise HTTPException(status_code=503, detail="v2 check unavailable") from None

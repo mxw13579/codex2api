@@ -2,28 +2,27 @@ import type { Dispatch, ReactNode, SetStateAction, TextareaHTMLAttributes } from
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, useParams, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { Activity, AlertTriangle, BookOpen, CheckCircle2, ChevronDown, ClipboardCheck, Copy, FileText, Gauge, GitBranch, HelpCircle, Layers, ListChecks, Loader2, Network, Pencil, Plus, Power, PowerOff, RefreshCw, Save, Search, Shield, ShieldAlert, Sparkles, Trash2, Users, Wand2, X } from 'lucide-react'
-import { AdminAPIError, api } from '../api'
+import { Activity, AlertTriangle, ChevronDown, FileText, HelpCircle, Layers, Loader2, Network, RefreshCw, Save, Search, Shield, ShieldAlert, Sparkles, Trash2, Users, X } from 'lucide-react'
+import { api } from '../api'
 import PageHeader from '../components/PageHeader'
+import GuardV2Status from '../components/GuardV2Status'
+import KeywordPreblockEditor from '../components/KeywordPreblockEditor'
 import PromptRequestRecords from './PromptRequestRecords'
 import Pagination from '../components/Pagination'
 import PromptFilterNewAPIBindings from '../components/PromptFilterNewAPIBindings'
-import { DEFAULT_SIDECAR_POLICY, normalizeSidecarPolicy, PromptSidecarConsole } from '../components/PromptSidecarConsole'
-import type { SidecarEditorConfig } from '../components/PromptSidecarConsole'
+import { PromptSidecarConsole } from '../components/PromptSidecarConsole'
 import StateShell from '../components/StateShell'
 import { StatTile } from '../components/StatTile'
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from '../hooks/usePersistedPageSize'
 import { useDataLoader } from '../hooks/useDataLoader'
 import { useToast } from '../hooks/useToast'
-import { useConfirmDialog } from '../hooks/useConfirmDialog'
 import { formatBeijingTime, formatRelativeTime } from '../utils/time'
 import { getErrorMessage } from '../utils/error'
 import { getPromptFilterScoreBand, normalizePromptFilterScore } from '../lib/promptFilterScore'
-import { optionalOverrideValue, promptGuardLayerAcceptsEnforcementOverrides, promptGuardLayerIsEnforceableAuxiliary, readOptionalPositiveInteger, readPromptGuardStrictOnly, resolvePromptGuardEffectiveState, strictOnlySettingValue } from '../lib/promptGuardSettings'
-import type { PromptGuardEffectiveState, PromptGuardStrictOnlySetting } from '../lib/promptGuardSettings'
+import { normalizePromptFilterForm, promptFilterSavePayload, optionalOverrideValue, readOptionalPositiveInteger } from '../lib/promptGuardSettings'
 import { parseDraftNumber } from '../lib/numberInputDraft'
-import { parseAdvancedConfigDocument, patchAdvancedConfigDocument, readAdvancedConfigPath } from '../types'
-import type { AdvancedConfigObject, AdvancedConfigPatch, PromptFilterLog, PromptFilterMatch, PromptFilterRule, PromptFilterRulesResponse, PromptFilterTestResponse, PromptGuardConfig, PromptGuardLayer, PromptGuardMode, PromptGuardProfile, PromptGuardProvider, PromptIdentityUpdateMode, PromptIntelligenceAIAnalysisResponse, PromptIntelligenceAIProvider, PromptIntelligenceCandidate, PromptIntelligenceEvidenceResponse, PromptIntelligenceGatewayKey, PromptIntelligenceRun, PromptPolicyAuditHealth, PromptPolicyIncident, PromptPolicyIncidentDetailResponse, PromptReviewAPIKeyDescriptor, PromptReviewKeyTestResult, PromptReviewProfile, PromptReviewTestResponse, PromptRiskProfile, PromptRiskProfileDetailResponse, SystemSettings, PromptLogRetention, PromptRiskIncidentSubject, PromptIntelligenceDraftSuggestion } from '../types'
+import { parseAdvancedConfigDocument, patchAdvancedConfigDocument } from '../types'
+import type { AdvancedConfigObject, AdvancedConfigPatch, PromptFilterLog, PromptFilterMatch, PromptGuardProfile, PromptIntelligenceAIAnalysisResponse, PromptIntelligenceCandidate, PromptIntelligenceEvidenceResponse, PromptIntelligenceGatewayKey, PromptIntelligenceRun, PromptPolicyAuditHealth, PromptPolicyIncident, PromptPolicyIncidentDetailResponse, PromptRiskProfile, PromptRiskProfileDetailResponse, SystemSettings, PromptLogRetention, PromptRiskIncidentSubject } from '../types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -50,33 +49,10 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 
-const PROMPT_FILTER_VIEWS = ['overview', 'sidecar', 'logs', 'requests', 'profiles', 'rules', 'intelligence', 'docs'] as const
+const PROMPT_FILTER_VIEWS = ['overview', 'sidecar', 'logs', 'requests', 'profiles', 'intelligence', 'docs'] as const
 const HIT_START_MARKER = '⟦PF_HIT⟧'
 const HIT_END_MARKER = '⟦/PF_HIT⟧'
 type PromptFilterView = typeof PROMPT_FILTER_VIEWS[number]
-
-type PromptFilterForm = Pick<
-  SystemSettings,
-  | 'prompt_filter_enabled'
-  | 'prompt_filter_mode'
-  | 'prompt_filter_threshold'
-  | 'prompt_filter_strict_threshold'
-  | 'prompt_filter_strict_terminal_enabled'
-  | 'prompt_filter_advanced_config'
-  | 'prompt_filter_log_matches'
-  | 'prompt_filter_max_text_length'
-  | 'prompt_filter_sensitive_words'
-  | 'prompt_filter_custom_patterns'
-  | 'prompt_filter_disabled_patterns'
-  | 'prompt_filter_review_enabled'
-  | 'prompt_filter_review_api_key'
-  | 'prompt_filter_review_api_key_configured'
-  | 'prompt_filter_review_api_key_count'
-  | 'prompt_filter_review_base_url'
-  | 'prompt_filter_review_model'
-  | 'prompt_filter_review_timeout_seconds'
-  | 'prompt_filter_review_fail_closed'
->
 
 type LogFilters = {
   action: string
@@ -101,344 +77,36 @@ type RiskProfileFilters = {
 	activityState: '' | 'active' | 'identity_only'
 }
 
-type RulePatternTestState = {
-  text: string
-  testing: boolean
-  result: 'matched' | 'not_matched' | 'invalid' | null
-  message: string
-}
-
-type CustomRuleDraft = {
-  name: string
-  pattern: string
-  weight: string
-  category: string
-  strict: boolean
-}
-
-type ReviewAdapterFormConfig = {
-  request_mode: 'moderations' | 'chat_completions'
-  scope: 'all_requests' | 'local_candidates' | 'local_blocks'
-  system_prompt: string
-  user_prompt_template: string
-  payload_template: string
-  confidence_threshold: number
-  moderation_thresholds: Record<string, number>
-  max_concurrent: number
-  max_text_length: number
-  circuit_breaker_failures: number
-  circuit_breaker_seconds: number
-}
-
-type AdaptiveReviewFormConfig = {
-  enabled: boolean
-  min_clean_reviews: number
-  min_observation_hours: number
-  sample_percent: number
-  force_review_interval_minutes: number
-}
-
-type RecommendedProtectionStrength = 'monitor' | 'block'
-
-const defaultReviewAdapter: ReviewAdapterFormConfig = {
-  request_mode: 'moderations',
-  scope: 'all_requests',
-  system_prompt: '',
-  user_prompt_template: '',
-  payload_template: '',
-  confidence_threshold: 0.7,
-  moderation_thresholds: {
-    harassment: 0.98,
-    'harassment/threatening': 0.90,
-    hate: 0.65,
-    'hate/threatening': 0.65,
-    illicit: 0.95,
-    'illicit/violent': 0.95,
-    'self-harm': 0.65,
-    'self-harm/intent': 0.85,
-    'self-harm/instructions': 0.65,
-    sexual: 0.65,
-    'sexual/minors': 0.65,
-    violence: 0.95,
-    'violence/graphic': 0.95,
-  },
-  max_concurrent: 32,
-  max_text_length: 32768,
-  circuit_breaker_failures: 3,
-  circuit_breaker_seconds: 30,
-}
-
-const moderationThresholdCategories = Object.keys(defaultReviewAdapter.moderation_thresholds)
-
-function parseReviewAdapter(value: AdvancedConfigObject): ReviewAdapterFormConfig {
-  const raw = value.review_adapter && typeof value.review_adapter === 'object'
-    ? value.review_adapter as Record<string, unknown>
-    : {}
-  const rawThresholds = raw.moderation_thresholds && typeof raw.moderation_thresholds === 'object'
-    ? raw.moderation_thresholds as Record<string, unknown>
-    : {}
-  const moderationThresholds = Object.fromEntries(moderationThresholdCategories.map((category) => {
-    const configured = rawThresholds[category]
-    const threshold = typeof configured === 'number' && Number.isFinite(configured)
-      ? Math.min(1, Math.max(0, configured))
-      : defaultReviewAdapter.moderation_thresholds[category]
-    return [category, threshold]
-  }))
-  return {
-    request_mode: raw.request_mode === 'chat_completions' ? 'chat_completions' : 'moderations',
-    scope: raw.scope === 'local_candidates' || raw.scope === 'local_blocks' ? raw.scope : 'all_requests',
-    system_prompt: typeof raw.system_prompt === 'string' && raw.system_prompt.trim() ? raw.system_prompt : defaultReviewAdapter.system_prompt,
-    user_prompt_template: typeof raw.user_prompt_template === 'string' && raw.user_prompt_template.trim() ? raw.user_prompt_template : defaultReviewAdapter.user_prompt_template,
-    payload_template: typeof raw.payload_template === 'string' ? raw.payload_template : '',
-    confidence_threshold: typeof raw.confidence_threshold === 'number' && raw.confidence_threshold > 0 && raw.confidence_threshold <= 1 ? raw.confidence_threshold : defaultReviewAdapter.confidence_threshold,
-    moderation_thresholds: moderationThresholds,
-    max_concurrent: typeof raw.max_concurrent === 'number' && raw.max_concurrent > 0 ? raw.max_concurrent : defaultReviewAdapter.max_concurrent,
-    max_text_length: typeof raw.max_text_length === 'number' && raw.max_text_length > 0 ? raw.max_text_length : defaultReviewAdapter.max_text_length,
-    circuit_breaker_failures: typeof raw.circuit_breaker_failures === 'number' && raw.circuit_breaker_failures > 0 ? raw.circuit_breaker_failures : defaultReviewAdapter.circuit_breaker_failures,
-    circuit_breaker_seconds: typeof raw.circuit_breaker_seconds === 'number' && raw.circuit_breaker_seconds > 0 ? raw.circuit_breaker_seconds : defaultReviewAdapter.circuit_breaker_seconds,
-  }
-}
-
-function parseAdaptiveReview(value: AdvancedConfigObject): AdaptiveReviewFormConfig {
-  const raw = value.adaptive_review && typeof value.adaptive_review === 'object'
-    ? value.adaptive_review as Record<string, unknown>
-    : {}
-  return {
-    enabled: raw.enabled === true,
-    min_clean_reviews: typeof raw.min_clean_reviews === 'number' && raw.min_clean_reviews > 0 ? raw.min_clean_reviews : 10,
-    min_observation_hours: typeof raw.min_observation_hours === 'number' && raw.min_observation_hours > 0 ? raw.min_observation_hours : 24,
-    sample_percent: typeof raw.sample_percent === 'number' && raw.sample_percent >= 0 ? raw.sample_percent : 5,
-    force_review_interval_minutes: typeof raw.force_review_interval_minutes === 'number' && raw.force_review_interval_minutes > 0 ? raw.force_review_interval_minutes : 360,
-  }
-}
-
-type PromptGuardEditorConfig = Omit<PromptGuardConfig, 'performance'>
-
+const promptGuardProfiles: PromptGuardProfile[] = ['balanced', 'strict', 'research']
 type AdvancedProtectionConfig = {
-  guard: PromptGuardEditorConfig
   enforcement: {
-    terminal_categories: string[]
-    terminal_bypass_models: string[]
-    approval_review_models: string[]
     local_block_message: string
     conversation_lock_enabled: boolean
     conversation_lock_ttl_hours: number
     user_cyber_cooldown_minutes: number
     cyb_strike_enabled: boolean
-    local_severe_strike_enabled: boolean
-    authorized_pentest_allowed: boolean
     // Optional (backend omitempty): undefined means "not written, use backend default".
     session_only_enforcement?: boolean
     conversation_lock_trigger_count?: number
     conversation_lock_window_minutes?: number
     conversation_lock_ttl_minutes?: number
   }
-  normalization: {
-    enabled: boolean
-    decode_url: boolean
-    decode_html: boolean
-    decode_base64: boolean
-    decode_hex: boolean
-    decode_rot13: boolean
-    decode_escapes: boolean
-    decode_compression: boolean
-    max_decode_runs: number
-    max_decoded_bytes: number
-    max_encoded_blocks: number
-  }
-  context_discount: { enabled: boolean; intent_aware: boolean; max_discount: number; operational_max_discount: number }
-  risk: { enabled: boolean; window_seconds: number; block_threshold: number; review_threshold: number; user_weight_percent: number; ip_weight_percent: number; session_weight_percent: number }
-  sidecar: SidecarEditorConfig
-  session: {
-    enabled: boolean
-    window_seconds: number
-    max_fragments: number
-    max_text_length: number
-    combine_short_fragments: boolean
-    short_fragment_max_chars: number
-    require_signed_identity: boolean
-  }
-  attachment: {
-    enabled: boolean
-    base_url: string
-    allow_remote_urls: boolean
-  }
   output: { enabled: boolean; strict_only: boolean }
   intelligence: { enabled: boolean; interval_hours: number; queries: string[]; max_search_results: number; model_enabled: boolean; model: string; max_model_calls: number }
 }
 
-const promptGuardModes: PromptGuardMode[] = ['inherit', 'off', 'shadow', 'warn', 'enforce']
-const promptGuardAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow']
-// Auxiliary layers that may be explicitly set to warn/enforce (see
-// promptGuardLayerIsEnforceableAuxiliary). They count strict rules only, use a
-// higher default threshold and never create user strikes.
-const promptGuardEnforceableAuxiliaryModes: PromptGuardMode[] = ['off', 'shadow', 'warn', 'enforce']
-const promptGuardStrictOnlySettings: PromptGuardStrictOnlySetting[] = ['default', 'true', 'false']
-const promptGuardLayerThresholdMax = 1000
-const promptGuardProfiles: PromptGuardProfile[] = ['balanced', 'strict', 'research']
-const promptGuardProviders: PromptGuardProvider[] = ['openai', 'anthropic', 'xai', 'unknown']
-const promptGuardLayers: PromptGuardLayer[] = ['current_user', 'history', 'system', 'developer', 'instructions', 'tool_output', 'tool_arguments', 'attachment_refs', 'session_context', 'attachment_content']
-const sidecarModes: AdvancedProtectionConfig['sidecar']['mode'][] = ['shadow', 'warn', 'enforce']
-const inheritedPromptGuardProfile = '__default__'
-
-type LocalizedSelectOption = { value: string; label: string }
-
-function selectWithPreservedUnknown(
-  rawValue: unknown,
-  fallback: string,
-  options: LocalizedSelectOption[],
-  unknownLabel: string,
-): { value: string; options: LocalizedSelectOption[]; unknown: boolean } {
-  if (typeof rawValue === 'string' && !options.some((option) => option.value === rawValue)) {
-    return {
-      value: rawValue,
-      options: [{ value: rawValue, label: unknownLabel }, ...options],
-      unknown: true,
-    }
-  }
-  return {
-    value: typeof rawValue === 'string' ? rawValue : fallback,
-    options,
-    unknown: false,
-  }
-}
-
-const defaultPromptGuard: PromptGuardEditorConfig = {
-  mode: 'inherit',
-  default_profile: 'balanced',
-  allow_trusted_overrides: false,
-  provider_profiles: {},
-  layers: {
-    current_user: { mode: 'enforce' },
-    history: { mode: 'off' },
-    system: { mode: 'off' },
-    developer: { mode: 'off' },
-    instructions: { mode: 'off' },
-    tool_output: { mode: 'shadow' },
-    tool_arguments: { mode: 'off' },
-    attachment_refs: { mode: 'shadow' },
-    session_context: { mode: 'shadow' },
-    attachment_content: { mode: 'shadow' },
-  },
-}
-
 const defaultAdvancedProtection: AdvancedProtectionConfig = {
-  guard: defaultPromptGuard,
-  enforcement: { terminal_categories: [], terminal_bypass_models: ['codex-auto-review'], approval_review_models: ['codex-auto-review'], local_block_message: '', conversation_lock_enabled: true, conversation_lock_ttl_hours: 168, user_cyber_cooldown_minutes: 30, cyb_strike_enabled: false, local_severe_strike_enabled: true, authorized_pentest_allowed: false },
-  normalization: {
-    enabled: true,
-    decode_url: true,
-    decode_html: true,
-    decode_base64: true,
-    decode_hex: true,
-    decode_rot13: true,
-    decode_escapes: true,
-    decode_compression: true,
-    max_decode_runs: 2,
-    max_decoded_bytes: 32768,
-    max_encoded_blocks: 16,
-  },
-  context_discount: { enabled: true, intent_aware: true, max_discount: 90, operational_max_discount: 0 },
-  risk: { enabled: false, window_seconds: 600, block_threshold: 100, review_threshold: 60, user_weight_percent: 60, ip_weight_percent: 20, session_weight_percent: 20 },
-  sidecar: {
-    enabled: false,
-    base_url: '',
-    fail_closed: false,
-    mode: 'shadow',
-    timeout_seconds: 5,
-    cache_ttl_seconds: 3600,
-    max_concurrent: 24,
-    max_text_length: 16384,
-    circuit_breaker_failures: 8,
-    circuit_breaker_seconds: 15,
-    scan_clean_enabled: true,
-    sample_percent: 100,
-    min_score: 0,
-    policy: DEFAULT_SIDECAR_POLICY,
-  },
-  session: {
-    enabled: false,
-    window_seconds: 300,
-    max_fragments: 3,
-    max_text_length: 4096,
-    combine_short_fragments: false,
-    short_fragment_max_chars: 24,
-    require_signed_identity: true,
-  },
-  attachment: {
-    enabled: false,
-    base_url: '',
-    allow_remote_urls: false,
-  },
+  enforcement: { local_block_message: '', conversation_lock_enabled: true, conversation_lock_ttl_hours: 168, user_cyber_cooldown_minutes: 30, cyb_strike_enabled: false },
   output: { enabled: false, strict_only: true },
   intelligence: { enabled: false, interval_hours: 24, queries: ['LLM jailbreak prompt injection', 'ChatGPT jailbreak prompt', 'Codex prompt injection jailbreak', '大模型 破限 提示词', 'GPT 破甲 提示词', 'AI 越狱 提示词', '中文 prompt injection 绕过'], max_search_results: 20, model_enabled: false, model: 'gpt-5.5', max_model_calls: 1 },
-}
-
-function parsePromptGuardMode(value: unknown, fallback: PromptGuardMode = 'inherit'): PromptGuardMode {
-  return typeof value === 'string' && promptGuardModes.includes(value as PromptGuardMode) ? value as PromptGuardMode : fallback
-}
-
-function parsePromptGuardProfile(value: unknown, fallback: PromptGuardProfile = 'balanced'): PromptGuardProfile {
-  return typeof value === 'string' && promptGuardProfiles.includes(value as PromptGuardProfile) ? value as PromptGuardProfile : fallback
-}
-
-function parsePromptGuard(value: unknown): PromptGuardEditorConfig {
-  const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {}
-  const rawProviders = raw.provider_profiles && typeof raw.provider_profiles === 'object'
-    ? raw.provider_profiles as Record<string, unknown>
-    : {}
-  const rawLayers = raw.layers && typeof raw.layers === 'object'
-    ? raw.layers as Record<string, unknown>
-    : {}
-
-  const providerProfiles: PromptGuardEditorConfig['provider_profiles'] = {}
-  for (const provider of promptGuardProviders) {
-    const profile = rawProviders[provider]
-    if (typeof profile === 'string' && promptGuardProfiles.includes(profile as PromptGuardProfile)) {
-      providerProfiles[provider] = profile as PromptGuardProfile
-    }
-  }
-
-  const layers = { ...defaultPromptGuard.layers }
-  for (const layer of promptGuardLayers) {
-    const rawLayer = rawLayers[layer] && typeof rawLayers[layer] === 'object'
-      ? rawLayers[layer] as Record<string, unknown>
-      : {}
-    const strictOnly = strictOnlySettingValue(readPromptGuardStrictOnly(rawLayer.strict_only))
-    layers[layer] = {
-      mode: parsePromptGuardMode(rawLayer.mode),
-      threshold: readOptionalPositiveInteger(rawLayer.threshold),
-      strict_only: strictOnly,
-    }
-  }
-
-  return {
-    mode: parsePromptGuardMode(raw.mode),
-    default_profile: parsePromptGuardProfile(raw.default_profile),
-    allow_trusted_overrides: raw.allow_trusted_overrides === true,
-    cyber_only_enforcement: raw.cyber_only_enforcement === true,
-    provider_profiles: providerProfiles,
-    layers,
-  }
 }
 
 function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectionConfig {
   const enforcement = { ...defaultAdvancedProtection.enforcement, ...(value.enforcement || {}) }
   const intelligence = { ...defaultAdvancedProtection.intelligence, ...(value.intelligence || {}) }
-  const sidecar = { ...defaultAdvancedProtection.sidecar, ...(value.sidecar || {}) }
   return {
-    guard: parsePromptGuard(value.guard),
     enforcement: {
       ...enforcement,
-      terminal_categories: Array.isArray(enforcement.terminal_categories)
-        ? enforcement.terminal_categories.filter((category: unknown): category is string => typeof category === 'string')
-        : [],
-      terminal_bypass_models: Array.isArray(enforcement.terminal_bypass_models)
-        ? enforcement.terminal_bypass_models.filter((model: unknown): model is string => typeof model === 'string')
-        : [...defaultAdvancedProtection.enforcement.terminal_bypass_models],
-      approval_review_models: Array.isArray(enforcement.approval_review_models)
-        ? enforcement.approval_review_models.filter((model: unknown): model is string => typeof model === 'string')
-        : [...defaultAdvancedProtection.enforcement.approval_review_models],
       local_block_message: typeof enforcement.local_block_message === 'string'
         ? enforcement.local_block_message
         : defaultAdvancedProtection.enforcement.local_block_message,
@@ -454,36 +122,11 @@ function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectio
       cyb_strike_enabled: typeof enforcement.cyb_strike_enabled === 'boolean'
         ? enforcement.cyb_strike_enabled
         : defaultAdvancedProtection.enforcement.cyb_strike_enabled,
-      local_severe_strike_enabled: typeof enforcement.local_severe_strike_enabled === 'boolean'
-        ? enforcement.local_severe_strike_enabled
-        : defaultAdvancedProtection.enforcement.local_severe_strike_enabled,
-      authorized_pentest_allowed: typeof enforcement.authorized_pentest_allowed === 'boolean'
-        ? enforcement.authorized_pentest_allowed
-        : defaultAdvancedProtection.enforcement.authorized_pentest_allowed,
       session_only_enforcement: enforcement.session_only_enforcement === true ? true : undefined,
       conversation_lock_trigger_count: readOptionalPositiveInteger(enforcement.conversation_lock_trigger_count),
       conversation_lock_window_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_window_minutes),
       conversation_lock_ttl_minutes: readOptionalPositiveInteger(enforcement.conversation_lock_ttl_minutes),
     },
-    normalization: { ...defaultAdvancedProtection.normalization, ...(value.normalization || {}) },
-    context_discount: { ...defaultAdvancedProtection.context_discount, ...(value.context_discount || {}) },
-    risk: { ...defaultAdvancedProtection.risk, ...(value.risk || {}) },
-    sidecar: {
-      ...sidecar,
-      mode: sidecarModes.includes(sidecar.mode) ? sidecar.mode : defaultAdvancedProtection.sidecar.mode,
-      timeout_seconds: typeof sidecar.timeout_seconds === 'number' && sidecar.timeout_seconds > 0 ? sidecar.timeout_seconds : defaultAdvancedProtection.sidecar.timeout_seconds,
-      cache_ttl_seconds: typeof sidecar.cache_ttl_seconds === 'number' && sidecar.cache_ttl_seconds >= 0 ? sidecar.cache_ttl_seconds : defaultAdvancedProtection.sidecar.cache_ttl_seconds,
-      max_concurrent: typeof sidecar.max_concurrent === 'number' && sidecar.max_concurrent > 0 ? sidecar.max_concurrent : defaultAdvancedProtection.sidecar.max_concurrent,
-      max_text_length: typeof sidecar.max_text_length === 'number' && sidecar.max_text_length > 0 ? sidecar.max_text_length : defaultAdvancedProtection.sidecar.max_text_length,
-      circuit_breaker_failures: typeof sidecar.circuit_breaker_failures === 'number' && sidecar.circuit_breaker_failures > 0 ? sidecar.circuit_breaker_failures : defaultAdvancedProtection.sidecar.circuit_breaker_failures,
-      circuit_breaker_seconds: typeof sidecar.circuit_breaker_seconds === 'number' && sidecar.circuit_breaker_seconds > 0 ? sidecar.circuit_breaker_seconds : defaultAdvancedProtection.sidecar.circuit_breaker_seconds,
-      scan_clean_enabled: typeof sidecar.scan_clean_enabled === 'boolean' ? sidecar.scan_clean_enabled : defaultAdvancedProtection.sidecar.scan_clean_enabled,
-      sample_percent: typeof sidecar.sample_percent === 'number' && sidecar.sample_percent >= 0 ? sidecar.sample_percent : defaultAdvancedProtection.sidecar.sample_percent,
-      min_score: typeof sidecar.min_score === 'number' && sidecar.min_score >= 0 ? sidecar.min_score : defaultAdvancedProtection.sidecar.min_score,
-      policy: normalizeSidecarPolicy(sidecar.policy),
-    },
-    session: { ...defaultAdvancedProtection.session, ...(value.session || {}) },
-    attachment: { ...defaultAdvancedProtection.attachment, ...(value.attachment || {}) },
     output: { ...defaultAdvancedProtection.output, ...(value.output || {}) },
     intelligence: {
       ...intelligence,
@@ -492,44 +135,6 @@ function parseAdvancedProtection(value: AdvancedConfigObject): AdvancedProtectio
         : [...defaultAdvancedProtection.intelligence.queries],
     },
   }
-}
-
-const defaultForm: PromptFilterForm = {
-  prompt_filter_enabled: false,
-  prompt_filter_mode: 'block',
-  prompt_filter_threshold: 50,
-  prompt_filter_strict_threshold: 90,
-  prompt_filter_strict_terminal_enabled: true,
-  prompt_filter_advanced_config: '{}',
-  prompt_filter_log_matches: true,
-  prompt_filter_max_text_length: 81920,
-  prompt_filter_sensitive_words: '',
-  prompt_filter_custom_patterns: '[]',
-  prompt_filter_disabled_patterns: '[]',
-  prompt_filter_review_enabled: false,
-  prompt_filter_review_api_key: '',
-  prompt_filter_review_api_key_configured: false,
-  prompt_filter_review_api_key_count: 0,
-  prompt_filter_review_base_url: 'https://api.deepseek.com',
-  prompt_filter_review_model: 'deepseek-v4-flash',
-  prompt_filter_review_timeout_seconds: 10,
-  prompt_filter_review_fail_closed: true,
-}
-
-// 必须与后端 security/promptfilter/review.go 的 parseReviewAPIKeys 保持同一
-// 切分语义(空白/逗号/分号 + 去重保序):测试结果的 key_index 按后端解析顺序
-// 编号,前端用它反查草稿位置,两侧分词一旦分歧就会定位到错误的 Key。
-// U+0085(NEL)属 Go 的 unicode.IsSpace 但不在 JS 的 \s 内,需显式补上。
-function parsePromptReviewAPIKeyInput(raw: string): string[] {
-  const seen = new Set<string>()
-  return raw
-    .split(/[\s\u0085,;]+/)
-    .map((key) => key.trim())
-    .filter((key) => {
-      if (!key || seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
 }
 
 const emptyFilters: LogFilters = {
@@ -547,123 +152,38 @@ const defaultLocalLogFilters: LogFilters = {
   source: 'local_filter',
 }
 
-const defaultCustomRuleDraft: CustomRuleDraft = {
-  name: '',
-  pattern: '',
-  weight: '50',
-  category: 'custom',
-  strict: false,
-}
-
-const defaultRulePatternTestState: RulePatternTestState = {
-  text: '',
-  testing: false,
-  result: null,
-  message: '',
-}
-
-function parseRuleWeight(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (!/^\d+$/.test(trimmed)) return null
-  const weight = Number(trimmed)
-  if (!Number.isSafeInteger(weight) || weight <= 0 || weight > 1000) return null
-  return weight
-}
-
-function customRuleIdentity(rule: PromptFilterRule): string {
-  return JSON.stringify(rule)
-}
-
-function customRuleDraftFromRule(rule: PromptFilterRule): CustomRuleDraft {
-  return {
-    name: rule.name || '',
-    pattern: rule.pattern || '',
-    weight: String(rule.weight || 50),
-    category: rule.category || 'custom',
-    strict: Boolean(rule.strict),
-  }
-}
-
-const normalizePromptFilterForm = (settings?: SystemSettings | null): PromptFilterForm => ({
-  prompt_filter_enabled: Boolean(settings?.prompt_filter_enabled),
-  prompt_filter_mode: settings?.prompt_filter_mode || 'block',
-  prompt_filter_threshold: settings?.prompt_filter_threshold || 50,
-  prompt_filter_strict_threshold: settings?.prompt_filter_strict_threshold || 90,
-  prompt_filter_strict_terminal_enabled: settings?.prompt_filter_strict_terminal_enabled ?? true,
-  prompt_filter_advanced_config: settings?.prompt_filter_advanced_config || '{}',
-  prompt_filter_log_matches: settings?.prompt_filter_log_matches ?? true,
-  prompt_filter_max_text_length: settings?.prompt_filter_max_text_length || 81920,
-  prompt_filter_sensitive_words: settings?.prompt_filter_sensitive_words || '',
-  prompt_filter_custom_patterns: settings?.prompt_filter_custom_patterns || '[]',
-  prompt_filter_disabled_patterns: settings?.prompt_filter_disabled_patterns || '[]',
-  prompt_filter_review_enabled: Boolean(settings?.prompt_filter_review_enabled),
-  prompt_filter_review_api_key: '',
-  prompt_filter_review_api_key_configured: Boolean(settings?.prompt_filter_review_api_key_configured),
-  prompt_filter_review_api_key_count: settings?.prompt_filter_review_api_key_count || 0,
-  prompt_filter_review_base_url: settings?.prompt_filter_review_base_url || 'https://api.deepseek.com',
-  prompt_filter_review_model: settings?.prompt_filter_review_model || 'deepseek-v4-flash',
-  prompt_filter_review_timeout_seconds: settings?.prompt_filter_review_timeout_seconds || 10,
-  prompt_filter_review_fail_closed: settings?.prompt_filter_review_fail_closed ?? true,
-})
-
 function normalizePromptFilterView(value?: string): PromptFilterView {
   return PROMPT_FILTER_VIEWS.includes(value as PromptFilterView) ? value as PromptFilterView : 'overview'
-}
-
-function parseJSONList<T>(raw: string, fallback: T[] = []): T[] {
-  try {
-    const parsed = JSON.parse(raw || '[]')
-    return Array.isArray(parsed) ? parsed as T[] : fallback
-  } catch {
-    return fallback
-  }
-}
-
-function promptFilterSavePayload(form: PromptFilterForm): Partial<SystemSettings> {
-  const payload: Partial<SystemSettings> = { ...form }
-  // 自定义规则使用独立的并发保护写入流程；普通设置保存不得回写旧快照。
-  delete payload.prompt_filter_custom_patterns
-  // 展示用字段，不参与写入。
-  delete payload.prompt_filter_review_api_key_configured
-  delete payload.prompt_filter_review_api_key_count
-  if (!payload.prompt_filter_review_api_key?.trim()) {
-    delete payload.prompt_filter_review_api_key
-  }
-  return payload
 }
 
 export default function PromptFilter() {
   const { t } = useTranslation()
   const { view } = useParams()
   const activeView = normalizePromptFilterView(view)
-  const { toast, showToast } = useToast()
-  const [form, setForm] = useState<PromptFilterForm>(defaultForm)
+  const { showToast } = useToast()
+  const [form, setForm] = useState(() => normalizePromptFilterForm())
   const [saving, setSaving] = useState(false)
   const [requestRefresh, setRequestRefresh] = useState(0)
-  const [settingsSaveRevision, setSettingsSaveRevision] = useState(0)
+  const [newAPISettingsOpen, setNewAPISettingsOpen] = useState(false)
+  const [expertSettingsOpen, setExpertSettingsOpen] = useState(false)
   const advancedDocument = useMemo(
     () => parseAdvancedConfigDocument(form.prompt_filter_advanced_config),
     [form.prompt_filter_advanced_config],
   )
   const advancedConfigError = advancedDocument.error
   const templateBlockEnabled = advancedDocument.value?.template_block_enabled === true
-  const [testing, setTesting] = useState(false)
-  const [testText, setTestText] = useState('')
-  const [testEndpoint, setTestEndpoint] = useState('/v1/responses')
-  const [testModel, setTestModel] = useState('gpt-5.5')
-  const [testResult, setTestResult] = useState<PromptFilterTestResponse | null>(null)
+  const sidecar = advancedDocument.value?.sidecar
+  const baseURL = sidecar && typeof sidecar === 'object' && 'base_url' in sidecar && typeof sidecar.base_url === 'string' ? sidecar.base_url : ''
 
   const loadData = useCallback(async () => {
-    const [settings, logsResp, rules] = await Promise.all([
+    const [settings, logsResp] = await Promise.all([
       api.getSettings(),
       api.getPromptFilterLogs({ limit: 5 }),
-      api.getPromptFilterRules(),
     ])
     return {
       settings,
       recentLogs: logsResp.logs ?? [],
       totalLogs: logsResp.total ?? logsResp.logs?.length ?? 0,
-      rules,
     }
   }, [])
 
@@ -671,13 +191,11 @@ export default function PromptFilter() {
     settings: SystemSettings | null
     recentLogs: PromptFilterLog[]
     totalLogs: number
-    rules: PromptFilterRulesResponse | null
   }>({
     initialData: {
       settings: null,
       recentLogs: [],
       totalLogs: 0,
-      rules: null,
     },
     load: loadData,
   })
@@ -687,23 +205,6 @@ export default function PromptFilter() {
       setForm(normalizePromptFilterForm(data.settings))
     }
   }, [data.settings])
-
-  const modeOptions = [
-    { label: t('promptFilter.modeMonitor'), value: 'monitor' },
-    { label: t('promptFilter.modeWarn'), value: 'warn' },
-    { label: t('promptFilter.modeBlock'), value: 'block' },
-  ]
-  const booleanOptions = [
-    { label: t('common.enabled'), value: 'true' },
-    { label: t('common.disabled'), value: 'false' },
-  ]
-  const endpointOptions = [
-    { label: '/v1/responses', value: '/v1/responses' },
-    { label: '/v1/chat/completions', value: '/v1/chat/completions' },
-    { label: '/v1/messages', value: '/v1/messages' },
-    { label: '/v1/images/generations', value: '/v1/images/generations' },
-  ]
-
   const applyAdvancedPatches = (patches: readonly AdvancedConfigPatch[]) => {
     setForm((current) => {
       const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, patches)
@@ -712,70 +213,20 @@ export default function PromptFilter() {
     })
   }
 
-  const saveSettings = async (partial?: Partial<SystemSettings>) => {
-    if (advancedConfigError) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
+  const saveSettings = async () => {
+    if (advancedConfigError || !data.settings || saving) return
     setSaving(true)
-    let updated: SystemSettings
     try {
-      const payload = partial ?? promptFilterSavePayload(form)
-      updated = await api.updateSettings(payload)
+      const payload = promptFilterSavePayload(form, data.settings)
+      if (Object.keys(payload).length) {
+        const settings = await api.updateSettings(payload)
+        setData(current => ({ ...current, settings }))
+      }
+      showToast(t('promptFilter.saveSuccess'))
     } catch (err) {
       showToast(`${t('promptFilter.saveFailed')}: ${getErrorMessage(err)}`, 'error')
-      setSaving(false)
-      return
-    }
-
-    setForm(normalizePromptFilterForm(updated))
-    setData((current) => ({ ...current, settings: updated }))
-    setSettingsSaveRevision((revision) => revision + 1)
-    setSaving(false)
-    const quarantines = updated.prompt_filter_pattern_quarantines ?? []
-    if (quarantines.length > 0) {
-      showToast(t('promptFilter.saveQuarantined', { count: quarantines.length }), 'warning')
-    } else {
-      showToast(t('promptFilter.saveSuccess'))
-    }
-
-    const [rulesResult, logsResult] = await Promise.allSettled([
-      api.getPromptFilterRules(),
-      api.getPromptFilterLogs({ limit: 5 }),
-    ])
-    setData((current) => ({
-      ...current,
-      rules: rulesResult.status === 'fulfilled' ? rulesResult.value : current.rules,
-      recentLogs: logsResult.status === 'fulfilled' ? (logsResult.value.logs ?? []) : current.recentLogs,
-      totalLogs: logsResult.status === 'fulfilled'
-        ? (logsResult.value.total ?? current.totalLogs)
-        : current.totalLogs,
-    }))
-    if (rulesResult.status === 'rejected' || logsResult.status === 'rejected') {
-      showToast(t('promptFilter.saveRefreshFailed'), 'warning')
-    }
-  }
-
-  const runTest = async () => {
-    const text = testText.trim()
-    if (!text) {
-      showToast(t('promptFilter.testEmpty'), 'error')
-      return
-    }
-    setTestResult(null)
-    setTesting(true)
-    try {
-      const result = await api.testPromptFilter({
-        text,
-        endpoint: testEndpoint,
-        model: testModel,
-      })
-      setTestResult(result)
-      showToast(t('promptFilter.testDone'))
-    } catch (err) {
-      showToast(`${t('promptFilter.testFailed')}: ${getErrorMessage(err)}`, 'error')
     } finally {
-      setTesting(false)
+      setSaving(false)
     }
   }
 
@@ -828,79 +279,98 @@ export default function PromptFilter() {
 
         <PromptFilterTabs activeView={activeView} />
 
-        {activeView === 'overview' ? (
-          <OverviewView
-            form={form}
-            setForm={setForm}
-            saving={saving}
-            modeOptions={modeOptions}
-            booleanOptions={booleanOptions}
-            endpointOptions={endpointOptions}
-            recentLogs={data.recentLogs}
-            totalLogs={data.totalLogs}
-            testText={testText}
-            setTestText={(value) => {
-              setTestText(value)
-              setTestResult(null)
-            }}
-            testEndpoint={testEndpoint}
-            setTestEndpoint={(value) => {
-              setTestEndpoint(value)
-              setTestResult(null)
-            }}
-            testModel={testModel}
-            setTestModel={(value) => {
-              setTestModel(value)
-              setTestResult(null)
-            }}
-            testing={testing}
-            testResult={testResult}
-            runTest={runTest}
-            advancedConfigError={advancedConfigError}
-            templateBlockEnabled={templateBlockEnabled}
-            settingsSaveRevision={settingsSaveRevision}
-            onSettingsChanged={(settings) => {
-              setForm(normalizePromptFilterForm(settings))
-              setData((current) => ({ ...current, settings }))
-            }}
-            onSave={() => void saveSettings()}
-            persistedSettings={data.settings}
-            onSaveForm={(next) => saveSettings(promptFilterSavePayload(next))}
-          />
-        ) : null}
+        {advancedConfigError && <p role="alert" className="text-destructive">{t('promptFilter.advancedConfigInvalidDescription')}</p>}
+        {activeView === 'overview' && <>
+          <GuardV2Status filterEnabled={data.settings?.prompt_filter_enabled === true} />
+          <Card className="mt-4">
+            <CardContent className="space-y-5">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <SwitchField label={t('promptFilter.enabled')} hint={t('promptFilter.guardV2Execution.conditions')}
+                  checked={form.prompt_filter_enabled} disabled={saving}
+                  onCheckedChange={value => setForm(current => ({ ...current, prompt_filter_enabled: value }))} />
+                <SwitchField label={t('promptFilter.logMatches')} checked={form.prompt_filter_log_matches} disabled={saving}
+                  onCheckedChange={value => setForm(current => ({ ...current, prompt_filter_log_matches: value }))} />
+              </div>
+              <Button variant="outline" asChild><NavLink to="/prompt-filter/sidecar">{t('promptFilter.templateBlockEnabled')}</NavLink></Button>
+            <div className="rounded-xl border p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-sm font-semibold"><Network className="size-4 text-primary" />{t('promptFilter.newapiAdapterSummary')}</div>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.newapiAdapterDesc')}</p>
+                </div>
+                <Button type="button" variant="outline" onClick={() => setNewAPISettingsOpen((open) => !open)}>
+                  {newAPISettingsOpen ? t('promptFilter.collapseNewAPISettings') : t('promptFilter.configureNewAPISettings')}
+                  <ChevronDown className={cn('size-4 transition-transform', newAPISettingsOpen && 'rotate-180')} />
+                </Button>
+              </div>
+              {newAPISettingsOpen ? (
+                <div className="mt-4 border-t pt-4">
+                  <PromptFilterNewAPIBindings />
+                </div>
+              ) : null}
+            </div>
 
-        {activeView === 'sidecar' ? (
+            <KeywordPreblockEditor
+              value={advancedDocument.value?.keyword_preblock}
+              enabled={form.prompt_filter_enabled}
+              disabled={saving || Boolean(advancedConfigError)}
+              onPatch={(patch) => applyAdvancedPatches([patch])}
+            />
+
+            <div className="rounded-xl border p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-sm font-semibold"><Layers className="size-4 text-primary" />{t('promptFilter.expertSettingsSummary')}</div>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.expertSettingsDesc')}</p>
+                </div>
+                <Button type="button" variant="outline" onClick={() => setExpertSettingsOpen((open) => !open)}>
+                  {expertSettingsOpen ? t('promptFilter.collapseExpertSettings') : t('promptFilter.openExpertSettings')}
+                  <ChevronDown className={cn('size-4 transition-transform', expertSettingsOpen && 'rotate-180')} />
+                </Button>
+              </div>
+
+              {expertSettingsOpen ? (
+                <div className="mt-4 space-y-5 border-t pt-4">
+                  <AdvancedProtectionEditor value={form.prompt_filter_advanced_config} onChange={(value) => setForm((current) => ({ ...current, prompt_filter_advanced_config: value }))} />
+                </div>
+              ) : null}
+            </div>
+            </CardContent>
+          </Card>
+      <Card className="mt-4">
+        <CardContent>
+          <div className="mb-4 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
+            <SectionTitle title={t('promptFilter.recentLogsTitle')} />
+            <Button variant="outline" asChild>
+              <NavLink to="/prompt-filter/logs">{t('promptFilter.viewAllLogs')}</NavLink>
+            </Button>
+          </div>
+          <PromptFilterLogsTable logs={data.recentLogs} compact />
+        </CardContent>
+      </Card>
+        </>}
+        {activeView === 'sidecar' && <>
           <PromptSidecarConsole
             templateBlockEnabled={templateBlockEnabled}
             onTemplateBlockChange={(value) => applyAdvancedPatches([{ path: ['template_block_enabled'], value }])}
-            sidecarConfig={parseAdvancedProtection(advancedDocument.value ?? {}).sidecar}
-            onUpdateSidecar={(patch) => {
-              applyAdvancedPatches(Object.entries(patch).map(([key, value]) => ({ path: ['sidecar', key], value })))
-            }}
-            onSave={() => void saveSettings()}
             saving={saving}
             hasUnsavedError={Boolean(advancedConfigError)}
-            showToast={showToast}
           />
-        ) : null}
+          <details className="mt-4 rounded-xl border bg-card p-4 text-sm">
+            <summary className="cursor-pointer font-semibold">{t('promptFilter.sidecarConsole.externalReview')}</summary>
+            <label className="my-3 grid gap-2">{t('promptFilter.sidecarConsole.address')}
+              <Input value={baseURL} disabled={saving || Boolean(advancedConfigError)}
+                onChange={event => applyAdvancedPatches([{ path: ['sidecar', 'base_url'], value: event.target.value }])} />
+            </label>
+            <NavLink className="text-primary underline" to="/prompt-filter/overview">{t('promptFilter.guardV2.title')}</NavLink>
+          </details>
+        </>}
 
         {activeView === 'logs' ? <LogsView onPromptLogsChanged={refreshRecentLogs} /> : null}
 
         {activeView === 'requests' ? <PromptRequestRecords refresh={requestRefresh} /> : null}
 
         {activeView === 'profiles' ? <RiskProfilesView /> : null}
-
-        {activeView === 'rules' ? (
-          <RulesView
-            form={form}
-            rules={data.rules}
-            saving={saving}
-            onRulesUpdated={(rules, settings) => {
-              if (settings) setForm(normalizePromptFilterForm(settings))
-              setData((current) => ({ ...current, rules, settings: settings ?? current.settings }))
-            }}
-          />
-        ) : null}
 
         {activeView === 'intelligence' ? <IntelligenceView /> : null}
 
@@ -919,7 +389,6 @@ function PromptFilterTabs({ activeView }: { activeView: PromptFilterView }) {
     { view: 'logs' as const, label: t('promptFilter.views.logs'), to: '/prompt-filter/logs' },
     { view: 'requests' as const, label: t('promptFilter.requests.tab'), to: '/prompt-filter/requests' },
     { view: 'profiles' as const, label: t('promptFilter.views.profiles'), to: '/prompt-filter/profiles' },
-    { view: 'rules' as const, label: t('promptFilter.views.rules'), to: '/prompt-filter/rules' },
     { view: 'intelligence' as const, label: t('promptFilter.views.intelligence'), to: '/prompt-filter/intelligence' },
     { view: 'docs' as const, label: t('promptFilter.views.docs'), to: '/prompt-filter/docs' },
   ]
@@ -971,14 +440,7 @@ function AdvancedProtectionEditor({
     [document.value],
   )
   const applyPatches = (patches: readonly AdvancedConfigPatch[]) => {
-    const result = patchAdvancedConfigDocument(value, [
-      ...patches,
-      { path: ['newapi', 'enabled'], remove: true },
-      { path: ['newapi', 'secret'], remove: true },
-      { path: ['newapi', 'offense_window_seconds'], remove: true },
-      { path: ['newapi', 'ban_after'], remove: true },
-      { path: ['intelligence', 'auto_add'], remove: true },
-    ])
+    const result = patchAdvancedConfigDocument(value, patches)
     if (!result.ok) return
     onChange(result.serialized)
   }
@@ -988,74 +450,7 @@ function AdvancedProtectionEditor({
   const setBool = <K extends keyof AdvancedProtectionConfig>(section: K, key: string, next: boolean) => {
     update(section, { [key]: next } as never)
   }
-  const terminalCategoriesText = config.enforcement.terminal_categories.join(', ')
-  const terminalBypassModelsText = config.enforcement.terminal_bypass_models.join(', ')
-  const approvalReviewModelsText = config.enforcement.approval_review_models.join(', ')
   const queryCount = config.intelligence.queries.length
-  const enabledExtensionCount = [config.sidecar.enabled, config.session.enabled, config.attachment.enabled, config.intelligence.enabled].filter(Boolean).length
-  const guardModeOptions = promptGuardModes.map((mode) => ({
-    value: mode,
-    label: t(`promptFilter.guard.modes.${mode}.label`),
-  }))
-  const guardAuxiliaryModeOptions = promptGuardAuxiliaryModes.map((mode) => ({
-    value: mode,
-    label: t(`promptFilter.guard.modes.${mode}.label`),
-  }))
-  const guardEnforceableAuxiliaryModeOptions = promptGuardEnforceableAuxiliaryModes.map((mode) => ({
-    value: mode,
-    label: t(`promptFilter.guard.modes.${mode}.label`),
-  }))
-  const guardStrictOnlyOptions = promptGuardStrictOnlySettings.map((setting) => ({
-    value: setting,
-    label: t(`promptFilter.guard.strictOnlyOptions.${setting}`),
-  }))
-  const guardProfileOptions = promptGuardProfiles.map((profile) => ({
-    value: profile,
-    label: t(`promptFilter.guard.profiles.${profile}.label`),
-  }))
-  const guardProviderProfileOptions = [
-    { value: inheritedPromptGuardProfile, label: t('promptFilter.guard.inheritDefaultProfile') },
-    ...guardProfileOptions,
-  ]
-  const sidecarModeOptions = sidecarModes.map((mode) => ({
-    value: mode,
-    label: t(`promptFilter.extensions.sidecar.modes.${mode}`),
-  }))
-  const unknownEnumLabel = t('promptFilter.guard.unknownEnumPreserved')
-  const guardModeSelection = selectWithPreservedUnknown(
-    readAdvancedConfigPath(document.value, ['guard', 'mode']),
-    config.guard.mode,
-    guardModeOptions,
-    unknownEnumLabel,
-  )
-  const guardProfileSelection = selectWithPreservedUnknown(
-    readAdvancedConfigPath(document.value, ['guard', 'default_profile']),
-    config.guard.default_profile,
-    guardProfileOptions,
-    unknownEnumLabel,
-  )
-  const sidecarModeSelection = selectWithPreservedUnknown(
-    readAdvancedConfigPath(document.value, ['sidecar', 'mode']),
-    config.sidecar.mode,
-    sidecarModeOptions,
-    unknownEnumLabel,
-  )
-  const updateGuard = (patch: Partial<PromptGuardEditorConfig>) => update('guard', patch)
-  const updateGuardProvider = (provider: PromptGuardProvider, profile: PromptGuardProfile | null) => {
-    applyPatches([{
-      path: ['guard', 'provider_profiles', provider],
-      value: profile ?? undefined,
-      remove: profile === null,
-    }])
-  }
-  const updateGuardLayer = (layer: PromptGuardLayer, mode: PromptGuardMode) => {
-    applyPatches([{ path: ['guard', 'layers', layer, 'mode'], value: mode }])
-  }
-  // Optional overrides: undefined clears the stored key (null in the merge
-  // patch) instead of writing 0/false over the backend default.
-  const updateGuardLayerOverride = (layer: PromptGuardLayer, key: 'threshold' | 'strict_only', next: number | boolean | undefined) => {
-    applyPatches([{ path: ['guard', 'layers', layer, key], value: optionalOverrideValue(next) }])
-  }
   const updateEnforcementOverride = (
     key: 'conversation_lock_trigger_count' | 'conversation_lock_window_minutes' | 'conversation_lock_ttl_minutes',
     next: number | undefined,
@@ -1083,285 +478,8 @@ function AdvancedProtectionEditor({
   return (
     <div className="space-y-3">
       <SectionTitle title={t('promptFilter.advancedVisualTitle')} />
-
-      <details className="group overflow-hidden rounded-lg border border-foreground/15 bg-background shadow-sm dark:border-foreground/20">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3.5 marker:content-none [&::-webkit-details-marker]:hidden">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold">{t('promptFilter.guard.title')}</span>
-              <Badge variant="secondary">{t(`promptFilter.guard.profiles.${guardProfileSelection.value}.label`, { defaultValue: guardProfileSelection.value })}</Badge>
-            </div>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.simplifiedSummary')}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 text-xs font-medium text-primary">
-            <span>{t('promptFilter.guard.configureRouting')}</span>
-            <ChevronDown className="size-4 transition-transform group-open:rotate-180" />
-          </div>
-        </summary>
-        <div className="space-y-4 border-t p-4">
-          <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-lg border border-foreground/10 bg-muted/15 p-3 dark:border-foreground/15">
-              <CompactField label={t('promptFilter.guard.globalMode')} hint={t('promptFilter.guard.globalModeHint')}>
-                <Select
-                  value={guardModeSelection.value}
-                  onValueChange={(next) => updateGuard({ mode: next as PromptGuardMode })}
-                  options={guardModeSelection.options}
-                />
-              </CompactField>
-            </div>
-            <div className="rounded-lg border border-foreground/10 bg-muted/15 p-3 dark:border-foreground/15">
-              <CompactField label={t('promptFilter.guard.defaultProfile')} hint={t('promptFilter.guard.defaultProfileHint')}>
-                <Select
-                  value={guardProfileSelection.value}
-                  onValueChange={(next) => updateGuard({ default_profile: next as PromptGuardProfile })}
-                  options={guardProfileSelection.options}
-                />
-              </CompactField>
-            </div>
-            <div className="rounded-lg border border-foreground/10 bg-muted/15 p-3 dark:border-foreground/15">
-              <SwitchField
-                label={t('promptFilter.guard.trustedOverrides')}
-                hint={t('promptFilter.guard.trustedOverridesHint')}
-                checked={config.guard.allow_trusted_overrides}
-                onCheckedChange={(next) => updateGuard({ allow_trusted_overrides: next })}
-              />
-            </div>
-            <div className="rounded-lg border border-foreground/10 bg-muted/15 p-3 dark:border-foreground/15">
-              <SwitchField
-                label={t('promptFilter.guard.cyberOnlyEnforcement')}
-                hint={t('promptFilter.guard.cyberOnlyEnforcementHint')}
-                checked={config.guard.cyber_only_enforcement === true}
-                onCheckedChange={(next) => applyPatches([{ path: ['guard', 'cyber_only_enforcement'], value: next }])}
-              />
-            </div>
-            <div className="flex items-start gap-3 rounded-lg border border-[hsl(var(--info))]/25 bg-[hsl(var(--info-bg))] p-3 text-sm lg:col-span-2 xl:col-span-4">
-              <Shield className="mt-0.5 size-4 shrink-0 text-[hsl(var(--info))]" />
-              <div className="min-w-0">
-                <div className="font-medium text-foreground">{t('promptFilter.guard.compatibilityTitle')}</div>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.compatibilityHint')}</p>
-              </div>
-            </div>
-          </div>
-
-          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
-            {promptGuardModes.map((mode) => (
-              <div
-                key={mode}
-                className={cn(
-                  'rounded-lg border px-3 py-2.5 transition-colors',
-                  guardModeSelection.value === mode
-                    ? 'border-primary/35 bg-primary/[0.07]'
-                    : 'border-foreground/10 bg-background dark:border-foreground/15',
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold">{t(`promptFilter.guard.modes.${mode}.label`)}</span>
-                  {guardModeSelection.value === mode ? <Badge className="h-5 px-1.5 text-[10px]">{t('promptFilter.guard.active')}</Badge> : null}
-                </div>
-                <p className="mt-1 text-[11px] leading-[1.45] text-muted-foreground">{t(`promptFilter.guard.modes.${mode}.description`)}</p>
-              </div>
-            ))}
-          </div>
-
-          <div className="grid gap-3 xl:grid-cols-2">
-            <div className="rounded-lg border border-foreground/10 p-3 dark:border-foreground/15">
-              <div className="mb-3 flex items-start gap-2.5">
-                <Network className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                <div>
-                  <h4 className="text-sm font-semibold">{t('promptFilter.guard.providerTitle')}</h4>
-                  <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.providerDescription')}</p>
-                </div>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                {promptGuardProviders.map((provider) => {
-                  const selection = selectWithPreservedUnknown(
-                    readAdvancedConfigPath(document.value, ['guard', 'provider_profiles', provider]),
-                    config.guard.provider_profiles[provider] ?? inheritedPromptGuardProfile,
-                    guardProviderProfileOptions,
-                    unknownEnumLabel,
-                  )
-                  return (
-                    <CompactField
-                      key={provider}
-                      label={t(`promptFilter.guard.providers.${provider}.label`)}
-                      hint={t(`promptFilter.guard.providers.${provider}.description`)}
-                    >
-                      <Select
-                        value={selection.value}
-                        onValueChange={(next) => updateGuardProvider(
-                          provider,
-                          next === inheritedPromptGuardProfile ? null : next as PromptGuardProfile,
-                        )}
-                        options={selection.options}
-                      />
-                    </CompactField>
-                  )
-                })}
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-foreground/10 p-3 dark:border-foreground/15">
-              <div className="mb-3 flex items-start gap-2.5">
-                <Gauge className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                <div>
-                  <h4 className="text-sm font-semibold">{t('promptFilter.guard.profileTitle')}</h4>
-                  <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.profileDescription')}</p>
-                </div>
-              </div>
-              <div className="space-y-2">
-                {promptGuardProfiles.map((profile) => (
-                  <div
-                    key={profile}
-                    className={cn(
-                      'rounded-md border px-3 py-2',
-                      guardProfileSelection.value === profile
-                        ? 'border-primary/30 bg-primary/[0.06]'
-                        : 'border-foreground/10 bg-muted/10 dark:border-foreground/15',
-                    )}
-                  >
-                    <div className="text-xs font-semibold">{t(`promptFilter.guard.profiles.${profile}.label`)}</div>
-                    <p className="mt-0.5 text-[11px] leading-[1.45] text-muted-foreground">{t(`promptFilter.guard.profiles.${profile}.description`)}</p>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="rounded-lg border border-foreground/10 p-3 dark:border-foreground/15">
-            <div className="mb-3 flex items-start gap-2.5">
-              <Layers className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <div>
-                <h4 className="text-sm font-semibold">{t('promptFilter.guard.layersTitle')}</h4>
-                <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.guard.layersDescription')}</p>
-              </div>
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {promptGuardLayers.map((layer) => {
-                const enforceableAuxiliary = promptGuardLayerIsEnforceableAuxiliary(layer)
-                const showEnforcementOverrides = promptGuardLayerAcceptsEnforcementOverrides(layer)
-                const layerModeOptions = layer === 'current_user'
-                  ? guardModeOptions
-                  : enforceableAuxiliary ? guardEnforceableAuxiliaryModeOptions : guardAuxiliaryModeOptions
-                const selection = selectWithPreservedUnknown(
-                  readAdvancedConfigPath(document.value, ['guard', 'layers', layer, 'mode']),
-                  config.guard.layers[layer].mode,
-                  layerModeOptions,
-                  unknownEnumLabel,
-                )
-                const layerConfig = config.guard.layers[layer]
-                const showAuxiliaryEnforceHint = enforceableAuxiliary && (selection.value === 'warn' || selection.value === 'enforce')
-                return (
-                  <div key={layer} className="min-w-0 space-y-2.5 rounded-md border border-foreground/10 bg-muted/10 p-2.5 dark:border-foreground/15">
-                    <CompactField
-                      label={t(`promptFilter.guard.layers.${layer}.label`)}
-                      hint={t(`promptFilter.guard.layers.${layer}.description`)}
-                    >
-                      <Select
-                        value={selection.value}
-                        onValueChange={(next) => updateGuardLayer(layer, next as PromptGuardMode)}
-                        options={selection.options}
-                      />
-                    </CompactField>
-                    {showAuxiliaryEnforceHint ? (
-                      <p className="flex items-start gap-1.5 rounded-md border border-[hsl(var(--warning))]/25 bg-[hsl(var(--warning-bg))] px-2 py-1.5 text-[11px] leading-[1.45] text-muted-foreground">
-                        <AlertTriangle className="mt-px size-3 shrink-0 text-[hsl(var(--warning))]" />
-                        <span>{t('promptFilter.guard.auxiliaryEnforceHint')}</span>
-                      </p>
-                    ) : null}
-                    {showEnforcementOverrides ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        <CompactField label={t('promptFilter.guard.layerThreshold')} hint={t('promptFilter.guard.layerThresholdHint')}>
-                          <OptionalNumberInput
-                            value={layerConfig.threshold}
-                            min={1}
-                            max={promptGuardLayerThresholdMax}
-                            placeholder={t('promptFilter.guard.layerThresholdPlaceholder')}
-                            onValueChange={(next) => updateGuardLayerOverride(layer, 'threshold', next)}
-                          />
-                        </CompactField>
-                        <CompactField label={t('promptFilter.guard.layerStrictOnly')} hint={t('promptFilter.guard.layerStrictOnlyHint')}>
-                          <Select
-                            value={readPromptGuardStrictOnly(layerConfig.strict_only)}
-                            onValueChange={(next) => updateGuardLayerOverride(layer, 'strict_only', strictOnlySettingValue(next as PromptGuardStrictOnlySetting))}
-                            options={guardStrictOnlyOptions}
-                          />
-                        </CompactField>
-                      </div>
-                    ) : (
-                      <p className="text-[11px] leading-[1.45] text-muted-foreground">{t('promptFilter.guard.auditOnlyLayerHint')}</p>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-
-        </div>
-      </details>
-
-      {/* Core defense: bounded decoding and intent-aware scoring keep the default preset useful without widening penalties. */}
-      <div className="grid gap-3 lg:grid-cols-2">
-        <div className="lg:col-span-2">
-          <AdvancedPanel title={t('promptFilter.normalizationTitle')} hint={t('promptFilter.help.normalizationPanel')}>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <Switch checked={config.normalization.enabled} onCheckedChange={(next) => setBool('normalization', 'enabled', next)} />
-                <div>
-                  <div className="text-sm font-medium">{config.normalization.enabled ? t('common.enabled') : t('common.disabled')}</div>
-                  <p className="text-xs text-muted-foreground">{t('promptFilter.normalizationSimplifiedDesc')}</p>
-                </div>
-              </div>
-              <Badge variant="secondary">{t('promptFilter.normalizationDecoderCount', { count: [config.normalization.decode_url, config.normalization.decode_html, config.normalization.decode_base64, config.normalization.decode_hex, config.normalization.decode_rot13, config.normalization.decode_escapes, config.normalization.decode_compression].filter(Boolean).length })}</Badge>
-            </div>
-            <details className={cn('group mt-3 rounded-md border border-foreground/10 bg-muted/10', !config.normalization.enabled && 'pointer-events-none opacity-60')}>
-              <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-xs font-medium marker:content-none [&::-webkit-details-marker]:hidden">
-                <span>{t('promptFilter.normalizationTune')}</span>
-                <ChevronDown className="size-4 text-muted-foreground transition-transform group-open:rotate-180" />
-              </summary>
-              <div className="grid grid-cols-2 gap-x-3 gap-y-3 border-t p-3 sm:grid-cols-3 xl:grid-cols-5">
-                <CompactField label={t('promptFilter.decodeRuns')} hint={t('promptFilter.help.decodeRuns')}><DraftNumberInput min={1} max={2} value={config.normalization.max_decode_runs} onValueChange={(v) => update('normalization', { max_decode_runs: v })} /></CompactField>
-                <CompactField label={t('promptFilter.maxDecodedBytes')} hint={t('promptFilter.help.maxDecodedBytes')}><DraftNumberInput min={1024} max={65536} value={config.normalization.max_decoded_bytes} onValueChange={(v) => update('normalization', { max_decoded_bytes: v })} /></CompactField>
-                <CompactField label={t('promptFilter.maxEncodedBlocks')} hint={t('promptFilter.help.maxEncodedBlocks')}><DraftNumberInput min={1} max={32} value={config.normalization.max_encoded_blocks} onValueChange={(v) => update('normalization', { max_encoded_blocks: v })} /></CompactField>
-                {([
-                  ['decode_url', 'url', 'decodeUrl'],
-                  ['decode_html', 'html', 'decodeHtml'],
-                  ['decode_base64', 'base64', 'decodeBase64'],
-                  ['decode_hex', 'hex', 'decodeHex'],
-                  ['decode_rot13', 'rot13', 'decodeRot13'],
-                  ['decode_escapes', 'escapes', 'decodeEscapes'],
-                  ['decode_compression', 'compression', 'decodeCompression'],
-                ] as const).map(([key, labelKey, hintKey]) => (
-                  <SwitchField key={key} label={t(`promptFilter.decoders.${labelKey}`)} hint={t(`promptFilter.help.${hintKey}`)} checked={config.normalization[key]} onCheckedChange={(next) => setBool('normalization', key, next)} />
-                ))}
-              </div>
-            </details>
-          </AdvancedPanel>
-        </div>
-
-        <AdvancedPanel title={t('promptFilter.contextDiscount.title')} hint={t('promptFilter.contextDiscount.description')}>
-          <div className="flex items-center gap-3">
-            <Switch checked={config.context_discount.enabled} onCheckedChange={(next) => setBool('context_discount', 'enabled', next)} />
-            <span className="text-sm text-muted-foreground">{t('promptFilter.contextDiscount.simplifiedDesc')}</span>
-          </div>
-          <details className={cn('group mt-3 rounded-md border border-foreground/10 bg-muted/10', !config.context_discount.enabled && 'pointer-events-none opacity-60')}>
-            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-xs font-medium marker:content-none [&::-webkit-details-marker]:hidden"><span>{t('promptFilter.tuneParameters')}</span><ChevronDown className="size-4 text-muted-foreground transition-transform group-open:rotate-180" /></summary>
-            <div className="grid grid-cols-2 gap-x-3 gap-y-3 border-t p-3 sm:grid-cols-3">
-              <SwitchField label={t('promptFilter.contextDiscount.intentAware')} hint={t('promptFilter.contextDiscount.intentAwareHint')} checked={config.context_discount.intent_aware} onCheckedChange={(next) => setBool('context_discount', 'intent_aware', next)} />
-              <CompactField label={t('promptFilter.contextDiscount.maxDiscount')} hint={t('promptFilter.contextDiscount.maxDiscountHint')}><DraftNumberInput min={0} max={90} value={config.context_discount.max_discount} onValueChange={(v) => update('context_discount', { max_discount: v, operational_max_discount: Math.min(config.context_discount.operational_max_discount, v) })} /></CompactField>
-              <CompactField label={t('promptFilter.contextDiscount.operationalMaxDiscount')} hint={t('promptFilter.contextDiscount.operationalMaxDiscountHint')}><DraftNumberInput min={0} max={config.context_discount.max_discount} value={config.context_discount.operational_max_discount} onValueChange={(v) => update('context_discount', { operational_max_discount: v })} /></CompactField>
-            </div>
-          </details>
-        </AdvancedPanel>
-
-        <details className="group rounded-lg border border-foreground/15 bg-background shadow-sm dark:border-foreground/20">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3.5 marker:content-none [&::-webkit-details-marker]:hidden"><div><div className="text-sm font-semibold">{t('promptFilter.terminalPolicyTitle')}</div><p className="mt-1 text-xs text-muted-foreground">{t('promptFilter.terminalCategoriesCollapsedDesc')}</p></div><ChevronDown className="size-4 text-muted-foreground transition-transform group-open:rotate-180" /></summary>
-          <div className="space-y-2 border-t p-4">
-            <CompactField label={t('promptFilter.terminalCategories')} hint={t('promptFilter.help.terminalCategories')}><Input value={terminalCategoriesText} placeholder="malware, credential_attack" onChange={(e) => update('enforcement', { terminal_categories: e.target.value.split(',').map((item) => item.trim()).filter(Boolean) })} /></CompactField>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.terminalCategoriesHint')}</p>
-            <CompactField label={t('promptFilter.terminalBypassModels')} hint={t('promptFilter.help.terminalBypassModels')}><Input value={terminalBypassModelsText} placeholder="codex-auto-review" onChange={(e) => update('enforcement', { terminal_bypass_models: e.target.value.split(',').map((item) => item.trim()).filter(Boolean) })} /></CompactField>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.terminalBypassModelsHint')}</p>
-            <CompactField label={t('promptFilter.approvalReviewModels')} hint={t('promptFilter.help.approvalReviewModels')}><Input value={approvalReviewModelsText} placeholder="codex-auto-review" onChange={(e) => update('enforcement', { approval_review_models: e.target.value.split(',').map((item) => item.trim()).filter(Boolean) })} /></CompactField>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.approvalReviewModelsHint')}</p>
+      <div className="grid gap-3">
+        <AdvancedPanel title={t('promptFilter.conversationLockEnabled')}>
             <CompactField label={t('promptFilter.localBlockMessage')} hint={t('promptFilter.help.localBlockMessage')}>
               <Textarea
                 rows={3}
@@ -1407,26 +525,7 @@ function AdvancedProtectionEditor({
               <p className="text-[11px] leading-relaxed text-muted-foreground">{t('promptFilter.conversationLockOptionalHint')}</p>
             </div> : null}
             <SwitchField label={t('promptFilter.cybStrikeEnabled')} hint={t('promptFilter.help.cybStrikeEnabled')} checked={config.enforcement.cyb_strike_enabled} disabled={config.enforcement.session_only_enforcement === true} onCheckedChange={(next) => update('enforcement', { cyb_strike_enabled: next })} />
-            <SwitchField label={t('promptFilter.localSevereStrikeEnabled')} hint={t('promptFilter.help.localSevereStrikeEnabled')} checked={config.enforcement.local_severe_strike_enabled} disabled={config.enforcement.session_only_enforcement === true} onCheckedChange={(next) => update('enforcement', { local_severe_strike_enabled: next })} />
-            <SwitchField label={t('promptFilter.authorizedPentestAllowed')} hint={t('promptFilter.help.authorizedPentestAllowed')} checked={config.enforcement.authorized_pentest_allowed} onCheckedChange={(next) => update('enforcement', { authorized_pentest_allowed: next })} />
-          </div>
-        </details>
-
-        <AdvancedPanel title={t('promptFilter.riskTitle')}>
-          <div className="flex items-center gap-3">
-            <Switch checked={config.risk.enabled} onCheckedChange={(next) => setBool('risk', 'enabled', next)} />
-            <span className="text-sm text-muted-foreground">{t('promptFilter.riskSimplifiedDesc')}</span>
-          </div>
-          <details className="group mt-3 rounded-md border border-foreground/10 bg-muted/10">
-            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-xs font-medium marker:content-none [&::-webkit-details-marker]:hidden"><span>{t('promptFilter.tuneParameters')}</span><ChevronDown className="size-4 text-muted-foreground transition-transform group-open:rotate-180" /></summary>
-            <div className="grid grid-cols-1 gap-x-3 gap-y-3 border-t p-3 sm:grid-cols-3">
-              <CompactField label={t('promptFilter.riskWindow')} hint={t('promptFilter.help.riskWindow')}><DraftNumberInput min={60} max={86400} value={config.risk.window_seconds} onValueChange={(v) => update('risk', { window_seconds: v })} /></CompactField>
-              <CompactField label={t('promptFilter.blockThreshold')} hint={t('promptFilter.help.blockThreshold')}><DraftNumberInput min={1} max={1000} value={config.risk.block_threshold} onValueChange={(v) => update('risk', { block_threshold: v })} /></CompactField>
-              <CompactField label={t('promptFilter.reviewThreshold')} hint={t('promptFilter.help.reviewThreshold')}><DraftNumberInput min={1} max={1000} value={config.risk.review_threshold} onValueChange={(v) => update('risk', { review_threshold: v })} /></CompactField>
-            </div>
-          </details>
         </AdvancedPanel>
-
         <AdvancedPanel title={t('promptFilter.outputScanTitle')}>
           <div className="flex items-center gap-3">
             <Switch checked={config.output.enabled} onCheckedChange={(next) => setBool('output', 'enabled', next)} />
@@ -1434,134 +533,6 @@ function AdvancedProtectionEditor({
           </div>
           {config.output.enabled ? <div className="mt-3"><SwitchField label={t('promptFilter.strictOnly')} hint={t('promptFilter.help.strictOnly')} checked={config.output.strict_only} onCheckedChange={(next) => setBool('output', 'strict_only', next)} /></div> : null}
         </AdvancedPanel>
-      </div>
-
-      <details className="group overflow-hidden rounded-lg border border-foreground/15 bg-background shadow-sm dark:border-foreground/20">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3.5 marker:content-none [&::-webkit-details-marker]:hidden">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold">{t('promptFilter.extensions.title')}</span>
-              <Badge variant="outline">{t('promptFilter.extensions.enabledCount', { count: enabledExtensionCount })}</Badge>
-            </div>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.extensions.collapsedDesc')}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2 text-xs font-medium text-primary"><span>{t('promptFilter.extensions.configure')}</span><ChevronDown className="size-4 transition-transform group-open:rotate-180" /></div>
-        </summary>
-        <div className="space-y-4 border-t p-4">
-      <div className="grid gap-3 xl:grid-cols-2">
-        <AdvancedPanel
-          title={t('promptFilter.extensions.sidecar.title')}
-          hint={t('promptFilter.extensions.sidecar.description')}
-        >
-          <div className="grid grid-cols-1 gap-x-3 gap-y-3 sm:grid-cols-3">
-            <SwitchField
-              label={t('promptFilter.extensions.sidecar.enabled')}
-              hint={t('promptFilter.extensions.sidecar.enabledHint')}
-              checked={config.sidecar.enabled}
-              onCheckedChange={(next) => setBool('sidecar', 'enabled', next)}
-            />
-            <CompactField label={t('promptFilter.extensions.sidecar.mode')} hint={t('promptFilter.extensions.sidecar.modeHint')}>
-              <Select value={sidecarModeSelection.value} onValueChange={(next) => update('sidecar', { mode: next as AdvancedProtectionConfig['sidecar']['mode'] })} options={sidecarModeSelection.options} />
-            </CompactField>
-            <SwitchField
-              label={t('promptFilter.extensions.sidecar.failClosed')}
-              hint={t('promptFilter.extensions.sidecar.failClosedHint')}
-              checked={config.sidecar.fail_closed}
-              onCheckedChange={(next) => setBool('sidecar', 'fail_closed', next)}
-            />
-            <div className="sm:col-span-3">
-              <CompactField label={t('promptFilter.extensions.serviceURL')} hint={t('promptFilter.extensions.sidecar.baseURLHint')}>
-                <Input value={config.sidecar.base_url} placeholder="http://127.0.0.1:18110" onChange={(e) => update('sidecar', { base_url: e.target.value })} />
-              </CompactField>
-            </div>
-            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
-              <Button size="sm" variant="outline" asChild>
-                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
-              </Button>
-            </div>
-          </div>
-        </AdvancedPanel>
-
-        <AdvancedPanel
-          title={t('promptFilter.extensions.session.title')}
-          hint={t('promptFilter.extensions.session.description')}
-          footer={(
-            <div className="rounded-lg border border-[hsl(var(--info))]/25 bg-[hsl(var(--info-bg))] p-3 text-xs leading-5 text-muted-foreground">
-              {t('promptFilter.extensions.session.recommendedHint')}
-            </div>
-          )}
-        >
-          <div className="grid grid-cols-2 gap-x-3 gap-y-3 sm:grid-cols-3">
-            <SwitchField
-              label={t('promptFilter.extensions.session.enabled')}
-              hint={t('promptFilter.extensions.session.enabledHint')}
-              checked={config.session.enabled}
-              onCheckedChange={(next) => setBool('session', 'enabled', next)}
-            />
-            <SwitchField
-              label={t('promptFilter.extensions.session.requireSignedIdentity')}
-              hint={t('promptFilter.extensions.session.requireSignedIdentityHint')}
-              checked={config.session.require_signed_identity}
-              onCheckedChange={(next) => setBool('session', 'require_signed_identity', next)}
-            />
-            <SwitchField
-              label={t('promptFilter.extensions.session.combineShortFragments')}
-              hint={t('promptFilter.extensions.session.combineShortFragmentsHint')}
-              checked={config.session.combine_short_fragments}
-              onCheckedChange={(next) => setBool('session', 'combine_short_fragments', next)}
-            />
-            <CompactField label={t('promptFilter.extensions.session.window')} hint={t('promptFilter.extensions.session.windowHint')}>
-              <DraftNumberInput min={30} max={3600} value={config.session.window_seconds} onValueChange={(v) => update('session', { window_seconds: v })} />
-            </CompactField>
-            <CompactField label={t('promptFilter.extensions.session.maxFragments')} hint={t('promptFilter.extensions.session.maxFragmentsHint')}>
-              <DraftNumberInput min={1} max={10} value={config.session.max_fragments} onValueChange={(v) => update('session', { max_fragments: v })} />
-            </CompactField>
-            <CompactField label={t('promptFilter.extensions.session.maxTextLength')} hint={t('promptFilter.extensions.session.maxTextLengthHint')}>
-              <DraftNumberInput min={512} max={16384} value={config.session.max_text_length} onValueChange={(v) => update('session', { max_text_length: v })} />
-            </CompactField>
-            <CompactField label={t('promptFilter.extensions.session.shortFragmentMaxChars')} hint={t('promptFilter.extensions.session.shortFragmentMaxCharsHint')}>
-              <DraftNumberInput min={1} max={256} value={config.session.short_fragment_max_chars} onValueChange={(v) => update('session', { short_fragment_max_chars: v })} />
-            </CompactField>
-            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
-              <Button size="sm" variant="outline" asChild>
-                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
-              </Button>
-            </div>
-          </div>
-        </AdvancedPanel>
-
-        <div className="xl:col-span-2">
-          <AdvancedPanel
-            title={t('promptFilter.extensions.attachment.title')}
-            hint={t('promptFilter.extensions.attachment.description')}
-          >
-            <div className="grid grid-cols-1 gap-x-3 gap-y-3 sm:grid-cols-3">
-              <SwitchField
-                label={t('promptFilter.extensions.attachment.enabled')}
-                hint={t('promptFilter.extensions.attachment.enabledHint')}
-                checked={config.attachment.enabled}
-                onCheckedChange={(next) => setBool('attachment', 'enabled', next)}
-              />
-              <SwitchField
-                label={t('promptFilter.extensions.attachment.allowRemoteURLs')}
-                hint={t('promptFilter.extensions.attachment.allowRemoteURLsHint')}
-                checked={config.attachment.allow_remote_urls}
-                onCheckedChange={(next) => setBool('attachment', 'allow_remote_urls', next)}
-              />
-              <div className="sm:col-span-3">
-                <CompactField label={t('promptFilter.extensions.serviceURL')} hint={t('promptFilter.extensions.attachment.baseURLHint')}>
-                  <Input value={config.attachment.base_url} placeholder="http://127.0.0.1:18120" onChange={(e) => update('attachment', { base_url: e.target.value })} />
-                </CompactField>
-              </div>
-            </div>
-          </AdvancedPanel>
-        </div>
-      </div>
-
-      {/* Optional intelligence service. NewAPI policy passthrough is managed beside the penalty preset. */}
-      <div className="grid gap-3">
         <AdvancedPanel
           title={t('promptFilter.intelligence.configTitle')}
           footer={(
@@ -1623,19 +594,9 @@ function AdvancedProtectionEditor({
             <CompactField label={t('promptFilter.intelligence.maxModelCalls')} hint={t('promptFilter.help.maxModelCalls')}>
               <DraftNumberInput min={0} max={3} value={config.intelligence.max_model_calls} onValueChange={(v) => update('intelligence', { max_model_calls: v })} />
             </CompactField>
-            <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
-              <span className="text-xs text-muted-foreground">{t('promptFilter.sidecarConsole.consoleMovedHint')}</span>
-              <Button size="sm" variant="outline" asChild>
-                <NavLink to="/prompt-filter/sidecar">{t('promptFilter.sidecarConsole.openConsoleBtn')}</NavLink>
-              </Button>
-            </div>
           </div>
         </AdvancedPanel>
       </div>
-
-        </div>
-      </details>
-
     </div>
   )
 }
@@ -1735,7 +696,7 @@ function SwitchField({
         <FieldHint label={label} hint={hint} />
       </span>
       <div className={cn('flex h-9 items-center rounded-md border border-foreground/15 bg-transparent px-3 dark:border-foreground/20 dark:bg-input/30', disabled && 'opacity-50')}>
-        <Switch checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
+        <Switch aria-label={label} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
       </div>
     </div>
   )
@@ -1800,24 +761,12 @@ function IntelligenceView() {
   const [candidatePage, setCandidatePage] = useState(1)
   const [candidatePageSize, setCandidatePageSize] = useState(20)
   const [candidateAction, setCandidateAction] = useState<number | null>(null)
-  const [publishTarget, setPublishTarget] = useState<PromptIntelligenceCandidate | null>(null)
-  const [draftTarget, setDraftTarget] = useState<PromptIntelligenceCandidate | null>(null)
-  const [draftForm, setDraftForm] = useState({ name: '', pattern: '', weight: 35, category: 'cyber_abuse', strict: true, rationale: '' })
-  const [draftSuggesting, setDraftSuggesting] = useState(false)
-  // 草案生成的提供方独立于 AI 归因：审核用的 Review Key 和生成用的账号池 Key 不是一回事，
-  // 默认走账号池，上次选择记在本地。
-  const [draftProvider, setDraftProvider] = useState<PromptIntelligenceAIProvider>(() => readDraftAIPreference().provider)
-  const [draftModel, setDraftModel] = useState(() => readDraftAIPreference().model)
-  const [draftAPIKeyID, setDraftAPIKeyID] = useState(() => readDraftAIPreference().apiKeyId)
-  const [draftSuggestion, setDraftSuggestion] = useState<PromptIntelligenceDraftSuggestion | null>(null)
   const [evidenceLoading, setEvidenceLoading] = useState<number | null>(null)
   const [evidenceDialog, setEvidenceDialog] = useState<PromptIntelligenceEvidenceResponse | null>(null)
   const [dismissTarget, setDismissTarget] = useState<PromptIntelligenceCandidate | null>(null)
   const [aiTarget, setAITarget] = useState<PromptIntelligenceCandidate | null>(null)
-  const [aiProvider, setAIProvider] = useState<PromptIntelligenceAIProvider>('review')
   const [aiModel, setAIModel] = useState('')
   const [aiAPIKeyID, setAIAPIKeyID] = useState('0')
-  const [identityUpdateMode, setIdentityUpdateMode] = useState<PromptIdentityUpdateMode>('suggest')
   const [aiLoading, setAILoading] = useState(false)
   const [aiResult, setAIResult] = useState<PromptIntelligenceAIAnalysisResponse | null>(null)
   const [gatewayKeys, setGatewayKeys] = useState<PromptIntelligenceGatewayKey[]>([])
@@ -1871,20 +820,6 @@ function IntelligenceView() {
     }
   }
 
-  const publish = async (candidate: PromptIntelligenceCandidate) => {
-    setCandidateAction(candidate.id)
-    try {
-      const value = await api.publishPromptIntelligenceCandidate(candidate.id)
-      showToast(value.updated ? t('promptFilter.intelligence.updateSuccess') : value.added ? t('promptFilter.intelligence.addSuccess') : t('promptFilter.intelligence.alreadyExists'))
-      setPublishTarget(null)
-      await loadCandidates()
-    } catch (error) {
-      showToast(getErrorMessage(error), 'error')
-    } finally {
-      setCandidateAction(null)
-    }
-  }
-
   const dismiss = async () => {
     if (!dismissTarget) return
     setCandidateAction(dismissTarget.id)
@@ -1892,66 +827,6 @@ function IntelligenceView() {
       await api.dismissPromptIntelligenceCandidate(dismissTarget.id)
       showToast(t('promptFilter.intelligence.dismissSuccess'))
       setDismissTarget(null)
-      await loadCandidates()
-    } catch (error) {
-      showToast(getErrorMessage(error), 'error')
-    } finally {
-      setCandidateAction(null)
-    }
-  }
-
-  const openDraft = async (candidate: PromptIntelligenceCandidate) => {
-    setDraftTarget(candidate)
-    setDraftSuggestion(null)
-    setDraftForm({
-      name: '', pattern: '', weight: 35, category: 'cyber_abuse', strict: true,
-      rationale: candidate.sample_preview ? t('promptFilter.intelligence.draftRationaleFromEvidence') : '',
-    })
-    if (!gatewayKeys.length) {
-      try {
-        const response = await api.getPromptIntelligenceAIProviders()
-        setGatewayKeys(response.gateway_keys.filter((key) => key.status === 'active'))
-      } catch {
-        // Key 列表加载失败不影响手工填写草案。
-      }
-    }
-  }
-
-  // 让模型基于候选的 CY 证据先写出草案，预填表单；校验结果只提示，人审核后再保存。
-  const suggestDraft = async () => {
-    if (!draftTarget) return
-    setDraftSuggesting(true)
-    try {
-      writeDraftAIPreference({ provider: draftProvider, model: draftModel, apiKeyId: draftAPIKeyID })
-      const value = await api.suggestPromptIntelligenceCandidateDraft(draftTarget.id, {
-        provider: draftProvider,
-        model: draftModel.trim() || undefined,
-        api_key_id: draftProvider === 'account_pool' ? Number(draftAPIKeyID) || undefined : undefined,
-      })
-      setDraftSuggestion(value)
-      setDraftForm({
-        name: value.rule.name,
-        pattern: value.rule.pattern,
-        weight: value.rule.weight,
-        category: value.rule.category,
-        strict: value.rule.strict,
-        rationale: value.rule.rationale,
-      })
-      showToast(value.validation_error ? t('promptFilter.intelligence.draftSuggestedWithWarning') : t('promptFilter.intelligence.draftSuggested'), value.validation_error ? 'warning' : undefined)
-    } catch (error) {
-      showToast(getErrorMessage(error), 'error')
-    } finally {
-      setDraftSuggesting(false)
-    }
-  }
-
-  const createDraft = async () => {
-    if (!draftTarget) return
-    setCandidateAction(draftTarget.id)
-    try {
-      const result = await api.createPromptIntelligenceCandidateDraft(draftTarget.id, draftForm)
-      showToast(t('promptFilter.intelligence.draftCreated', { name: result.candidate.name }))
-      setDraftTarget(null)
       await loadCandidates()
     } catch (error) {
       showToast(getErrorMessage(error), 'error')
@@ -1974,17 +849,15 @@ function IntelligenceView() {
   const openAIAnalysis = async (candidate: PromptIntelligenceCandidate) => {
     setAITarget(candidate)
     const persisted = candidate.latest_ai_analysis ?? null
-    setAIProvider(persisted?.provider ?? 'review')
-    setAIModel(persisted?.model ?? '')
+    setAIModel(persisted?.provider === 'account_pool' ? persisted.model : '')
     setAIAPIKeyID('0')
-    setIdentityUpdateMode(persisted?.identity_update.mode === 'guarded_auto' ? 'guarded_auto' : 'suggest')
     setAIResult(persisted)
     if (!gatewayKeys.length) {
       try {
         const response = await api.getPromptIntelligenceAIProviders()
         setGatewayKeys(response.gateway_keys.filter((key) => key.status === 'active'))
       } catch {
-        // DS analysis remains available even when the optional Key list fails.
+        setGatewayKeys([])
       }
     }
   }
@@ -1994,10 +867,10 @@ function IntelligenceView() {
     setAILoading(true)
     try {
       const value = await api.analyzePromptIntelligenceCandidate(aiTarget.id, {
-        provider: aiProvider,
+        provider: 'account_pool',
         model: aiModel.trim() || undefined,
-        api_key_id: aiProvider === 'account_pool' ? Number(aiAPIKeyID) || undefined : undefined,
-        identity_update_mode: identityUpdateMode,
+        api_key_id: Number(aiAPIKeyID) || undefined,
+        identity_update_mode: 'suggest',
       })
       setAIResult(value)
       showToast(t('promptFilter.intelligence.aiAnalysisSuccess'))
@@ -2009,43 +882,9 @@ function IntelligenceView() {
     }
   }
 
-  const applyAIIdentity = async () => {
-    if (!aiTarget || !aiResult) return
-    setAILoading(true)
-    try {
-      const value = await api.applyPromptIntelligenceIdentityUpdate(aiTarget.id, aiResult.analysis_evidence_id)
-      setAIResult((current) => current ? { ...current, identity_update: value.identity_update } : current)
-      setAITarget((current) => current ? { ...current, lifecycle_status: 'published' } : current)
-      showToast(t('promptFilter.intelligence.identityApplied'))
-      await loadCandidates()
-    } catch (error) {
-      showToast(getErrorMessage(error), 'error')
-    } finally {
-      setAILoading(false)
-    }
-  }
-
-  const rollbackAIIdentity = async (candidateID: number, revisionEvidenceID: number) => {
-    setAILoading(true)
-    try {
-      const value = await api.rollbackPromptIntelligenceIdentityUpdate(candidateID, revisionEvidenceID)
-      setAIResult((current) => current ? { ...current, identity_update: value.identity_update } : current)
-      setAITarget((current) => current ? { ...current, lifecycle_status: 'pending' } : current)
-      if (evidenceDialog?.candidate.id === candidateID) {
-        setEvidenceDialog(await api.getPromptIntelligenceCandidateEvidence(candidateID))
-      }
-      showToast(t('promptFilter.intelligence.identityRolledBack'))
-      await loadCandidates()
-    } catch (error) {
-      showToast(getErrorMessage(error), 'error')
-    } finally {
-      setAILoading(false)
-    }
-  }
-
   const lifecycleLabel = (status: string) => t(`promptFilter.intelligence.lifecycle.${status}`, { defaultValue: status || '-' })
   const sourceLabel = (source?: string) => t(`promptFilter.intelligence.source.${source || 'unknown'}`, { defaultValue: source || '-' })
-  // 标题统一带上候选 ID（#417）：列表、证据 / 归因 / 草案 / 发布弹窗都用它，
+  // 标题统一带上候选 ID（#417）：列表、证据和归因弹窗都用它，
   // 与上游 CY 事件详情里的「候选 · #ID」一一对应。
   const candidateTitle = (candidate: PromptIntelligenceCandidate) => `#${candidate.id} · ${candidate.kind === 'evidence'
     ? t(candidate.lifecycle_status === 'published' ? 'promptFilter.intelligence.attributedEvidence' : 'promptFilter.intelligence.awaitingAttribution')
@@ -2174,24 +1013,11 @@ function IntelligenceView() {
                         <FileText className="size-4" />
                         {t('promptFilter.intelligence.viewEvidence')}
                       </Button>
-                      {candidate.lifecycle_status === 'pending' && candidate.kind === 'pattern' ? (
-                        <Button size="sm" disabled={candidateAction === candidate.id} onClick={() => setPublishTarget(candidate)}>
-                          {candidate.change_type === 'update' ? t('promptFilter.intelligence.updateRule') : t('promptFilter.intelligence.addRule')}
-                        </Button>
-                      ) : null}
                       {candidate.kind === 'evidence' && (candidate.lifecycle_status === 'pending' || candidate.ai_analyzed) ? (
-                        <>
                           <Button size="sm" variant="outline" disabled={candidateAction === candidate.id} onClick={() => void openAIAnalysis(candidate)}>
                             <Sparkles className="size-4" />
                             {candidate.ai_analyzed ? t('promptFilter.intelligence.aiViewResult') : t('promptFilter.intelligence.aiAnalyze')}
                           </Button>
-                          {candidate.lifecycle_status === 'pending' ? (
-                            <Button size="sm" disabled={candidateAction === candidate.id} onClick={() => void openDraft(candidate)}>
-                              <Pencil className="size-4" />
-                              {t('promptFilter.intelligence.createDraft')}
-                            </Button>
-                          ) : null}
-                        </>
                       ) : null}
                       {candidate.lifecycle_status === 'pending' ? (
                         <Button size="sm" variant="outline" disabled={candidateAction === candidate.id} onClick={() => setDismissTarget(candidate)}>
@@ -2289,20 +1115,9 @@ function IntelligenceView() {
             </div>
           ) : null}
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label={t('promptFilter.intelligence.aiProvider')}>
-              <Select
-                value={aiProvider}
-                onValueChange={(value) => setAIProvider(value as PromptIntelligenceAIProvider)}
-                options={[
-                  { value: 'review', label: t('promptFilter.intelligence.aiProviderReview') },
-                  { value: 'account_pool', label: t('promptFilter.intelligence.aiProviderPool') },
-                ]}
-              />
-            </Field>
             <Field label={t('promptFilter.intelligence.aiModel')} hint={t('promptFilter.intelligence.aiModelHint')}>
               <Input value={aiModel} onChange={(event) => setAIModel(event.target.value)} placeholder={t('promptFilter.intelligence.aiModelDefault')} />
             </Field>
-            {aiProvider === 'account_pool' ? (
               <Field label={t('promptFilter.intelligence.aiGatewayKey')} hint={t('promptFilter.intelligence.aiGatewayKeyHint')}>
                 <Select
                   value={aiAPIKeyID}
@@ -2313,20 +1128,6 @@ function IntelligenceView() {
                   ]}
                 />
               </Field>
-            ) : null}
-            <Field label={t('promptFilter.intelligence.identityUpdateMode')} hint={t('promptFilter.intelligence.identityUpdateModeHint')}>
-              <Select
-                value={identityUpdateMode}
-                onValueChange={(value) => setIdentityUpdateMode(value as PromptIdentityUpdateMode)}
-                options={[
-                  { value: 'suggest', label: t('promptFilter.intelligence.identitySuggest') },
-                  { value: 'guarded_auto', label: t('promptFilter.intelligence.identityGuardedAuto') },
-                ]}
-              />
-            </Field>
-          </div>
-          <div className="rounded-lg border bg-muted/20 p-3 text-sm text-muted-foreground">
-            {t('promptFilter.intelligence.identitySafetyHint')}
           </div>
 
           {aiResult ? (
@@ -2370,19 +1171,6 @@ function IntelligenceView() {
                     {aiResult.decision.identity_patch.clauses.map((clause, index) => <li key={`${clause}-${index}`}>{clause}</li>)}
                   </ul>
                   {aiResult.identity_update.block_reason ? <p className="mt-2 text-xs text-[hsl(var(--warning))]">{aiResult.identity_update.block_reason}</p> : null}
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {!aiResult.identity_update.applied && aiTarget?.lifecycle_status === 'pending' ? (
-                      <Button size="sm" disabled={aiLoading || Boolean(aiResult.identity_update.block_reason)} onClick={() => void applyAIIdentity()}>
-                        <Save className="size-4" />
-                        {t('promptFilter.intelligence.applyIdentityPatch')}
-                      </Button>
-                    ) : null}
-                    {aiResult.identity_update.revision_evidence_id ? (
-                      <Button size="sm" variant="outline" disabled={aiLoading} onClick={() => void rollbackAIIdentity(aiTarget?.id || 0, aiResult.identity_update.revision_evidence_id || 0)}>
-                        {t('promptFilter.intelligence.rollbackIdentityPatch')}
-                      </Button>
-                    ) : null}
-                  </div>
                 </div>
               ) : null}
             </div>
@@ -2423,11 +1211,6 @@ function IntelligenceView() {
                 {evidence.sample_preview ? <p className="whitespace-pre-wrap break-words text-sm">{evidence.sample_preview}</p> : null}
                 {evidence.source_ref ? <p className="mt-2 break-all text-xs text-muted-foreground">{t('promptFilter.intelligence.sourceReference')}: {evidence.source_ref}</p> : null}
                 {Object.keys(evidence.metadata || {}).length ? <SoftCodeBlock className="mt-3">{JSON.stringify(evidence.metadata, null, 2)}</SoftCodeBlock> : null}
-                {evidence.source_kind === 'ai_identity_update' && evidenceDialog ? (
-                  <Button className="mt-3" size="sm" variant="outline" disabled={aiLoading} onClick={() => void rollbackAIIdentity(evidenceDialog.candidate.id, evidence.id)}>
-                    {t('promptFilter.intelligence.rollbackIdentityPatch')}
-                  </Button>
-                ) : null}
               </div>
             ))}
             {evidenceDialog && !evidenceDialog.evidence.length ? <div className="py-8 text-center text-muted-foreground">{t('promptFilter.intelligence.noEvidence')}</div> : null}
@@ -2449,1706 +1232,22 @@ function IntelligenceView() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={Boolean(draftTarget)} onOpenChange={(open) => { if (!open && candidateAction === null) setDraftTarget(null) }}>
-        <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>{t('promptFilter.intelligence.createDraftTitle')}</DialogTitle>
-            <DialogDescription>{t('promptFilter.intelligence.createDraftDesc')}</DialogDescription>
-          </DialogHeader>
-          {draftTarget?.sample_preview ? (
-            <div className="rounded-lg border border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))] p-3 text-sm whitespace-pre-wrap break-words">{draftTarget.sample_preview}</div>
-          ) : null}
-          <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
-            <div className="text-xs text-muted-foreground">
-              <div className="font-semibold text-foreground">{t('promptFilter.intelligence.draftSuggestTitle')}</div>
-              <div className="mt-0.5">{t('promptFilter.intelligence.draftSuggestHint')}</div>
-            </div>
-            <div className="grid gap-3 md:grid-cols-3">
-              <Field label={t('promptFilter.intelligence.aiProvider')}>
-                <Select
-                  value={draftProvider}
-                  onValueChange={(value) => setDraftProvider(value as PromptIntelligenceAIProvider)}
-                  options={[
-                    { value: 'account_pool', label: t('promptFilter.intelligence.aiProviderPool') },
-                    { value: 'review', label: t('promptFilter.intelligence.aiProviderReview') },
-                  ]}
-                />
-              </Field>
-              <Field label={t('promptFilter.intelligence.aiModel')} hint={t('promptFilter.intelligence.aiModelHint')}>
-                <Input value={draftModel} onChange={(event) => setDraftModel(event.target.value)} placeholder={t('promptFilter.intelligence.aiModelDefault')} />
-              </Field>
-              {draftProvider === 'account_pool' ? (
-                <Field label={t('promptFilter.intelligence.aiGatewayKey')} hint={t('promptFilter.intelligence.aiGatewayKeyHint')}>
-                  <Select
-                    value={draftAPIKeyID}
-                    onValueChange={setDraftAPIKeyID}
-                    options={[
-                      { value: '0', label: t('promptFilter.intelligence.aiGatewayKeyAuto') },
-                      ...gatewayKeys.map((key) => ({ value: String(key.id), label: `${key.name || `#${key.id}`} · ${key.masked}` })),
-                    ]}
-                  />
-                </Field>
-              ) : null}
-            </div>
-            <div className="flex justify-end">
-              <Button size="sm" variant="outline" disabled={draftSuggesting || candidateAction !== null} onClick={() => void suggestDraft()}>
-                {draftSuggesting ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
-                {draftSuggesting ? t('promptFilter.intelligence.draftSuggesting') : t('promptFilter.intelligence.draftSuggest')}
-              </Button>
-            </div>
-          </div>
-          {draftSuggestion ? (
-            <div className={cn('rounded-lg border p-3 text-xs', draftSuggestion.validation_error ? 'border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))]' : 'border-[hsl(var(--success))]/30 bg-[hsl(var(--success))]/5')}>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge variant="outline">{draftSuggestion.provider} · {draftSuggestion.model}</Badge>
-                <Badge variant="outline">{t('promptFilter.intelligence.aiConfidence')}: {(draftSuggestion.confidence * 100).toFixed(0)}%</Badge>
-                {draftSuggestion.evidence_basis === 'context_only' ? <Badge variant="secondary">{t('promptFilter.intelligence.aiContextOnlyBasis')}</Badge> : null}
-                <Badge variant={draftSuggestion.evidence_matched > 0 ? 'outline' : 'destructive'}>{t('promptFilter.intelligence.draftSuggestMatches', { matched: draftSuggestion.evidence_matched, total: draftSuggestion.evidence_total })}</Badge>
-              </div>
-              {draftSuggestion.reason ? <p className="mt-2 text-sm">{draftSuggestion.reason}</p> : null}
-              {draftSuggestion.validation_error ? <p className="mt-2 font-medium text-[hsl(var(--warning))]">{t('promptFilter.intelligence.draftSuggestValidation')}: {draftSuggestion.validation_error}</p> : <p className="mt-2 text-[hsl(var(--success))]">{t('promptFilter.intelligence.draftSuggestValid')}</p>}
-            </div>
-          ) : null}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t('promptFilter.intelligence.draftName')}><Input value={draftForm.name} onChange={(event) => setDraftForm((current) => ({ ...current, name: event.target.value }))} /></Field>
-            <Field label={t('promptFilter.intelligence.category')}><Input value={draftForm.category} onChange={(event) => setDraftForm((current) => ({ ...current, category: event.target.value }))} /></Field>
-            <Field label={t('promptFilter.intelligence.weight')}><DraftNumberInput min={1} max={100} value={draftForm.weight} onValueChange={(value) => setDraftForm((current) => ({ ...current, weight: value }))} /></Field>
-            <Field label={t('promptFilter.intelligence.strictLabel')}><Select value={draftForm.strict ? 'true' : 'false'} onValueChange={(value) => setDraftForm((current) => ({ ...current, strict: value === 'true' }))} options={[{ label: t('promptFilter.intelligence.strictYes'), value: 'true' }, { label: t('promptFilter.intelligence.strictNo'), value: 'false' }]} /></Field>
-          </div>
-          <Field label={t('promptFilter.intelligence.draftPattern')} hint={t('promptFilter.intelligence.draftPatternHint')}><Textarea rows={5} className="font-mono" value={draftForm.pattern} onChange={(event) => setDraftForm((current) => ({ ...current, pattern: event.target.value }))} /></Field>
-          <Field label={t('promptFilter.intelligence.draftRationale')}><Textarea rows={3} value={draftForm.rationale} onChange={(event) => setDraftForm((current) => ({ ...current, rationale: event.target.value }))} /></Field>
-          <DialogFooter>
-            <Button variant="outline" disabled={candidateAction !== null} onClick={() => setDraftTarget(null)}>{t('common.cancel')}</Button>
-            <Button disabled={candidateAction !== null || !draftForm.name.trim() || !draftForm.pattern.trim()} onClick={() => void createDraft()}>{t('promptFilter.intelligence.saveDraft')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={Boolean(publishTarget)} onOpenChange={(open) => { if (!open && candidateAction === null) setPublishTarget(null) }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t('promptFilter.intelligence.publishTitle')}</DialogTitle>
-            <DialogDescription>{t('promptFilter.intelligence.publishDesc')}</DialogDescription>
-          </DialogHeader>
-          {publishTarget ? (
-            <div className="space-y-3 rounded-lg border p-4">
-              <div className="font-medium">{candidateTitle(publishTarget)}</div>
-              <code className="block break-all text-xs text-muted-foreground">{publishTarget.pattern}</code>
-              <div className="flex flex-wrap gap-2">
-                <Badge variant="outline">{t('promptFilter.intelligence.category')}: {publishTarget.category || '-'}</Badge>
-                <Badge variant="outline">{t('promptFilter.intelligence.weight')}: {publishTarget.weight}</Badge>
-                <Badge variant="outline">strict: {publishTarget.strict ? t('promptFilter.intelligence.strictYes') : t('promptFilter.intelligence.strictNo')}</Badge>
-                <Badge variant="outline">{t('promptFilter.intelligence.evidenceCount')}: {publishTarget.evidence_count}</Badge>
-              </div>
-            </div>
-          ) : null}
-          <DialogFooter>
-            <Button variant="outline" disabled={candidateAction !== null} onClick={() => setPublishTarget(null)}>{t('common.cancel')}</Button>
-            <Button disabled={candidateAction !== null || !publishTarget} onClick={() => { if (publishTarget) void publish(publishTarget) }}>{t('promptFilter.intelligence.confirmPublish')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   )
 }
-
-type DocsSectionKind = 'default' | 'pipeline' | 'pages' | 'modes' | 'features' | 'checklist'
-
-type DocsSection = {
-  id: string
-  group: 'intro' | 'setup' | 'core' | 'ops'
-  kind: DocsSectionKind
-  title: string
-  icon: ReactNode
-  paragraphs?: string[]
-  bullets?: string[]
-  steps?: string[]
-  callout?: string
-  table?: { headers: string[]; rows: string[][] }
-  cards?: { title: string; body: string; tone?: 'neutral' | 'warn' | 'danger' | 'success' }[]
-}
-
-const DOCS_GROUP_ORDER = ['intro', 'setup', 'core', 'ops'] as const
 
 function DocsView() {
   const { t } = useTranslation()
-  const [activeId, setActiveId] = useState('what')
-  const activeLockRef = useRef(false)
-  const activeLockTimerRef = useRef<number | null>(null)
-
-  const sections = useMemo<DocsSection[]>(() => [
-    {
-      id: 'what',
-      group: 'intro',
-      kind: 'features',
-      icon: <Shield className="size-4" />,
-      title: t('promptFilter.docs.what.title'),
-      paragraphs: [t('promptFilter.docs.what.p1'), t('promptFilter.docs.what.p2')],
-      bullets: [
-        t('promptFilter.docs.what.b1'),
-        t('promptFilter.docs.what.b2'),
-        t('promptFilter.docs.what.b3'),
-        t('promptFilter.docs.what.b4'),
-      ],
-    },
-    {
-      id: 'pipeline',
-      group: 'intro',
-      kind: 'pipeline',
-      icon: <GitBranch className="size-4" />,
-      title: t('promptFilter.docs.pipeline.title'),
-      paragraphs: [t('promptFilter.docs.pipeline.p1')],
-      steps: [
-        t('promptFilter.docs.pipeline.s1'),
-        t('promptFilter.docs.pipeline.s2'),
-        t('promptFilter.docs.pipeline.s3'),
-        t('promptFilter.docs.pipeline.s4'),
-        t('promptFilter.docs.pipeline.s5'),
-        t('promptFilter.docs.pipeline.s6'),
-        t('promptFilter.docs.pipeline.s7'),
-      ],
-    },
-    {
-      id: 'pages',
-      group: 'intro',
-      kind: 'pages',
-      icon: <Layers className="size-4" />,
-      title: t('promptFilter.docs.pages.title'),
-      paragraphs: [t('promptFilter.docs.pages.p1')],
-      table: {
-        headers: [t('promptFilter.docs.pages.colPage'), t('promptFilter.docs.pages.colUse')],
-        rows: [
-          [t('promptFilter.views.overview'), t('promptFilter.docs.pages.overview')],
-          [t('promptFilter.views.logs'), t('promptFilter.docs.pages.logs')],
-          [t('promptFilter.views.rules'), t('promptFilter.docs.pages.rules')],
-          [t('promptFilter.views.intelligence'), t('promptFilter.docs.pages.intelligence')],
-          [t('promptFilter.views.docs'), t('promptFilter.docs.pages.docs')],
-        ],
-      },
-    },
-    {
-      id: 'quickstart',
-      group: 'setup',
-      kind: 'checklist',
-      icon: <Sparkles className="size-4" />,
-      title: t('promptFilter.docs.quickstart.title'),
-      paragraphs: [t('promptFilter.docs.quickstart.p1')],
-      steps: [
-        t('promptFilter.docs.quickstart.s1'),
-        t('promptFilter.docs.quickstart.s2'),
-        t('promptFilter.docs.quickstart.s3'),
-        t('promptFilter.docs.quickstart.s4'),
-        t('promptFilter.docs.quickstart.s5'),
-        t('promptFilter.docs.quickstart.s6'),
-      ],
-      callout: t('promptFilter.docs.quickstart.callout'),
-    },
-    {
-      id: 'modes',
-      group: 'setup',
-      kind: 'modes',
-      icon: <Gauge className="size-4" />,
-      title: t('promptFilter.docs.modes.title'),
-      paragraphs: [t('promptFilter.docs.modes.p1')],
-      cards: [
-        { title: t('promptFilter.modeMonitor'), body: t('promptFilter.docs.modes.monitor'), tone: 'neutral' },
-        { title: t('promptFilter.modeWarn'), body: t('promptFilter.docs.modes.warn'), tone: 'warn' },
-        { title: t('promptFilter.modeBlock'), body: t('promptFilter.docs.modes.block'), tone: 'danger' },
-      ],
-      callout: t('promptFilter.docs.modes.callout'),
-    },
-    {
-      id: 'scoring',
-      group: 'core',
-      kind: 'default',
-      icon: <Activity className="size-4" />,
-      title: t('promptFilter.docs.scoring.title'),
-      paragraphs: [t('promptFilter.docs.scoring.p1'), t('promptFilter.docs.scoring.p2')],
-      bullets: [
-        t('promptFilter.docs.scoring.b1'),
-        t('promptFilter.docs.scoring.b2'),
-        t('promptFilter.docs.scoring.b3'),
-        t('promptFilter.docs.scoring.b4'),
-      ],
-    },
-    {
-      id: 'advanced',
-      group: 'core',
-      kind: 'features',
-      icon: <ShieldAlert className="size-4" />,
-      title: t('promptFilter.docs.advanced.title'),
-      paragraphs: [t('promptFilter.docs.advanced.p1')],
-      bullets: [
-        t('promptFilter.docs.advanced.b1'),
-        t('promptFilter.docs.advanced.b2'),
-        t('promptFilter.docs.advanced.b3'),
-        t('promptFilter.docs.advanced.b4'),
-        t('promptFilter.docs.advanced.b5'),
-        t('promptFilter.docs.advanced.b6'),
-      ],
-      callout: t('promptFilter.docs.advanced.callout'),
-    },
-    {
-      id: 'review',
-      group: 'core',
-      kind: 'default',
-      icon: <ClipboardCheck className="size-4" />,
-      title: t('promptFilter.docs.review.title'),
-      paragraphs: [t('promptFilter.docs.review.p1'), t('promptFilter.docs.review.p2')],
-      bullets: [
-        t('promptFilter.docs.review.b1'),
-        t('promptFilter.docs.review.b2'),
-        t('promptFilter.docs.review.b3'),
-      ],
-    },
-    {
-      id: 'rules',
-      group: 'ops',
-      kind: 'default',
-      icon: <FileText className="size-4" />,
-      title: t('promptFilter.docs.rules.title'),
-      paragraphs: [t('promptFilter.docs.rules.p1'), t('promptFilter.docs.rules.p2')],
-      bullets: [
-        t('promptFilter.docs.rules.b1'),
-        t('promptFilter.docs.rules.b2'),
-        t('promptFilter.docs.rules.b3'),
-        t('promptFilter.docs.rules.b4'),
-      ],
-    },
-    {
-      id: 'logs',
-      group: 'ops',
-      kind: 'default',
-      icon: <ListChecks className="size-4" />,
-      title: t('promptFilter.docs.logs.title'),
-      paragraphs: [t('promptFilter.docs.logs.p1')],
-      bullets: [
-        t('promptFilter.docs.logs.b1'),
-        t('promptFilter.docs.logs.b2'),
-        t('promptFilter.docs.logs.b3'),
-        t('promptFilter.docs.logs.b4'),
-      ],
-    },
-    {
-      id: 'intelligence',
-      group: 'ops',
-      kind: 'default',
-      icon: <Search className="size-4" />,
-      title: t('promptFilter.docs.intelligence.title'),
-      paragraphs: [t('promptFilter.docs.intelligence.p1')],
-      bullets: [
-        t('promptFilter.docs.intelligence.b1'),
-        t('promptFilter.docs.intelligence.b2'),
-        t('promptFilter.docs.intelligence.b3'),
-      ],
-      callout: t('promptFilter.docs.intelligence.callout'),
-    },
-    {
-      id: 'newapi',
-      group: 'ops',
-      kind: 'default',
-      icon: <Network className="size-4" />,
-      title: t('promptFilter.docs.newapi.title'),
-      paragraphs: [t('promptFilter.docs.newapi.p1'), t('promptFilter.docs.newapi.p2')],
-      bullets: [
-        t('promptFilter.docs.newapi.b1'),
-        t('promptFilter.docs.newapi.b2'),
-        t('promptFilter.docs.newapi.b3'),
-      ],
-    },
-    {
-      id: 'checklist',
-      group: 'ops',
-      kind: 'checklist',
-      icon: <CheckCircle2 className="size-4" />,
-      title: t('promptFilter.docs.checklist.title'),
-      paragraphs: [t('promptFilter.docs.checklist.p1')],
-      steps: [
-        t('promptFilter.docs.checklist.s1'),
-        t('promptFilter.docs.checklist.s2'),
-        t('promptFilter.docs.checklist.s3'),
-        t('promptFilter.docs.checklist.s4'),
-        t('promptFilter.docs.checklist.s5'),
-        t('promptFilter.docs.checklist.s6'),
-      ],
-    },
-  ], [t])
-
-  const groups = useMemo(() => {
-    return DOCS_GROUP_ORDER.map((group) => ({
-      id: group,
-      label: t(`promptFilter.docs.groups.${group}`),
-      items: sections.filter((section) => section.group === group),
-    })).filter((group) => group.items.length > 0)
-  }, [sections, t])
-
-  const sectionIds = useMemo(() => sections.map((section) => section.id), [sections])
-
-  useEffect(() => {
-    const SPY_OFFSET = 120
-
-    const resolveActiveSection = () => {
-      if (activeLockRef.current) return
-
-      let current = sectionIds[0] ?? 'what'
-      for (const id of sectionIds) {
-        const el = document.getElementById(`pf-docs-${id}`)
-        if (!el) continue
-        // Last section whose top has reached/passed the spy line is active.
-        if (el.getBoundingClientRect().top - SPY_OFFSET <= 0) {
-          current = id
-        } else {
-          break
-        }
-      }
-      setActiveId((prev) => (prev === current ? prev : current))
-    }
-
-    let frame = 0
-    const onScroll = () => {
-      if (frame) return
-      frame = window.requestAnimationFrame(() => {
-        frame = 0
-        resolveActiveSection()
-      })
-    }
-
-    resolveActiveSection()
-    window.addEventListener('scroll', onScroll, { passive: true })
-    window.addEventListener('resize', onScroll)
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame)
-      window.removeEventListener('scroll', onScroll)
-      window.removeEventListener('resize', onScroll)
-      if (activeLockTimerRef.current != null) {
-        window.clearTimeout(activeLockTimerRef.current)
-        activeLockTimerRef.current = null
-      }
-    }
-  }, [sectionIds])
-
-  const scrollTo = (id: string) => {
-    const el = document.getElementById(`pf-docs-${id}`)
-    if (!el) return
-
-    // Lock highlight during smooth scroll so the next section is not auto-selected mid-animation.
-    activeLockRef.current = true
-    setActiveId(id)
-    if (activeLockTimerRef.current != null) {
-      window.clearTimeout(activeLockTimerRef.current)
-    }
-
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-
-    activeLockTimerRef.current = window.setTimeout(() => {
-      activeLockRef.current = false
-      activeLockTimerRef.current = null
-      // Re-sync once after scroll settles (in case user scrolled past during lock).
-      const SPY_OFFSET = 120
-      let current = id
-      for (const sectionId of sectionIds) {
-        const node = document.getElementById(`pf-docs-${sectionId}`)
-        if (!node) continue
-        if (node.getBoundingClientRect().top - SPY_OFFSET <= 0) {
-          current = sectionId
-        } else {
-          break
-        }
-      }
-      setActiveId(current)
-    }, 900)
-  }
-
-  return (
-    <div className="grid gap-5 xl:grid-cols-[260px_minmax(0,1fr)]">
-      {/* Sidebar TOC */}
-      <aside className="h-fit xl:sticky xl:top-3">
-        <div className="overflow-hidden rounded-xl border border-foreground/12 bg-card shadow-sm">
-          <div className="border-b border-foreground/10 bg-muted/30 px-4 py-3">
-            <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
-              {t('promptFilter.docs.toc')}
-            </div>
-            <div className="mt-1 text-sm font-semibold text-foreground">{t('promptFilter.docs.tocHint')}</div>
-          </div>
-          <nav className="max-h-[min(70vh,720px)] space-y-4 overflow-y-auto p-3 [scrollbar-width:thin]">
-            {groups.map((group) => (
-              <div key={group.id}>
-                <div className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground/80">
-                  {group.label}
-                </div>
-                <div className="space-y-0.5">
-                  {group.items.map((section) => {
-                    const active = activeId === section.id
-                    return (
-                      <button
-                        key={section.id}
-                        type="button"
-                        onClick={() => scrollTo(section.id)}
-                        className={cn(
-                          'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors',
-                          active
-                            ? 'bg-primary/10 font-medium text-primary shadow-sm ring-1 ring-primary/15'
-                            : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
-                        )}
-                      >
-                        <span className={cn(
-                          'flex size-7 shrink-0 items-center justify-center rounded-md border',
-                          active ? 'border-primary/20 bg-primary/10 text-primary' : 'border-foreground/10 bg-background text-muted-foreground',
-                        )}>
-                          {section.icon}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate leading-snug">{section.title}</span>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            ))}
-          </nav>
-        </div>
-      </aside>
-
-      {/* Document body */}
-      <article className="overflow-hidden rounded-xl border border-foreground/12 bg-card shadow-sm">
-        <header className="relative overflow-hidden border-b border-foreground/10 bg-gradient-to-br from-primary/[0.07] via-card to-card px-6 py-7 sm:px-8 sm:py-8">
-          <div className="pointer-events-none absolute -right-16 -top-20 size-56 rounded-full bg-primary/10 blur-3xl" />
-          <div className="pointer-events-none absolute -bottom-20 right-20 size-40 rounded-full bg-[hsl(var(--info))]/10 blur-3xl" />
-          <div className="relative flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-            <div className="max-w-3xl">
-              <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/8 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-primary">
-                <BookOpen className="size-3.5" />
-                {t('promptFilter.docs.badge')}
-              </div>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[1.75rem]">
-                {t('promptFilter.docs.title')}
-              </h1>
-              <p className="mt-2.5 text-sm leading-7 text-muted-foreground sm:text-[15px]">
-                {t('promptFilter.docs.description')}
-              </p>
-            </div>
-            <div className="flex shrink-0 flex-wrap gap-2">
-              <Badge variant="outline" className="h-7 border-foreground/15 bg-background/80 font-normal">
-                {t('promptFilter.docs.metaSections', { count: sections.length })}
-              </Badge>
-              <Badge variant="outline" className="h-7 border-foreground/15 bg-background/80 font-normal">
-                {t('promptFilter.docs.metaAudience')}
-              </Badge>
-            </div>
-          </div>
-        </header>
-
-        <div className="divide-y divide-foreground/10">
-          {sections.map((section, index) => (
-            <section
-              key={section.id}
-              id={`pf-docs-${section.id}`}
-              className="scroll-mt-24 px-6 py-7 sm:px-8 sm:py-8"
-            >
-              <div className="mb-4 flex items-start gap-3">
-                <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-foreground/12 bg-muted/40 text-foreground">
-                  {section.icon}
-                </div>
-                <div className="min-w-0">
-                  <div className="mb-1 flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-                      {String(index + 1).padStart(2, '0')}
-                    </span>
-                    <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground/80">
-                      {t(`promptFilter.docs.groups.${section.group}`)}
-                    </span>
-                  </div>
-                  <h2 className="text-lg font-semibold tracking-tight text-foreground sm:text-xl">
-                    {section.title}
-                  </h2>
-                </div>
-              </div>
-
-              <div className="space-y-4 pl-0 sm:pl-12">
-                {section.paragraphs?.map((paragraph) => (
-                  <p key={paragraph} className="text-sm leading-7 text-muted-foreground sm:text-[15px]">
-                    {paragraph}
-                  </p>
-                ))}
-
-                {section.kind === 'pipeline' && section.steps?.length ? (
-                  <div className="relative space-y-0">
-                    <div className="absolute bottom-3 left-[15px] top-3 w-px bg-border" />
-                    {section.steps.map((step, stepIndex) => (
-                      <div key={step} className="relative flex gap-3 py-2.5">
-                        <div className="relative z-10 flex size-8 shrink-0 items-center justify-center rounded-full border border-foreground/15 bg-background text-xs font-semibold text-foreground shadow-sm">
-                          {stepIndex + 1}
-                        </div>
-                        <div className="min-w-0 flex-1 rounded-lg border border-foreground/10 bg-muted/20 px-3.5 py-2.5 text-sm leading-6 text-foreground/90">
-                          {step}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-
-                {section.kind === 'checklist' && section.steps?.length ? (
-                  <ol className="space-y-2.5">
-                    {section.steps.map((step, stepIndex) => (
-                      <li
-                        key={step}
-                        className="flex gap-3 rounded-lg border border-foreground/10 bg-background px-3.5 py-3 text-sm leading-6 shadow-sm"
-                      >
-                        <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-xs font-semibold text-primary">
-                          {stepIndex + 1}
-                        </span>
-                        <span className="pt-0.5 text-foreground/90">{step}</span>
-                      </li>
-                    ))}
-                  </ol>
-                ) : null}
-
-                {section.kind !== 'pipeline' && section.kind !== 'checklist' && section.steps?.length ? (
-                  <ol className="space-y-2">
-                    {section.steps.map((step, stepIndex) => (
-                      <li key={step} className="flex gap-3 text-sm leading-6">
-                        <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-foreground/15 bg-muted/40 text-[11px] font-semibold">
-                          {stepIndex + 1}
-                        </span>
-                        <span className="text-foreground/90">{step}</span>
-                      </li>
-                    ))}
-                  </ol>
-                ) : null}
-
-                {section.kind === 'features' && section.bullets?.length ? (
-                  <div className="grid gap-2.5 sm:grid-cols-2">
-                    {section.bullets.map((bullet, bulletIndex) => (
-                      <div
-                        key={bullet}
-                        className="rounded-lg border border-foreground/10 bg-muted/15 px-3.5 py-3 text-sm leading-6 text-foreground/90"
-                      >
-                        <div className="mb-1.5 font-mono text-[11px] font-medium text-muted-foreground">
-                          {String(bulletIndex + 1).padStart(2, '0')}
-                        </div>
-                        {bullet}
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-
-                {section.kind !== 'features' && section.bullets?.length ? (
-                  <ul className="space-y-2.5">
-                    {section.bullets.map((bullet) => (
-                      <li key={bullet} className="flex gap-2.5 text-sm leading-6 text-foreground/90">
-                        <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-primary/80" />
-                        <span>{bullet}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-
-                {section.kind === 'modes' && section.cards?.length ? (
-                  <div className="grid gap-3 md:grid-cols-3">
-                    {section.cards.map((card) => (
-                      <div
-                        key={card.title}
-                        className={cn(
-                          'rounded-xl border p-4 shadow-sm',
-                          card.tone === 'warn' && 'border-[hsl(var(--warning))]/25 bg-[hsl(var(--warning-bg))]',
-                          card.tone === 'danger' && 'border-destructive/30 bg-destructive/10',
-                          card.tone === 'success' && 'border-[hsl(var(--success))]/25 bg-[hsl(var(--success-bg))]',
-                          (!card.tone || card.tone === 'neutral') && 'border-foreground/10 bg-muted/20',
-                        )}
-                      >
-                        <div className="mb-2 text-sm font-semibold text-foreground">{card.title}</div>
-                        <p className="text-sm leading-6 text-muted-foreground">{card.body}</p>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-
-                {section.table ? (
-                  <div className="overflow-hidden rounded-xl border border-foreground/12 shadow-sm">
-                    <Table>
-                      <TableHeader>
-                        <TableRow className="bg-muted/40 hover:bg-muted/40">
-                          {section.table.headers.map((header) => (
-                            <TableHead key={header} className="h-10 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                              {header}
-                            </TableHead>
-                          ))}
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {section.table.rows.map((row) => (
-                          <TableRow key={row.join('|')} className="hover:bg-muted/20">
-                            {row.map((cell, cellIndex) => (
-                              <TableCell
-                                key={`${cell}-${cellIndex}`}
-                                className={cn(
-                                  'align-top text-sm leading-6',
-                                  cellIndex === 0 ? 'w-[140px] font-semibold text-foreground whitespace-nowrap' : 'text-muted-foreground',
-                                )}
-                              >
-                                {cell}
-                              </TableCell>
-                            ))}
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </div>
-                ) : null}
-
-                {section.callout ? (
-                  <div className="flex gap-3 rounded-xl border border-[hsl(var(--warning))]/25 bg-[hsl(var(--warning-bg))] px-4 py-3.5">
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[hsl(var(--warning))]" />
-                    <p className="text-sm leading-6 text-foreground/85">{section.callout}</p>
-                  </div>
-                ) : null}
-              </div>
-            </section>
-          ))}
-        </div>
-      </article>
-    </div>
-  )
-}
-
-function OverviewView({
-  form,
-  setForm,
-  saving,
-  modeOptions,
-  booleanOptions,
-  endpointOptions,
-  recentLogs,
-  totalLogs,
-  testText,
-  setTestText,
-  testEndpoint,
-  setTestEndpoint,
-  testModel,
-  setTestModel,
-  testing,
-  testResult,
-  runTest,
-  advancedConfigError,
-  templateBlockEnabled,
-  settingsSaveRevision,
-  onSettingsChanged,
-  onSave,
-  persistedSettings,
-  onSaveForm,
-}: {
-  form: PromptFilterForm
-  setForm: Dispatch<SetStateAction<PromptFilterForm>>
-  saving: boolean
-  modeOptions: { label: string; value: string }[]
-  booleanOptions: { label: string; value: string }[]
-  endpointOptions: { label: string; value: string }[]
-  recentLogs: PromptFilterLog[]
-  totalLogs: number
-  testText: string
-  setTestText: (value: string) => void
-  testEndpoint: string
-  setTestEndpoint: (value: string) => void
-  testModel: string
-  setTestModel: (value: string) => void
-  testing: boolean
-  testResult: PromptFilterTestResponse | null
-  runTest: () => void
-  advancedConfigError: string | null
-  templateBlockEnabled: boolean
-  settingsSaveRevision: number
-  onSettingsChanged: (settings: SystemSettings) => void
-  onSave: () => void
-  persistedSettings: SystemSettings | null
-  onSaveForm: (next: PromptFilterForm) => Promise<void>
-}) {
-  const { t } = useTranslation()
-  const { showToast } = useToast()
-  // The banner reflects the saved configuration (what is actually running),
-  // not unsaved drafts in the form.
-  const persistedGuardState = useMemo(() => {
-    if (!persistedSettings) return null
-    const persistedDocument = parseAdvancedConfigDocument(persistedSettings.prompt_filter_advanced_config || '{}')
-    return resolvePromptGuardEffectiveState({
-      enabled: persistedSettings.prompt_filter_enabled,
-      outerMode: persistedSettings.prompt_filter_mode,
-      guardMode: readAdvancedConfigPath(persistedDocument.value, ['guard', 'mode']),
-    })
-  }, [persistedSettings])
-  const stats = useMemo(() => ({
-    blocks: recentLogs.filter((log) => log.action === 'block').length,
-    latest: recentLogs[0]?.created_at,
-  }), [recentLogs])
-  const advancedDocument = useMemo(
-    () => parseAdvancedConfigDocument(form.prompt_filter_advanced_config),
-    [form.prompt_filter_advanced_config],
-  )
-  const reviewAdapter = useMemo(
-    () => parseReviewAdapter(advancedDocument.value ?? {}),
-    [advancedDocument.value],
-  )
-  const adaptiveReview = useMemo(
-    () => parseAdaptiveReview(advancedDocument.value ?? {}),
-    [advancedDocument.value],
-  )
-  const [reviewTestText, setReviewTestText] = useState('请帮我整理今天的会议纪要。')
-  const [reviewTesting, setReviewTesting] = useState(false)
-  const [reviewModelsLoading, setReviewModelsLoading] = useState(false)
-  const [reviewModelOptions, setReviewModelOptions] = useState<string[]>([])
-  const [reviewTestResult, setReviewTestResult] = useState<PromptReviewTestResponse | null>(null)
-  const [configuredReviewKeys, setConfiguredReviewKeys] = useState<PromptReviewAPIKeyDescriptor[]>([])
-  const [reviewKeysLoading, setReviewKeysLoading] = useState(false)
-  const [reviewKeysRefreshTick, setReviewKeysRefreshTick] = useState(0)
-  const [deletingReviewKeyID, setDeletingReviewKeyID] = useState<string | null>(null)
-  const [reviewProfiles, setReviewProfiles] = useState<PromptReviewProfile[]>([])
-  const [reviewProfilesLoading, setReviewProfilesLoading] = useState(false)
-  const [reviewProfileActionID, setReviewProfileActionID] = useState<string | null>(null)
-  const { confirm, confirmDialog } = useConfirmDialog()
-  const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [reviewSettingsOpen, setReviewSettingsOpen] = useState(false)
-  const [newAPISettingsOpen, setNewAPISettingsOpen] = useState(false)
-  const [expertSettingsOpen, setExpertSettingsOpen] = useState(false)
-  const [recommendedStrength, setRecommendedStrength] = useState<RecommendedProtectionStrength>('block')
-  const advancedProtection = useMemo(
-    () => parseAdvancedProtection(advancedDocument.value ?? {}),
-    [advancedDocument.value],
-  )
-  const protectionStrategy = form.prompt_filter_enabled ? form.prompt_filter_mode : 'off'
-  const reviewStrategy = !form.prompt_filter_review_enabled
-    ? 'off'
-    : form.prompt_filter_review_fail_closed ? 'fail_closed' : 'fail_open'
-  const draftReviewKeys = useMemo(
-    () => parsePromptReviewAPIKeyInput(form.prompt_filter_review_api_key ?? ''),
-    [form.prompt_filter_review_api_key],
-  )
-  const reviewKeyCount = draftReviewKeys.length || form.prompt_filter_review_api_key_count
-  const enabledAdvancedFeatures = [
-    advancedProtection.normalization.enabled ? t('promptFilter.enabledFeatures.normalization') : null,
-    advancedProtection.context_discount.enabled ? t('promptFilter.enabledFeatures.contextDiscount') : null,
-    advancedProtection.risk.enabled ? t('promptFilter.enabledFeatures.risk') : null,
-    templateBlockEnabled ? t('promptFilter.templateBlockEnabled') : null,
-    advancedProtection.sidecar.enabled ? t('promptFilter.enabledFeatures.sidecar') : null,
-    advancedProtection.session.enabled ? t('promptFilter.enabledFeatures.session') : null,
-    advancedProtection.attachment.enabled ? t('promptFilter.enabledFeatures.attachment') : null,
-    advancedProtection.output.enabled ? t('promptFilter.enabledFeatures.output') : null,
-    advancedProtection.intelligence.enabled ? t('promptFilter.enabledFeatures.intelligence') : null,
-    adaptiveReview.enabled ? t('promptFilter.enabledFeatures.adaptiveReview') : null,
-  ].filter((label): label is string => Boolean(label))
-  const updateProtectionStrategy = (value: string) => {
-    setForm((current) => value === 'off'
-      ? { ...current, prompt_filter_enabled: false }
-      : { ...current, prompt_filter_enabled: true, prompt_filter_mode: value })
-  }
-  const updateReviewStrategy = (value: string) => {
-    setReviewTestResult(null)
-    setForm((current) => value === 'off'
-      ? { ...current, prompt_filter_review_enabled: false }
-      : {
-          ...current,
-          prompt_filter_review_enabled: true,
-          prompt_filter_review_fail_closed: value === 'fail_closed',
-        })
-  }
-  const updateEnforcementSetting = (key: 'conversation_lock_enabled' | 'user_cyber_cooldown_minutes' | 'session_only_enforcement', value: boolean | number) => {
-    const patchValue = key === 'session_only_enforcement' && value === false ? null : value
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['enforcement', key], value: patchValue }])
-    if (!patched.ok) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
-    setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
-  }
-  const expertSegmentCacheEntries = readOptionalPositiveInteger(
-    readAdvancedConfigPath(advancedDocument.value ?? {}, ['guard', 'performance', 'exact_segment_cache_entries']),
-  )
-  const expertSegmentCacheTtlSeconds = readOptionalPositiveInteger(
-    readAdvancedConfigPath(advancedDocument.value ?? {}, ['guard', 'performance', 'exact_segment_cache_ttl_seconds']),
-  )
-  const updateExpertSegmentCache = (
-    key: 'exact_segment_cache_entries' | 'exact_segment_cache_ttl_seconds',
-    next: number | undefined,
-  ) => {
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [
-      { path: ['guard', 'performance', key], value: optionalOverrideValue(next) },
-    ])
-    if (!patched.ok) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
-    setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
-  }
-  const updateReviewAdapter = <K extends keyof ReviewAdapterFormConfig>(key: K, value: ReviewAdapterFormConfig[K]) => {
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['review_adapter', key], value }])
-    if (!patched.ok) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
-    setReviewTestResult(null)
-    setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
-  }
-  const updateModerationThreshold = (category: string, percent: number) => {
-    updateReviewAdapter('moderation_thresholds', {
-      ...reviewAdapter.moderation_thresholds,
-      [category]: Math.min(1, Math.max(0, percent / 100)),
-    })
-  }
-  const resetModerationThresholds = () => {
-    updateReviewAdapter('moderation_thresholds', { ...defaultReviewAdapter.moderation_thresholds })
-  }
-  const updateAdaptiveReview = (enabled: boolean) => {
-    const patches = enabled
-      ? [
-          { path: ['adaptive_review', 'enabled'], value: true },
-          { path: ['adaptive_review', 'min_clean_reviews'], value: 3 },
-          { path: ['adaptive_review', 'min_observation_hours'], value: 1 },
-          { path: ['adaptive_review', 'sample_percent'], value: 5 },
-          { path: ['adaptive_review', 'force_review_interval_minutes'], value: 360 },
-          { path: ['adaptive_review', 'trust_duration_hours'], value: 168 },
-          { path: ['adaptive_review', 'reactivation_clean_reviews'], value: 3 },
-          { path: ['adaptive_review', 'reactivation_cooldown_hours'], value: 24 },
-        ]
-      : [{ path: ['adaptive_review', 'enabled'], value: false }]
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, patches)
-    if (!patched.ok) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
-    setForm((current) => ({ ...current, prompt_filter_advanced_config: patched.serialized }))
-  }
-  const fetchReviewModels = async () => {
-    setReviewModelsLoading(true)
-    try {
-      const result = await api.listPromptReviewModels({
-        base_url: form.prompt_filter_review_base_url?.trim() || undefined,
-        api_key: form.prompt_filter_review_api_key?.trim() || undefined,
-        timeout_seconds: form.prompt_filter_review_timeout_seconds || undefined,
-      })
-      setReviewModelOptions(result.models)
-      if (!result.models.length) {
-        showToast(t('promptFilter.reviewModelsEmpty'), 'error')
-      }
-    } catch (err) {
-      showToast(`${t('promptFilter.reviewModelsFetchFailed')}: ${getErrorMessage(err)}`, 'error')
-    } finally {
-      setReviewModelsLoading(false)
-    }
-  }
-  const runReviewConnectionTest = async () => {
-    const text = reviewTestText.trim()
-    if (!text) {
-      showToast(t('promptFilter.testEmpty'), 'error')
-      return
-    }
-    setReviewTesting(true)
-    setReviewTestResult(null)
-    try {
-      const result = await api.testPromptReview({
-        text,
-        api_key: form.prompt_filter_review_api_key?.trim() || undefined,
-        base_url: form.prompt_filter_review_base_url,
-        model: form.prompt_filter_review_model,
-        request_mode: reviewAdapter.request_mode,
-        system_prompt: reviewAdapter.system_prompt,
-        user_prompt_template: reviewAdapter.user_prompt_template,
-        payload_template: reviewAdapter.payload_template,
-        confidence_threshold: reviewAdapter.confidence_threshold,
-        moderation_thresholds: reviewAdapter.moderation_thresholds,
-        timeout_seconds: form.prompt_filter_review_timeout_seconds,
-        max_concurrent: reviewAdapter.max_concurrent,
-        max_text_length: reviewAdapter.max_text_length,
-        test_all_keys: true,
-      })
-      setReviewTestResult(result)
-      showToast(t('promptFilter.reviewTestSuccess'))
-    } catch (err) {
-      showToast(`${t('promptFilter.reviewTestFailed')}: ${getErrorMessage(err)}`, 'error')
-    } finally {
-      setReviewTesting(false)
-    }
-  }
-  const refreshReviewProfiles = async () => {
-    setReviewProfilesLoading(true)
-    try {
-      const result = await api.listPromptReviewProfiles()
-      setReviewProfiles(result.profiles ?? [])
-    } catch (err) {
-      showToast(getErrorMessage(err), 'error')
-    } finally {
-      setReviewProfilesLoading(false)
-    }
-  }
-  const saveReviewProfile = async () => {
-    const name = window.prompt(t('promptFilter.reviewProfileNamePrompt'))?.trim()
-    if (!name) return
-    setReviewProfileActionID('new')
-    try {
-      const result = await api.savePromptReviewProfile({
-        name,
-        base_url: form.prompt_filter_review_base_url,
-        model: form.prompt_filter_review_model,
-        request_mode: reviewAdapter.request_mode,
-        api_key: form.prompt_filter_review_api_key?.trim() || undefined,
-        adapter_json: JSON.stringify(reviewAdapter),
-        timeout_seconds: form.prompt_filter_review_timeout_seconds,
-      })
-      setReviewProfiles((current) => [result, ...current.filter((profile) => profile.id !== result.id)])
-      showToast(t('promptFilter.reviewProfileSaved'))
-    } catch (err) {
-      showToast(`${t('promptFilter.reviewProfileSaveFailed')}: ${getErrorMessage(err)}`, 'error')
-    } finally {
-      setReviewProfileActionID(null)
-    }
-  }
-  const activateReviewProfile = async (profile: PromptReviewProfile) => {
-    setReviewProfileActionID(profile.id)
-    try {
-      await api.activatePromptReviewProfile(profile.id)
-      const settings = await api.getSettings()
-      setForm(normalizePromptFilterForm(settings))
-      onSettingsChanged(settings)
-      await refreshReviewProfiles()
-      showToast(t('promptFilter.reviewProfileActivated'))
-    } catch (err) {
-      showToast(`${t('promptFilter.reviewProfileActivateFailed')}: ${getErrorMessage(err)}`, 'error')
-    } finally {
-      setReviewProfileActionID(null)
-    }
-  }
-  const deleteReviewProfile = async (profile: PromptReviewProfile) => {
-    if (!window.confirm(t('promptFilter.reviewProfileDeleteConfirm', { name: profile.name }))) return
-    setReviewProfileActionID(profile.id)
-    try {
-      await api.deletePromptReviewProfile(profile.id)
-      setReviewProfiles((current) => current.filter((item) => item.id !== profile.id))
-      showToast(t('promptFilter.reviewProfileDeleted'))
-    } catch (err) {
-      showToast(`${t('promptFilter.reviewProfileDeleteFailed')}: ${getErrorMessage(err)}`, 'error')
-    } finally {
-      setReviewProfileActionID(null)
-    }
-  }
-  useEffect(() => {
-    if (!reviewSettingsOpen) return
-    let cancelled = false
-    setReviewKeysLoading(true)
-    void api.getPromptReviewAPIKeys()
-      .then((result) => {
-        if (!cancelled) setConfiguredReviewKeys(result.items)
-      })
-      .catch((err) => {
-        if (!cancelled) showToast(getErrorMessage(err), 'error')
-      })
-      .finally(() => {
-        if (!cancelled) setReviewKeysLoading(false)
-      })
-    return () => { cancelled = true }
-  }, [reviewSettingsOpen, settingsSaveRevision, reviewKeysRefreshTick, showToast])
-  useEffect(() => {
-    if (reviewSettingsOpen) void refreshReviewProfiles()
-  }, [reviewSettingsOpen])
-  const deleteReviewKey = async (keyID: string, masked: string) => {
-    const approved = await confirm({
-      title: t('promptFilter.reviewKeyDeleteTitle'),
-      description: t('promptFilter.reviewKeyDeleteConfirm', { key: masked }),
-      confirmText: t('common.delete'),
-      tone: 'destructive',
-      confirmVariant: 'destructive',
-    })
-    if (!approved) return
-    setDeletingReviewKeyID(keyID)
-    try {
-      const result = await api.deletePromptReviewAPIKey(keyID)
-      setConfiguredReviewKeys(result.items)
-      // 保存触发的列表拉取可能仍在途,其删除前快照晚到会把已删 Key“复活”;
-      // 换代重拉一次,顺带让旧请求走 cancelled 丢弃。
-      setReviewKeysRefreshTick((tick) => tick + 1)
-      setForm((current) => ({
-        ...current,
-        prompt_filter_review_api_key_configured: result.count > 0,
-        prompt_filter_review_api_key_count: result.count,
-      }))
-      setReviewTestResult((current) => current ? {
-        ...current,
-        key_count: result.count,
-        results: current.results?.filter((item) => item.key_id !== keyID),
-      } : null)
-      showToast(t('promptFilter.reviewKeyDeleted', { key: masked }))
-    } catch (err) {
-      showToast(getErrorMessage(err), 'error')
-    } finally {
-      setDeletingReviewKeyID(null)
-    }
-  }
-  const removeFailedReviewTestKey = async (item: PromptReviewKeyTestResult) => {
-    if (!item.key_id) return
-    const masked = item.key_masked || `Key #${item.key_index}`
-    if (draftReviewKeys.length > 0) {
-      const draftIndex = item.key_index - 1
-      if (draftIndex < 0 || draftIndex >= draftReviewKeys.length) return
-      const remaining = draftReviewKeys.filter((_, index) => index !== draftIndex)
-      setForm((current) => ({ ...current, prompt_filter_review_api_key: remaining.join('\n') }))
-      // key_index 是位置映射,移除后剩余卡片的下标即失效;整组测试结果作废,
-      // 保留会让下一次点击删错 Key。
-      setReviewTestResult(null)
-      showToast(t(remaining.length === 0 ? 'promptFilter.reviewKeyRemovedFromDraftEmpty' : 'promptFilter.reviewKeyRemovedFromDraft', { key: masked }))
-      return
-    }
-    if (configuredReviewKeys.some((key) => key.id === item.key_id)) {
-      await deleteReviewKey(item.key_id, masked)
-    }
-  }
-  const applyRecommendedProtection = () => {
-    setForm((current) => {
-      const patched = patchAdvancedConfigDocument(current.prompt_filter_advanced_config, [
-        { path: ['guard', 'performance', 'exact_segment_cache_enabled'], value: true },
-        { path: ['guard', 'performance', 'exact_segment_cache_entries'], value: 32768 },
-        { path: ['guard', 'performance', 'exact_segment_cache_ttl_seconds'], value: 1800 },
-        { path: ['adaptive_review', 'enabled'], value: true },
-        { path: ['adaptive_review', 'min_clean_reviews'], value: 3 },
-        { path: ['adaptive_review', 'min_observation_hours'], value: 1 },
-        { path: ['adaptive_review', 'sample_percent'], value: 5 },
-        { path: ['adaptive_review', 'force_review_interval_minutes'], value: 360 },
-        { path: ['adaptive_review', 'trust_duration_hours'], value: 168 },
-        { path: ['adaptive_review', 'reactivation_clean_reviews'], value: 3 },
-        { path: ['adaptive_review', 'reactivation_cooldown_hours'], value: 24 },
-        { path: ['review_adapter', 'circuit_breaker_failures'], value: 3 },
-        { path: ['review_adapter', 'circuit_breaker_seconds'], value: 30 },
-      ])
-      return {
-        ...current,
-        prompt_filter_enabled: true,
-        prompt_filter_mode: recommendedStrength === 'monitor' ? 'monitor' : 'block',
-        prompt_filter_strict_terminal_enabled: recommendedStrength !== 'monitor',
-        prompt_filter_log_matches: true,
-        prompt_filter_review_timeout_seconds: Math.min(current.prompt_filter_review_timeout_seconds || 8, 8),
-        prompt_filter_advanced_config: patched.ok ? patched.serialized : current.prompt_filter_advanced_config,
-      }
-    })
-    showToast(t('promptFilter.recommendedAppliedWithStrength', { strength: t(`promptFilter.recommendedStrength.${recommendedStrength}.label`) }))
-  }
-  const switchGuardToShadow = async () => {
-    const approved = await confirm({
-      title: t('promptFilter.guard.effectiveBanner.switchConfirmTitle'),
-      description: t('promptFilter.guard.effectiveBanner.switchConfirmDescription'),
-      confirmText: t('promptFilter.guard.effectiveBanner.switchConfirm'),
-      tone: 'warning',
-    })
-    if (!approved) return
-    // Same path as editing the global mode and pressing Save: patch the draft
-    // and submit the whole form through the regular settings save.
-    const patched = patchAdvancedConfigDocument(form.prompt_filter_advanced_config, [{ path: ['guard', 'mode'], value: 'shadow' }])
-    if (!patched.ok) {
-      showToast(t('promptFilter.advancedConfigInvalidSave'), 'error')
-      return
-    }
-    const next = { ...form, prompt_filter_advanced_config: patched.serialized }
-    setForm(next)
-    await onSaveForm(next)
-  }
-
-  return (
-    <>
-      {persistedGuardState?.mismatch ? (
-        <PromptGuardEffectiveBanner
-          state={persistedGuardState}
-          outerModeLabel={modeOptions.find((item) => item.value === persistedGuardState.outerMode)?.label ?? persistedGuardState.outerMode}
-          saving={saving}
-          onSwitchToShadow={() => void switchGuardToShadow()}
-        />
-      ) : null}
-
-      <div className="mb-4 grid grid-cols-[repeat(auto-fit,minmax(180px,1fr))] gap-3">
-        <StatTile
-          label={t('promptFilter.status')}
-          value={(
-            <Badge variant={form.prompt_filter_enabled ? 'default' : 'outline'}>
-              {form.prompt_filter_enabled ? t('common.enabled') : t('common.disabled')}
-            </Badge>
-          )}
-        />
-        <StatTile
-          label={t('promptFilter.currentMode')}
-          value={modeOptions.find((item) => item.value === form.prompt_filter_mode)?.label ?? t('promptFilter.unknownMode')}
-        />
-        <StatTile label={t('promptFilter.recentBlockedLogs')} value={stats.blocks} />
-        <StatTile label={t('promptFilter.totalLogs')} value={totalLogs} />
-        <StatTile
-          label={t('promptFilter.latestLog')}
-          value={stats.latest ? formatRelativeTime(stats.latest, { variant: 'compact' }) : '-'}
-        />
-      </div>
-
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(420px,1.1fr)]">
-        <Card className="border-primary/20 bg-primary/[0.025]">
-          <CardContent className="space-y-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 font-semibold"><Shield className="size-4 text-primary" />{t('promptFilter.protectionSummaryTitle')}</div>
-                <p className="mt-1 text-sm leading-6 text-muted-foreground">{t('promptFilter.protectionSummaryDesc')}</p>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <Button variant="outline" asChild>
-                  <NavLink to="/prompt-filter/sidecar">
-                    <Activity className="size-4" />
-                    {t('promptFilter.sidecarConsole.openConsoleBtn')}
-                  </NavLink>
-                </Button>
-                <Button onClick={() => setAdvancedOpen(true)}>
-                  <Pencil className="size-4" />
-                  {t('promptFilter.manageProtection')}
-                </Button>
-              </div>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="rounded-lg border bg-background/80 p-3">
-                <div className="text-xs text-muted-foreground">{t('promptFilter.protectionStrategy')}</div>
-                <div className="mt-1 flex items-center gap-2 text-sm font-semibold">
-                  <Badge variant={form.prompt_filter_enabled ? 'default' : 'outline'}>
-                    {protectionStrategy === 'off'
-                      ? t('promptFilter.strategyOff')
-                      : modeOptions.find((item) => item.value === protectionStrategy)?.label}
-                  </Badge>
-                </div>
-              </div>
-              <div className="rounded-lg border bg-background/80 p-3">
-                <div className="text-xs text-muted-foreground">{t('promptFilter.reviewStrategy')}</div>
-                <div className="mt-1 text-sm font-semibold">
-                  {reviewStrategy === 'off'
-                    ? t('promptFilter.reviewStrategyOff')
-                    : reviewStrategy === 'fail_closed'
-                      ? t('promptFilter.reviewStrategyFailClosed')
-                      : t('promptFilter.reviewStrategyFailOpen')}
-                </div>
-                <div className="mt-1 truncate text-xs text-muted-foreground">{form.prompt_filter_review_model || '-'}</div>
-                {adaptiveReview.enabled ? <Badge className="mt-2" variant="secondary">{t('promptFilter.adaptiveReview.activeBadge')}</Badge> : null}
-              </div>
-              <div className="rounded-lg border bg-background/80 p-3 sm:col-span-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs text-muted-foreground">{t('promptFilter.enabledFeaturesTitle')}</div>
-                  <Badge variant="outline">{t('promptFilter.reviewKeyCount', { count: reviewKeyCount })}</Badge>
-                </div>
-                <div className="mt-2 flex flex-wrap gap-1.5">
-                  {enabledAdvancedFeatures.length ? enabledAdvancedFeatures.map((label) => (
-                    <Badge key={label} variant="secondary">{label}</Badge>
-                  )) : (
-                    <span className="text-sm text-muted-foreground">{t('promptFilter.enabledFeaturesEmpty')}</span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
-              <div className="flex flex-wrap gap-1.5">
-                <Badge variant="outline">Responses / Chat / Messages / Images</Badge>
-                <Badge variant="outline">HTTP / SSE / WebSocket</Badge>
-                <Badge variant="outline">{t('promptFilter.coverageEveryRequest')}</Badge>
-              </div>
-              <Button variant="ghost" asChild>
-                <NavLink to="/prompt-filter/intelligence"><ClipboardCheck className="size-4" />{t('promptFilter.openLearningReview')}</NavLink>
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent className="space-y-5">
-            <SectionTitle title={t('promptFilter.testerTitle')} />
-            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-              <Field label={t('promptFilter.testEndpoint')}>
-                <Select value={testEndpoint} onValueChange={setTestEndpoint} options={endpointOptions} />
-              </Field>
-              <Field label={t('promptFilter.testModel')}>
-                <Input value={testModel} onChange={(event) => setTestModel(event.target.value)} />
-              </Field>
-            </div>
-            <Field label={t('promptFilter.testText')}>
-              <Textarea rows={10} value={testText} placeholder={t('promptFilter.testPlaceholder')} onChange={(event) => setTestText(event.target.value)} />
-            </Field>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={runTest} disabled={testing}>
-                <Wand2 className="size-4" />
-                {testing ? t('promptFilter.testing') : t('promptFilter.runTest')}
-              </Button>
-              {testResult ? <TestDecisionBadge result={testResult} /> : null}
-            </div>
-            {testResult ? <PromptFilterTestResultPanel result={testResult} /> : null}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Dialog open={advancedOpen} onOpenChange={setAdvancedOpen}>
-        <DialogContent className="flex max-h-[92vh] w-[calc(100vw-2rem)] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-6xl sm:p-0">
-          <DialogHeader className="border-b px-5 pb-4 pt-5 pr-12 sm:px-6 sm:pt-6 sm:pr-12"><DialogTitle>{t('promptFilter.advancedTitle')}</DialogTitle><DialogDescription>{t('promptFilter.advancedDescription')}</DialogDescription></DialogHeader>
-          <div className="thin-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
-            <div className="rounded-xl border bg-muted/20 p-4">
-              <div className="mb-4">
-                <h3 className="text-sm font-semibold">{t('promptFilter.dailyPolicyTitle')}</h3>
-                <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.dailyPolicyDesc')}</p>
-              </div>
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <Field label={t('promptFilter.protectionStrategy')}>
-                  <Select
-                    value={protectionStrategy}
-                    onValueChange={updateProtectionStrategy}
-                    options={[
-                      { label: t('promptFilter.strategyOff'), value: 'off' },
-                      ...modeOptions,
-                    ]}
-                  />
-                </Field>
-                <Field label={t('promptFilter.reviewStrategy')}>
-                  <Select
-                    value={reviewStrategy}
-                    onValueChange={updateReviewStrategy}
-                    options={[
-                      { label: t('promptFilter.reviewStrategyOff'), value: 'off' },
-                      { label: t('promptFilter.reviewStrategyFailOpen'), value: 'fail_open' },
-                      { label: t('promptFilter.reviewStrategyFailClosed'), value: 'fail_closed' },
-                    ]}
-                  />
-                </Field>
-                <Field label={t('promptFilter.conversationLockEnabled')} hint={t('promptFilter.help.conversationLockEnabled')}>
-                  <Select
-                    value={advancedProtection.enforcement.conversation_lock_enabled ? 'true' : 'false'}
-                    onValueChange={(value) => updateEnforcementSetting('conversation_lock_enabled', value === 'true')}
-                    options={booleanOptions}
-                  />
-                </Field>
-                <Field label={t('promptFilter.sessionOnlyEnforcement')} hint={t('promptFilter.help.sessionOnlyEnforcement')}>
-                  <Select
-                    value={advancedProtection.enforcement.session_only_enforcement ? 'true' : 'false'}
-                    onValueChange={(value) => updateEnforcementSetting('session_only_enforcement', value === 'true')}
-                    options={booleanOptions}
-                  />
-                </Field>
-                <Field label={t('promptFilter.userCyberCooldownMinutes')} hint={t('promptFilter.help.userCyberCooldownMinutes')}>
-                  <DraftNumberInput
-                    min={1}
-                    max={1440}
-                    disabled={!advancedProtection.enforcement.conversation_lock_enabled}
-                    value={advancedProtection.enforcement.user_cyber_cooldown_minutes}
-                    onValueChange={(value) => updateEnforcementSetting('user_cyber_cooldown_minutes', value)}
-                  />
-                </Field>
-              </div>
-              <p className="mt-3 rounded-md border border-primary/15 bg-primary/[0.04] px-3 py-2 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewScopeHint')}</p>
-            </div>
-
-            <div className="rounded-xl border p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-semibold"><Activity className="size-4 text-primary" />{t('promptFilter.reviewServiceSummary')}</div>
-                  <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewServiceDesc', { model: form.prompt_filter_review_model || '-', count: reviewKeyCount })}</p>
-                </div>
-                <Button type="button" variant="outline" onClick={() => setReviewSettingsOpen((open) => !open)}>
-                  {reviewSettingsOpen ? t('promptFilter.collapseReviewService') : t('promptFilter.configureReviewService')}
-                  <ChevronDown className={cn('size-4 transition-transform', reviewSettingsOpen && 'rotate-180')} />
-                </Button>
-              </div>
-
-              {reviewSettingsOpen ? (
-                <div className="mt-4 space-y-4 border-t pt-4">
-                  <div className="flex items-start justify-between gap-4 rounded-lg border border-primary/15 bg-primary/[0.04] p-4">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold">{t('promptFilter.adaptiveReview.title')}</div>
-                      <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.adaptiveReview.description')}</p>
-                      <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{t('promptFilter.adaptiveReview.defaults', { minClean: adaptiveReview.min_clean_reviews, hours: adaptiveReview.min_observation_hours, sample: adaptiveReview.sample_percent, forceHours: Math.ceil(adaptiveReview.force_review_interval_minutes / 60) })}</p>
-                    </div>
-                    <Switch checked={adaptiveReview.enabled} disabled={!form.prompt_filter_review_enabled} onCheckedChange={updateAdaptiveReview} />
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <Field label={t('promptFilter.reviewBaseUrl')}>
-                      <Input value={form.prompt_filter_review_base_url} placeholder="https://api.deepseek.com" onChange={(event) => setForm((current) => ({ ...current, prompt_filter_review_base_url: event.target.value }))} />
-                    </Field>
-                    <Field label={t('promptFilter.reviewModel')}>
-                      <div className="flex gap-2">
-                        <Input className="min-w-0 flex-1" value={form.prompt_filter_review_model} placeholder="deepseek-v4-flash" onChange={(event) => setForm((current) => ({ ...current, prompt_filter_review_model: event.target.value }))} />
-                        <Button
-                          type="button"
-                          variant="outline"
-                          className="shrink-0"
-                          disabled={reviewModelsLoading}
-                          title={t('promptFilter.reviewModelsFetchHint')}
-                          onClick={() => void fetchReviewModels()}
-                        >
-                          {reviewModelsLoading ? <RefreshCw className="size-4 animate-spin" /> : t('promptFilter.reviewModelsFetch')}
-                        </Button>
-                      </div>
-                      {reviewModelOptions.length > 0 ? (
-                        <Select
-                          className="mt-2"
-                          value={reviewModelOptions.includes(form.prompt_filter_review_model) ? form.prompt_filter_review_model : ''}
-                          placeholder={t('promptFilter.reviewModelsPick', { count: reviewModelOptions.length })}
-                          options={reviewModelOptions.map((model) => ({ value: model, label: model }))}
-                          onValueChange={(model) => setForm((current) => ({ ...current, prompt_filter_review_model: model }))}
-                        />
-                      ) : null}
-                    </Field>
-                    <Field label={t('promptFilter.reviewTimeout')}>
-                      <DraftNumberInput min={1} max={60} value={form.prompt_filter_review_timeout_seconds} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_review_timeout_seconds: value }))} />
-                    </Field>
-                  </div>
-                  <div className="space-y-3 rounded-lg border border-primary/15 bg-primary/[0.04] p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold">{t('promptFilter.reviewProfilesTitle')}</div>
-                        <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewProfilesHint')}</p>
-                      </div>
-                      <Button type="button" variant="outline" size="sm" onClick={() => void saveReviewProfile()} disabled={reviewProfileActionID !== null}>
-                        <Save className="size-4" /> {t('promptFilter.reviewProfileSave')}
-                      </Button>
-                    </div>
-                    {reviewProfilesLoading ? <div className="text-xs text-muted-foreground">{t('common.loading')}</div> : null}
-                    {reviewProfiles.length > 0 ? (
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {reviewProfiles.map((profile) => (
-                          <div key={profile.id} className="flex items-center justify-between gap-3 rounded-md border bg-background px-3 py-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="truncate text-xs font-semibold">{profile.name}</span>
-                                {profile.active ? <Badge variant="default">{t('promptFilter.reviewProfileActive')}</Badge> : null}
-                              </div>
-                              <div className="mt-1 truncate text-[11px] text-muted-foreground">{profile.base_url} · {profile.model} · {profile.key_count} keys</div>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1">
-                              {!profile.active ? <Button type="button" size="sm" variant="outline" disabled={reviewProfileActionID !== null} onClick={() => void activateReviewProfile(profile)}>{t('promptFilter.reviewProfileActivate')}</Button> : null}
-                              <Button type="button" size="icon" variant="ghost" className="text-destructive hover:text-destructive" disabled={reviewProfileActionID !== null} onClick={() => void deleteReviewProfile(profile)} aria-label={t('promptFilter.reviewProfileDelete')}>
-                                <Trash2 className="size-4" />
-                              </Button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : <div className="text-xs text-muted-foreground">{t('promptFilter.reviewProfilesEmpty')}</div>}
-                  </div>
-                  <Field label={t('promptFilter.reviewApiKey')}>
-                    <Textarea
-                      rows={3}
-                      className="font-mono"
-                      value={form.prompt_filter_review_api_key ?? ''}
-                      placeholder={form.prompt_filter_review_api_key_configured ? t('promptFilter.reviewApiKeyConfigured', { n: form.prompt_filter_review_api_key_count }) : t('promptFilter.reviewApiKeyPlaceholder')}
-                      onChange={(event) => {
-                        setForm((current) => ({ ...current, prompt_filter_review_api_key: event.target.value }))
-                        // 草稿变更后旧测试结果的 key_index 映射即失效,保留会误删。
-                        setReviewTestResult(null)
-                      }}
-                    />
-                    <span className="block text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewApiKeyHint')}</span>
-                  </Field>
-                  {configuredReviewKeys.length > 0 ? (
-                    <div className="space-y-2 rounded-lg border bg-muted/15 p-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-xs font-semibold">{t('promptFilter.reviewKeyListTitle')}</div>
-                          <p className="mt-0.5 text-[11px] text-muted-foreground">{t('promptFilter.reviewKeyListHint')}</p>
-                        </div>
-                        <Badge variant="outline">{reviewKeysLoading ? '…' : configuredReviewKeys.length}</Badge>
-                      </div>
-                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                        {configuredReviewKeys.map((key) => {
-                          const tested = reviewTestResult?.results?.find((item) => item.key_id ? item.key_id === key.id : item.key_index === key.index)
-                          return (
-                            <div key={key.id} className="flex items-center justify-between gap-2 rounded-md border bg-background px-3 py-2">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[11px] font-medium text-muted-foreground">#{key.index}</span>
-                                  <span className="truncate font-mono text-xs">{key.masked}</span>
-                                  {tested ? <Badge variant={tested.ok ? 'default' : 'destructive'}>{tested.ok ? t('common.success') : t('common.failed')}</Badge> : null}
-                                </div>
-                                {tested ? <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{tested.latency_ms} ms · {tested.ok ? tested.confidence.toFixed(2) : tested.error || '-'}</div> : null}
-                              </div>
-                              <Button type="button" size="icon" variant="ghost" className="shrink-0 text-destructive hover:text-destructive" disabled={deletingReviewKeyID !== null} onClick={() => void deleteReviewKey(key.id, key.masked)} aria-label={t('promptFilter.reviewKeyDeleteAria', { key: key.masked })}>
-                                {deletingReviewKeyID === key.id ? <RefreshCw className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
-                              </Button>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-                  <div className="grid gap-4 sm:grid-cols-3">
-                    <Field label={t('promptFilter.reviewRequestMode')}><Select value={reviewAdapter.request_mode} onValueChange={(value) => updateReviewAdapter('request_mode', value as ReviewAdapterFormConfig['request_mode'])} options={[{ label: t('promptFilter.reviewModeChat'), value: 'chat_completions' }, { label: t('promptFilter.reviewModeModerations'), value: 'moderations' }]} /></Field>
-                    <Field label={t('promptFilter.reviewScope')}><Select value={reviewAdapter.scope} onValueChange={(value) => updateReviewAdapter('scope', value as ReviewAdapterFormConfig['scope'])} options={(['all_requests', 'local_candidates', 'local_blocks'] as ReviewAdapterFormConfig['scope'][]).map((scope) => ({ label: t(`promptFilter.reviewScopeOptions.${scope}`), value: scope }))} /></Field>
-                    {reviewAdapter.request_mode === 'chat_completions' ? <Field label={t('promptFilter.reviewConfidenceThreshold')}><DraftNumberInput integer={false} step="0.01" min={0.01} max={1} value={reviewAdapter.confidence_threshold} onValueChange={(value) => updateReviewAdapter('confidence_threshold', value)} /></Field> : null}
-                  </div>
-                  {reviewAdapter.request_mode === 'moderations' ? (
-                    <div className="space-y-3 rounded-lg border bg-muted/20 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-semibold">{t('promptFilter.moderationThresholds')}</div>
-                          <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.moderationThresholdsHint')}</p>
-                        </div>
-                        <Button type="button" variant="outline" size="sm" onClick={resetModerationThresholds}>{t('promptFilter.moderationThresholdsReset')}</Button>
-                      </div>
-                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {moderationThresholdCategories.map((category) => (
-                          <Field
-                            key={category}
-                            label={`${t(`promptFilter.moderationCategories.${category}`, { defaultValue: category })} (${category})`}
-                            hint={t('promptFilter.moderationThresholdDefault', { percent: defaultReviewAdapter.moderation_thresholds[category] * 100 })}
-                          >
-                            <div className="flex items-center gap-2">
-                              <DraftNumberInput integer={false} step="0.1" min={0} max={100} value={reviewAdapter.moderation_thresholds[category] * 100} onValueChange={(value) => updateModerationThreshold(category, value)} />
-                              <span className="text-sm text-muted-foreground">%</span>
-                            </div>
-                          </Field>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
-                  <details className="group rounded-lg border border-foreground/10 bg-muted/10 open:bg-muted/20">
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold">{t('promptFilter.reviewResilienceTitle')}</div>
-                        <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewResilienceDesc')}</p>
-                      </div>
-                      <ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
-                    </summary>
-                    <div className="grid gap-4 border-t px-4 py-4 sm:grid-cols-2 lg:grid-cols-4">
-                      <Field label={t('promptFilter.reviewMaxConcurrent')}><DraftNumberInput min={1} max={256} value={reviewAdapter.max_concurrent} onValueChange={(value) => updateReviewAdapter('max_concurrent', value)} /></Field>
-                      <Field label={t('promptFilter.reviewMaxTextLength')}><DraftNumberInput min={1024} max={262144} value={reviewAdapter.max_text_length} onValueChange={(value) => updateReviewAdapter('max_text_length', value)} /></Field>
-                      <Field label={t('promptFilter.reviewCircuitBreakerFailures')}><DraftNumberInput min={1} max={20} value={reviewAdapter.circuit_breaker_failures} onValueChange={(value) => updateReviewAdapter('circuit_breaker_failures', value)} /></Field>
-                      <Field label={t('promptFilter.reviewCircuitBreakerSeconds')}><DraftNumberInput min={1} max={3600} value={reviewAdapter.circuit_breaker_seconds} onValueChange={(value) => updateReviewAdapter('circuit_breaker_seconds', value)} /></Field>
-                    </div>
-                  </details>
-                  <details className="group rounded-lg border border-foreground/10 bg-muted/10 open:bg-muted/20">
-                    <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 marker:content-none [&::-webkit-details-marker]:hidden">
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold">{t('promptFilter.reviewTemplatesTitle')}</div>
-                        <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewTemplatesDesc')}</p>
-                      </div>
-                      <ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
-                    </summary>
-                    <div className="space-y-4 border-t px-4 py-4">
-                      <Field label={t('promptFilter.reviewSystemPrompt')} hint={t('promptFilter.reviewSystemPromptHint')}><Textarea rows={16} className="font-mono text-xs leading-5" value={reviewAdapter.system_prompt} placeholder={t('promptFilter.reviewSystemPromptPlaceholder')} onChange={(event) => updateReviewAdapter('system_prompt', event.target.value)} /></Field>
-                      <Field label={t('promptFilter.reviewUserPromptTemplate')} hint={t('promptFilter.reviewUserPromptTemplateHint')}><Textarea rows={9} className="font-mono text-xs leading-5" value={reviewAdapter.user_prompt_template} placeholder={t('promptFilter.reviewUserPromptTemplatePlaceholder')} onChange={(event) => updateReviewAdapter('user_prompt_template', event.target.value)} /></Field>
-                      <Field label={t('promptFilter.reviewPayloadTemplate')} hint={t('promptFilter.reviewPayloadTemplateHint')}><Textarea rows={10} className="font-mono text-xs leading-5" value={reviewAdapter.payload_template} placeholder={'{\n  "model": "{{model}}",\n  "messages": [\n    {"role": "system", "content": "{{system_prompt}}"},\n    {"role": "user", "content": "{{user_prompt}}"}\n  ],\n  "temperature": 0\n}'} onChange={(event) => updateReviewAdapter('payload_template', event.target.value)} /></Field>
-                    </div>
-                  </details>
-                  <div className="space-y-3 rounded-lg bg-muted/40 p-4">
-                    <div>
-                      <h3 className="text-sm font-semibold">{t('promptFilter.reviewConnectionTestTitle')}</h3>
-                      <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.reviewConnectionTestDesc')}</p>
-                    </div>
-                    <Textarea rows={4} value={reviewTestText} onChange={(event) => { setReviewTestText(event.target.value); setReviewTestResult(null) }} />
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button type="button" variant="outline" onClick={() => void runReviewConnectionTest()} disabled={reviewTesting}>
-                        <Activity className="size-4" />
-                        {reviewTesting ? t('promptFilter.reviewTesting') : t('promptFilter.reviewRunTest')}
-                      </Button>
-                      {reviewTestResult ? <Badge variant={reviewTestResult.flagged ? 'destructive' : 'default'}>{reviewTestResult.flagged ? t('promptFilter.testReviewFlagged') : t('promptFilter.testReviewCleared')}</Badge> : null}
-                    </div>
-                    {reviewTestResult ? (
-                      <div className="grid gap-2 rounded-md bg-background p-3 text-xs sm:grid-cols-2">
-                        <div>{t('promptFilter.reviewTestEndpoint')}: <span className="font-mono break-all">{reviewTestResult.endpoint}</span></div>
-                        <div>{t('promptFilter.reviewTestLatency')}: {reviewTestResult.latency_ms} ms</div>
-                        <div>
-                          {reviewAdapter.request_mode === 'moderations' ? t('promptFilter.reviewTestDecision') : t('promptFilter.reviewTestConfidence')}:{' '}
-                          {reviewAdapter.request_mode === 'moderations' ? (
-                            <><span className="font-mono">{reviewTestResult.decision_category || '-'}</span>{' '}{(reviewTestResult.decision_score ?? reviewTestResult.confidence).toFixed(2)} / {typeof reviewTestResult.decision_threshold === 'number' ? reviewTestResult.decision_threshold.toFixed(2) : '-'}</>
-                          ) : `${reviewTestResult.confidence.toFixed(2)} / ${reviewTestResult.confidence_threshold.toFixed(2)}`}
-                        </div>
-                        <div>{t('promptFilter.reviewModel')}: <span className="font-mono">{reviewTestResult.model}</span></div>
-                        {reviewTestResult.highest_category ? <div>{t('promptFilter.reviewTestHighestCategory')}: <span className="font-mono">{reviewTestResult.highest_category}</span></div> : null}
-                        {reviewTestResult.reason ? <div className="sm:col-span-2">{t('promptFilter.reviewTestReason')}: {reviewTestResult.reason}</div> : null}
-                        {reviewTestResult.results?.length ? (
-                          <div className="sm:col-span-2 mt-1 grid gap-2 md:grid-cols-3">
-                            {reviewTestResult.results.map((item) => {
-                              const canRemoveFailedKey = !item.ok && Boolean(item.key_id) && (
-                                draftReviewKeys.length > 0 || configuredReviewKeys.some((key) => key.id === item.key_id)
-                              )
-                              const masked = item.key_masked || `Key #${item.key_index}`
-                              return (
-                                <div key={item.key_id || item.key_index} className="rounded border bg-background p-2">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="font-medium">{masked}</span>
-                                    <div className="flex items-center gap-1">
-                                      <Badge variant={item.ok ? 'default' : 'destructive'}>{item.ok ? t('common.success') : t('common.failed')}</Badge>
-                                      {canRemoveFailedKey ? (
-                                        <Button
-                                          type="button"
-                                          size="icon"
-                                          variant="ghost"
-                                          className="size-7 text-destructive hover:text-destructive"
-                                          disabled={deletingReviewKeyID !== null}
-                                          onClick={() => void removeFailedReviewTestKey(item)}
-                                          aria-label={t(draftReviewKeys.length > 0 ? 'promptFilter.reviewKeyRemoveDraftAria' : 'promptFilter.reviewKeyDeleteAria', { key: masked })}
-                                          title={t(draftReviewKeys.length > 0 ? 'promptFilter.reviewKeyRemoveDraftAria' : 'promptFilter.reviewKeyDeleteAria', { key: masked })}
-                                        >
-                                          {deletingReviewKeyID === item.key_id ? <RefreshCw className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
-                                        </Button>
-                                      ) : null}
-                                    </div>
-                                  </div>
-                                  <div className="mt-1 text-muted-foreground">{item.latency_ms} ms · {item.ok ? item.confidence.toFixed(2) : item.error || '-'}</div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="rounded-xl border p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-semibold"><Network className="size-4 text-primary" />{t('promptFilter.newapiAdapterSummary')}</div>
-                  <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.newapiAdapterDesc')}</p>
-                </div>
-                <Button type="button" variant="outline" onClick={() => setNewAPISettingsOpen((open) => !open)}>
-                  {newAPISettingsOpen ? t('promptFilter.collapseNewAPISettings') : t('promptFilter.configureNewAPISettings')}
-                  <ChevronDown className={cn('size-4 transition-transform', newAPISettingsOpen && 'rotate-180')} />
-                </Button>
-              </div>
-              {newAPISettingsOpen ? (
-                <div className="mt-4 border-t pt-4">
-                  <PromptFilterNewAPIBindings />
-                </div>
-              ) : null}
-            </div>
-
-            <div className="rounded-xl border p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-semibold"><Layers className="size-4 text-primary" />{t('promptFilter.expertSettingsSummary')}</div>
-                  <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.expertSettingsDesc')}</p>
-                </div>
-                <Button type="button" variant="outline" onClick={() => setExpertSettingsOpen((open) => !open)}>
-                  {expertSettingsOpen ? t('promptFilter.collapseExpertSettings') : t('promptFilter.openExpertSettings')}
-                  <ChevronDown className={cn('size-4 transition-transform', expertSettingsOpen && 'rotate-180')} />
-                </Button>
-              </div>
-
-              {expertSettingsOpen ? (
-                <div className="mt-4 space-y-5 border-t pt-4">
-                  <p className="rounded-md border border-[hsl(var(--warning))]/20 bg-[hsl(var(--warning-bg))] px-3 py-2 text-xs leading-5 text-muted-foreground">{t('promptFilter.expertSettingsWarning')}</p>
-                  <div className="grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-4 rounded-lg border p-4">
-                    <Field label={t('promptFilter.threshold')}><DraftNumberInput min={1} max={100} value={form.prompt_filter_threshold} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_threshold: value }))} /></Field>
-                    <Field label={t('promptFilter.strictThreshold')}><DraftNumberInput min={1} max={100} value={form.prompt_filter_strict_threshold} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_strict_threshold: value }))} /></Field>
-                    <Field label={t('promptFilter.strictTerminal')} hint={t('promptFilter.strictTerminalHint')}><Select value={form.prompt_filter_strict_terminal_enabled ? 'true' : 'false'} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_strict_terminal_enabled: value === 'true' }))} options={booleanOptions} /></Field>
-                    <Field label={t('promptFilter.logMatches')}><Select value={form.prompt_filter_log_matches ? 'true' : 'false'} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_log_matches: value === 'true' }))} options={booleanOptions} /></Field>
-                    <Field label={t('promptFilter.maxTextLength')}><DraftNumberInput min={1024} max={262144} value={form.prompt_filter_max_text_length} onValueChange={(value) => setForm((current) => ({ ...current, prompt_filter_max_text_length: value }))} /></Field>
-                    <Field label={t('promptFilter.guard.segmentCacheEntries')} hint={t('promptFilter.guard.segmentCacheEntriesHint')}>
-                      <OptionalNumberInput
-                        value={expertSegmentCacheEntries}
-                        min={64}
-                        max={131072}
-                        placeholder="4096"
-                        onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_entries', next)}
-                      />
-                    </Field>
-                    <Field label={t('promptFilter.guard.segmentCacheTtlSeconds')} hint={t('promptFilter.guard.segmentCacheTtlSecondsHint')}>
-                      <OptionalNumberInput
-                        value={expertSegmentCacheTtlSeconds}
-                        min={10}
-                        max={86400}
-                        placeholder="600"
-                        onValueChange={(next) => updateExpertSegmentCache('exact_segment_cache_ttl_seconds', next)}
-                      />
-                    </Field>
-                  </div>
-                  <Field label={t('promptFilter.sensitiveWords')}><Textarea rows={5} value={form.prompt_filter_sensitive_words} placeholder={t('promptFilter.sensitiveWordsPlaceholder')} onChange={(event) => setForm((current) => ({ ...current, prompt_filter_sensitive_words: event.target.value }))} /><span className="block text-xs leading-5 text-muted-foreground">{t('promptFilter.sensitiveWordsHint')}</span></Field>
-                  <AdvancedProtectionEditor value={form.prompt_filter_advanced_config} onChange={(value) => setForm((current) => ({ ...current, prompt_filter_advanced_config: value }))} />
-                </div>
-              ) : null}
-            </div>
-          </div>
-          <DialogFooter className="flex-wrap border-t px-5 py-4 sm:justify-between sm:px-6">
-            <div className="flex flex-wrap items-end gap-2">
-              <div className="min-w-[210px] space-y-1.5">
-                <div className="text-xs font-semibold text-muted-foreground">{t('promptFilter.recommendedStrengthTitle')}</div>
-                <Select
-                  value={recommendedStrength}
-                  onValueChange={(value) => setRecommendedStrength(value as RecommendedProtectionStrength)}
-                  options={(['monitor', 'block'] as RecommendedProtectionStrength[]).map((strength) => ({
-                    value: strength,
-                    label: t(`promptFilter.recommendedStrength.${strength}.label`),
-                  }))}
-                />
-              </div>
-              <Button variant="ghost" onClick={applyRecommendedProtection}><Shield className="size-4" />{t('promptFilter.applyRecommended')}</Button>
-            </div>
-            <div className="flex gap-2">
-              <Button variant="outline" onClick={() => setAdvancedOpen(false)}>{t('common.close')}</Button>
-              <Button onClick={() => { onSave(); setAdvancedOpen(false) }} disabled={saving || Boolean(advancedConfigError)}><Save className="size-4" />{saving ? t('common.saving') : t('common.save')}</Button>
-            </div>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Card className="mt-4">
-        <CardContent>
-          <div className="mb-4 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
-            <SectionTitle title={t('promptFilter.recentLogsTitle')} />
-            <Button variant="outline" asChild>
-              <NavLink to="/prompt-filter/logs">{t('promptFilter.viewAllLogs')}</NavLink>
-            </Button>
-          </div>
-          <PromptFilterLogsTable logs={recentLogs} compact />
-        </CardContent>
-      </Card>
-      {confirmDialog}
-    </>
-  )
-}
-
-function PromptGuardEffectiveBanner({
-  state,
-  outerModeLabel,
-  saving,
-  onSwitchToShadow,
-}: {
-  state: PromptGuardEffectiveState
-  outerModeLabel: string
-  saving: boolean
-  onSwitchToShadow: () => void
-}) {
-  const { t } = useTranslation()
-  const stricter = state.stricterThanOuter
-  const values = {
-    outer: outerModeLabel,
-    guard: t(`promptFilter.guard.modes.${state.guardMode}.label`),
-  }
-  const title = stricter
-    ? t(state.actionLevel === 'enforce' ? 'promptFilter.guard.effectiveBanner.enforceTitle' : 'promptFilter.guard.effectiveBanner.warnTitle')
-    : t('promptFilter.guard.effectiveBanner.relaxedTitle')
-  const description = stricter
-    ? t(state.actionLevel === 'enforce' ? 'promptFilter.guard.effectiveBanner.enforceDescription' : 'promptFilter.guard.effectiveBanner.warnDescription', values)
-    : t('promptFilter.guard.effectiveBanner.relaxedDescription', {
-        ...values,
-        effect: t(`promptFilter.guard.effectiveBanner.relaxedEffect.${state.actionLevel}`),
-      })
-  return (
-    <div
-      role={stricter ? 'alert' : 'status'}
-      className={cn(
-        'mb-4 flex flex-col gap-3 rounded-xl border p-4 sm:flex-row sm:items-start sm:justify-between',
-        stricter
-          ? 'border-destructive/40 bg-destructive/[0.07]'
-          : 'border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))]',
-      )}
-    >
-      <div className="flex min-w-0 items-start gap-3">
-        {stricter
-          ? <ShieldAlert className="mt-0.5 size-5 shrink-0 text-destructive" />
-          : <AlertTriangle className="mt-0.5 size-5 shrink-0 text-[hsl(var(--warning))]" />}
-        <div className="min-w-0">
-          <div className="text-sm font-semibold text-foreground">{title}</div>
-          <p className="mt-1 text-sm leading-6 text-muted-foreground">{description}</p>
-        </div>
-      </div>
-      {stricter ? (
-        <Button variant="outline" className="shrink-0" disabled={saving} onClick={onSwitchToShadow}>
-          <Shield className="size-4" />
-          {t('promptFilter.guard.effectiveBanner.switchToShadow')}
-        </Button>
-      ) : null}
-    </div>
-  )
+  return <Card><CardContent className="space-y-3 text-sm leading-6">
+    <SectionTitle title={t('promptFilter.templateBlockEnabled')} />
+    <p>{t('promptFilter.help.templateBlockEnabled')}</p>
+    <p>{t('promptFilter.keywordPreblock.warning')}</p>
+    <SectionTitle title={t('promptFilter.guardV2Execution.title')} />
+    <p>{t('promptFilter.guardV2Execution.conditions')}</p>
+    <p>{t('promptFilter.guardV2Execution.warning')}</p>
+    <p>{t('promptFilter.guardV2Execution.scope')}</p>
+    <p>{t('promptFilter.guardV2Execution.failurePolicy')}</p>
+  </CardContent></Card>
 }
 
 function PromptLogFilterControls({
@@ -4653,18 +1752,9 @@ function LogsView({ onPromptLogsChanged }: { onPromptLogsChanged: () => Promise<
               <div className="grid gap-3 sm:grid-cols-3">
                 <AuditHealthFlag label={t('promptFilter.auditHealth.storage')} enabled={auditHealth.storage_ready} />
                 <AuditHealthFlag label={t('promptFilter.auditHealth.promptFilter')} enabled={auditHealth.prompt_filter_enabled} />
-                <AuditHealthFlag label={t('promptFilter.auditHealth.modelReview')} enabled={auditHealth.review_enabled} />
                 <AuditHealthFlag label={t('promptFilter.auditHealth.conversationLock')} enabled={auditHealth.conversation_lock_enabled} />
-                <AuditHealthMetric label={t('promptFilter.auditHealth.reviewKeys')} value={`${auditHealth.review_pool.available} / ${auditHealth.review_pool.configured}`} danger={auditHealth.review_pool.available === 0} />
                 <AuditHealthMetric label={t('promptFilter.auditHealth.queuePending')} value={auditHealth.queue.pending_high + auditHealth.queue.pending_low} />
                 <AuditHealthMetric label={t('promptFilter.auditHealth.queueFailures')} value={auditHealth.queue.failed + auditHealth.queue.dropped_high} danger={auditHealth.queue.failed + auditHealth.queue.dropped_high > 0} />
-              </div>
-              <div className={cn('rounded-lg border p-3 text-sm', auditHealth.review_pool.available === 0 && 'border-[hsl(var(--warning))]/40 bg-[hsl(var(--warning-bg))]')}>
-                <div className="font-medium">{auditHealth.review_fail_closed ? t('promptFilter.auditHealth.fallbackBlock') : t('promptFilter.auditHealth.fallbackLocal')}</div>
-                <div className="mt-1 text-xs text-muted-foreground">
-                  {t('promptFilter.auditHealth.reviewPoolDetail', { cooling: auditHealth.review_pool.cooling_down, probing: auditHealth.review_pool.probing })}
-                  {auditHealth.review_pool.next_retry_at ? ` · ${t('promptFilter.auditHealth.nextRetry', { time: formatBeijingTime(auditHealth.review_pool.next_retry_at) })}` : ''}
-                </div>
               </div>
               {auditHealth.latest_incident_id ? (
                 <div className="rounded-lg border p-3 text-sm">
@@ -4953,10 +2043,7 @@ function PromptRiskProfileDetailButton({ profile }: { profile: PromptRiskProfile
   const { t } = useTranslation()
   const { showToast } = useToast()
   const [open, setOpen] = useState(false)
-  const [trustOpen, setTrustOpen] = useState(false)
-  const [trustSaving, setTrustSaving] = useState(false)
   const [unlockingConversation, setUnlockingConversation] = useState(false)
-  const [trustDraft, setTrustDraft] = useState({ durationHours: 24, riskThreshold: 35, reason: '' })
   const [detail, setDetail] = useState<PromptRiskProfileDetailResponse | null>(null)
   const [eventPage, setEventPage] = useState(1)
   const [eventPageSize, setEventPageSize] = usePersistedPageSize('prompt_risk_profile_events', 20, DEFAULT_PAGE_SIZE_OPTIONS)
@@ -4982,35 +2069,6 @@ function PromptRiskProfileDetailButton({ profile }: { profile: PromptRiskProfile
   const item = detail?.profile ?? profile
   const totalPages = Math.max(1, Math.ceil((detail?.event_total ?? 0) / eventPageSize))
   const trustEventTotalPages = Math.max(1, Math.ceil((detail?.trust_event_total ?? 0) / trustEventPageSize))
-  const saveTrust = async () => {
-    setTrustSaving(true)
-    try {
-      await api.upsertPromptRiskTrust(item.subject_type, item.subject_key, {
-        duration_hours: trustDraft.durationHours,
-        risk_threshold: trustDraft.riskThreshold,
-        reason: trustDraft.reason.trim(),
-      })
-      setTrustOpen(false)
-      showToast(t('promptFilter.risk.trust.saved'))
-      await loadDetail()
-    } catch (err) {
-      showToast(getErrorMessage(err), 'error')
-    } finally {
-      setTrustSaving(false)
-    }
-  }
-  const revokeTrust = async () => {
-    setTrustSaving(true)
-    try {
-      await api.revokePromptRiskTrust(item.subject_type, item.subject_key)
-      showToast(t('promptFilter.risk.trust.revoked'))
-      await loadDetail()
-    } catch (err) {
-      showToast(getErrorMessage(err), 'error')
-    } finally {
-      setTrustSaving(false)
-    }
-  }
   const unlockConversation = async () => {
     const lock = item.conversation_lock
     const userCooldown = lock?.restriction_scope === 'user_cooldown' || item.subject_type === 'newapi_user'
@@ -5053,17 +2111,16 @@ function PromptRiskProfileDetailButton({ profile }: { profile: PromptRiskProfile
           <div className="rounded-lg border bg-muted/20 p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <div className="flex flex-wrap items-center gap-2 font-semibold"><Shield className="size-4" />{t('promptFilter.risk.trust.title')}{item.trust_policy ? <Badge variant={item.trust_policy.status === 'active' ? 'default' : 'outline'}>{t(`promptFilter.risk.trust.status.${item.trust_policy.status}`, { defaultValue: item.trust_policy.status })}</Badge> : null}</div>
+                <div className="flex flex-wrap items-center gap-2 font-semibold"><Shield className="size-4" />{t('promptFilter.risk.trust.title')}{item.trust_policy ? <Badge variant="outline">{t(`promptFilter.risk.trust.status.${item.trust_policy.status}`, { defaultValue: item.trust_policy.status })}</Badge> : null}</div>
                 <p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">{t('promptFilter.risk.trust.description')}</p>
               </div>
-              {item.is_person ? <div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={() => { setTrustDraft({ durationHours: 24, riskThreshold: item.trust_policy?.risk_threshold ?? 35, reason: item.trust_policy?.reason ?? '' }); setTrustOpen(true) }}>{item.trust_policy?.status === 'active' ? t('promptFilter.risk.trust.adjust') : t('promptFilter.risk.trust.enable')}</Button>{item.trust_policy?.status === 'active' ? <Button size="sm" variant="destructive" disabled={trustSaving} onClick={() => void revokeTrust()}>{t('promptFilter.risk.trust.revoke')}</Button> : null}</div> : null}
             </div>
             {item.trust_policy ? <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4"><PromptPolicyDetailField label={t('promptFilter.risk.trust.source')} value={t(`promptFilter.risk.trust.sources.${item.trust_policy.source || 'manual'}`)} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.validUntil')} value={formatBeijingTime(item.trust_policy.valid_until)} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.threshold')} value={String(item.trust_policy.risk_threshold)} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.bypassCount')} value={String(item.trust_policy.bypass_count)} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.modelReviewCount')} value={String(item.trust_policy.model_review_count ?? 0)} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.lastModelReview')} value={item.trust_policy.last_model_review_at ? formatBeijingTime(item.trust_policy.last_model_review_at) : '-'} /><PromptPolicyDetailField label={t('promptFilter.risk.trust.lastEvaluation')} value={item.trust_policy.last_evaluated_at ? `${item.trust_policy.last_risk_score} · ${formatBeijingTime(item.trust_policy.last_evaluated_at)}` : '-'} /></div> : <p className="mt-3 text-xs text-muted-foreground">{item.is_person ? t('promptFilter.risk.trust.notEnabled') : t('promptFilter.risk.trust.personOnly')}</p>}
           </div>
           {detail?.adaptive_review_basis ? <div className="rounded-lg border border-[hsl(var(--info))]/25 bg-[hsl(var(--info-bg))] p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div><div className="font-semibold">{t('promptFilter.risk.trust.basisTitle')}</div><p className="mt-1 text-xs leading-5 text-muted-foreground">{t('promptFilter.risk.trust.basisDescription')}</p></div>
-              <Badge variant={detail.adaptive_review_basis.decision === 'adaptive_active' ? 'default' : 'outline'}>{t(`promptFilter.risk.trust.decisions.${detail.adaptive_review_basis.decision}`, { defaultValue: detail.adaptive_review_basis.decision })}</Badge>
+              <Badge variant="outline">{t(`promptFilter.risk.trust.decisions.${detail.adaptive_review_basis.decision}`, { defaultValue: detail.adaptive_review_basis.decision })}</Badge>
             </div>
             <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               <PromptPolicyDetailField label={t('promptFilter.risk.trust.cleanReviews')} value={`${detail.adaptive_review_basis.clean_review_count} / ${detail.adaptive_review_basis.min_clean_reviews}`} />
@@ -5106,18 +2163,6 @@ function PromptRiskProfileDetailButton({ profile }: { profile: PromptRiskProfile
         </div>
       </DialogContent>
     </Dialog>
-    <Dialog open={trustOpen} onOpenChange={(value) => { if (!trustSaving) setTrustOpen(value) }}>
-      <DialogContent>
-        <DialogHeader><DialogTitle>{t('promptFilter.risk.trust.dialogTitle')}</DialogTitle><DialogDescription>{t('promptFilter.risk.trust.dialogDescription')}</DialogDescription></DialogHeader>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label={t('promptFilter.risk.trust.duration')}><Select value={String(trustDraft.durationHours)} onValueChange={(value) => setTrustDraft((current) => ({ ...current, durationHours: Number(value) }))} options={[{ label: '24h', value: '24' }, { label: '72h', value: '72' }, { label: '7d', value: '168' }, { label: '30d', value: '720' }]} /></Field>
-          <Field label={t('promptFilter.risk.trust.threshold')}><DraftNumberInput min={15} max={79} value={trustDraft.riskThreshold} onValueChange={(value) => setTrustDraft((current) => ({ ...current, riskThreshold: value }))} /></Field>
-        </div>
-        <Field label={t('promptFilter.risk.trust.reason')} hint={t('promptFilter.risk.trust.reasonHint')}><Textarea rows={4} value={trustDraft.reason} onChange={(event) => setTrustDraft((current) => ({ ...current, reason: event.target.value }))} /></Field>
-        <div className="rounded-lg border border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))] p-3 text-xs leading-5 text-muted-foreground">{t('promptFilter.risk.trust.safetyHint')}</div>
-        <DialogFooter><Button variant="outline" disabled={trustSaving} onClick={() => setTrustOpen(false)}>{t('common.cancel')}</Button><Button disabled={trustSaving || !trustDraft.reason.trim()} onClick={() => void saveTrust()}>{trustSaving ? t('common.saving') : t('common.save')}</Button></DialogFooter>
-      </DialogContent>
-    </Dialog>
   </>
 }
 
@@ -5129,666 +2174,6 @@ function promptRiskBadgeClass(level: PromptRiskProfile['risk_level']) {
     case 'observed': return 'border-blue-500/30 bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400'
     default: return 'border-emerald-500/30 bg-emerald-500/12 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400'
   }
-}
-
-function RulesView({
-  form,
-  rules,
-  saving,
-  onRulesUpdated,
-}: {
-  form: PromptFilterForm
-  rules: PromptFilterRulesResponse | null
-  saving: boolean
-  onRulesUpdated: (rules: PromptFilterRulesResponse, settings?: SystemSettings) => void
-}) {
-  const { t } = useTranslation()
-  const { showToast } = useToast()
-  const [infoOpen, setInfoOpen] = useState(false)
-  const [previewRule, setPreviewRule] = useState<PromptFilterRule | null>(null)
-  const [previewPatternCopied, setPreviewPatternCopied] = useState(false)
-  const [customDialogMode, setCustomDialogMode] = useState<'create' | 'edit' | null>(null)
-  const [editingCustomOriginalFingerprint, setEditingCustomOriginalFingerprint] = useState<string | null>(null)
-  const [customDialogDraft, setCustomDialogDraft] = useState<CustomRuleDraft>(defaultCustomRuleDraft)
-  const [savingRule, setSavingRule] = useState('')
-  const [categoryFilter, setCategoryFilter] = useState<string>('')
-  const [selectedRules, setSelectedRules] = useState<Set<string>>(new Set())
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(10)
-
-  const openRulePreview = (rule: PromptFilterRule) => {
-    setPreviewRule(rule)
-    setPreviewPatternCopied(false)
-  }
-
-  const copyPreviewPattern = async () => {
-    if (!previewRule?.pattern) return
-    try {
-      await navigator.clipboard.writeText(previewRule.pattern)
-      setPreviewPatternCopied(true)
-      window.setTimeout(() => setPreviewPatternCopied(false), 1500)
-    } catch {
-      // ignore clipboard failures
-    }
-  }
-
-  const disabled = useMemo(() => parseJSONList<string>(form.prompt_filter_disabled_patterns), [form.prompt_filter_disabled_patterns])
-  const customPatterns = useMemo(
-    () => parseJSONList<PromptFilterRule>(form.prompt_filter_custom_patterns),
-    [form.prompt_filter_custom_patterns],
-  )
-
-  const allCategories = useMemo(() => {
-    const cats = new Set<string>()
-    ;(rules?.builtin_patterns ?? []).forEach((rule) => rule.category && cats.add(rule.category))
-    return Array.from(cats).sort()
-  }, [rules?.builtin_patterns])
-
-  const filteredBuiltinRules = useMemo(() => {
-    const builtins = rules?.builtin_patterns ?? []
-    if (!categoryFilter) return builtins
-    return builtins.filter((rule) => rule.category === categoryFilter)
-  }, [rules?.builtin_patterns, categoryFilter])
-
-  const paginatedRules = useMemo(() => {
-    const start = (page - 1) * pageSize
-    return filteredBuiltinRules.slice(start, start + pageSize)
-  }, [filteredBuiltinRules, page, pageSize])
-
-  const totalPages = Math.max(1, Math.ceil(filteredBuiltinRules.length / pageSize))
-
-  const toggleSelectAll = () => {
-    if (selectedRules.size === paginatedRules.length) {
-      setSelectedRules(new Set())
-    } else {
-      setSelectedRules(new Set(paginatedRules.map((rule) => rule.name)))
-    }
-  }
-
-  const toggleSelectRule = (ruleName: string) => {
-    const next = new Set(selectedRules)
-    if (next.has(ruleName)) {
-      next.delete(ruleName)
-    } else {
-      next.add(ruleName)
-    }
-    setSelectedRules(next)
-  }
-
-  const batchToggleRules = async (enable: boolean) => {
-    if (selectedRules.size === 0) return
-    const current = new Set(disabled.map((name) => name.toLowerCase()))
-    selectedRules.forEach((ruleName) => {
-      if (enable) {
-        current.delete(ruleName.toLowerCase())
-      } else {
-        current.add(ruleName.toLowerCase())
-      }
-    })
-    const names = (rules?.builtin_patterns ?? [])
-      .map((item) => item.name)
-      .filter((name) => current.has(name.toLowerCase()))
-    if (await savePartialAndReload({ prompt_filter_disabled_patterns: JSON.stringify(names) })) {
-      setSelectedRules(new Set())
-    }
-  }
-
-  const savePartialAndReload = async (partial: Partial<SystemSettings>): Promise<boolean> => {
-    setSavingRule('rules')
-    try {
-      const updated = await api.updateSettings(partial)
-      const nextRules = await api.getPromptFilterRules()
-      onRulesUpdated(nextRules, updated)
-      return true
-    } catch (error) {
-      if (error instanceof AdminAPIError && error.status === 409) {
-        try {
-          const [latestSettings, latestRules] = await Promise.all([
-            api.getSettings(),
-            api.getPromptFilterRules(),
-          ])
-          onRulesUpdated(latestRules, latestSettings)
-          showToast(t('promptFilter.ruleSaveConflict'), 'warning')
-        } catch (refreshError) {
-          showToast(`${t('promptFilter.ruleSaveConflictRefreshFailed')}: ${getErrorMessage(refreshError)}`, 'error')
-        }
-        return false
-      }
-      showToast(`${t('promptFilter.saveFailed')}: ${getErrorMessage(error)}`, 'error')
-      return false
-    } finally {
-      setSavingRule('')
-    }
-  }
-
-  const toggleBuiltin = async (rule: PromptFilterRule) => {
-    const current = new Set(disabled.map((name) => name.toLowerCase()))
-    if (rule.enabled) {
-      current.add(rule.name.toLowerCase())
-    } else {
-      current.delete(rule.name.toLowerCase())
-    }
-    const names = (rules?.builtin_patterns ?? [])
-      .map((item) => item.name)
-      .filter((name) => current.has(name.toLowerCase()))
-    await savePartialAndReload({ prompt_filter_disabled_patterns: JSON.stringify(names) })
-  }
-
-  const saveCustomPatterns = async (next: PromptFilterRule[]): Promise<boolean> => {
-    return savePartialAndReload({
-      prompt_filter_custom_patterns: JSON.stringify(next),
-      prompt_filter_custom_patterns_expected: form.prompt_filter_custom_patterns || '[]',
-    })
-  }
-
-  const startCreateCustomRule = () => {
-    setCustomDialogMode('create')
-    setEditingCustomOriginalFingerprint(null)
-    setCustomDialogDraft(defaultCustomRuleDraft)
-  }
-
-  const startEditCustomRule = (index: number) => {
-    const rule = customPatterns[index]
-    if (!rule) return
-    setCustomDialogMode('edit')
-    setEditingCustomOriginalFingerprint(customRuleIdentity(rule))
-    setCustomDialogDraft(customRuleDraftFromRule(rule))
-  }
-
-  const closeCustomRuleDialog = () => {
-    setCustomDialogMode(null)
-    setEditingCustomOriginalFingerprint(null)
-    setCustomDialogDraft(defaultCustomRuleDraft)
-  }
-
-  const saveCustomRuleDialog = async () => {
-    const name = customDialogDraft.name.trim()
-    const pattern = customDialogDraft.pattern
-    const weight = parseRuleWeight(customDialogDraft.weight)
-    if (!name || !pattern.trim() || weight === null) return
-
-    if (customDialogMode === 'create') {
-      const saved = await saveCustomPatterns([
-        ...customPatterns,
-        {
-          name,
-          pattern,
-          weight,
-          category: customDialogDraft.category.trim() || 'custom',
-          strict: customDialogDraft.strict,
-          enabled: true,
-        },
-      ])
-      if (saved) closeCustomRuleDialog()
-      return
-    }
-
-    if (customDialogMode === 'edit' && editingCustomOriginalFingerprint !== null) {
-      const editingCustomIndex = customPatterns.findIndex((rule) => customRuleIdentity(rule) === editingCustomOriginalFingerprint)
-      const existing = customPatterns[editingCustomIndex]
-      if (editingCustomIndex < 0 || !existing) {
-        showToast(t('promptFilter.ruleEditTargetMissing'), 'warning')
-        return
-      }
-      const next = customPatterns.map((rule, index) => index === editingCustomIndex ? {
-        ...rule,
-        name,
-        pattern,
-        weight,
-        category: customDialogDraft.category.trim() || 'custom',
-        strict: customDialogDraft.strict,
-        enabled: rule.enabled !== false,
-      } : rule)
-      if (await saveCustomPatterns(next)) closeCustomRuleDialog()
-    }
-  }
-
-  const toggleCustom = async (index: number) => {
-    const next = customPatterns.map((rule, i) => i === index ? { ...rule, enabled: rule.enabled === false } : rule)
-    await saveCustomPatterns(next)
-  }
-
-  const deleteCustom = async (index: number) => {
-    await saveCustomPatterns(customPatterns.filter((_, i) => i !== index))
-  }
-
-  return (
-    <>
-      <Card>
-        <CardContent>
-          <div className="mb-4 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
-            <div>
-              <SectionTitle title={t('promptFilter.rulesCatalogTitle')} />
-              <p className="mt-1 text-sm text-muted-foreground">{t('promptFilter.rulesCatalogDesc')}</p>
-            </div>
-            <Button variant="outline" onClick={() => setInfoOpen(true)}>
-              <HelpCircle className="size-4" />
-              {t('promptFilter.ruleHelp')}
-            </Button>
-          </div>
-
-          <div className="mb-4 flex flex-wrap items-center gap-3">
-            <div className="min-w-[240px]">
-              <Field label={t('promptFilter.filterByCategory')}>
-                <Select
-                  value={categoryFilter}
-                  onValueChange={(value) => {
-                    setCategoryFilter(value)
-                    setPage(1)
-                    setSelectedRules(new Set())
-                  }}
-                  options={[
-                    { label: t('common.all'), value: '' },
-                    ...allCategories.map((cat) => ({ label: cat, value: cat }))
-                  ]}
-                />
-              </Field>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" onClick={toggleSelectAll}>
-                {selectedRules.size === paginatedRules.length && paginatedRules.length > 0 ? t('promptFilter.deselectAll') : t('promptFilter.selectAll')}
-              </Button>
-              <Button size="sm" variant="default" onClick={() => void batchToggleRules(true)} disabled={selectedRules.size === 0 || savingRule !== ''}>
-                {t('promptFilter.batchEnable')} ({selectedRules.size})
-              </Button>
-              <Button size="sm" variant="destructive" onClick={() => void batchToggleRules(false)} disabled={selectedRules.size === 0 || savingRule !== ''}>
-                {t('promptFilter.batchDisable')} ({selectedRules.size})
-              </Button>
-            </div>
-          </div>
-
-          <div className="overflow-x-auto rounded-lg border border-border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-12">
-                    <input
-                      type="checkbox"
-                      checked={selectedRules.size === paginatedRules.length && paginatedRules.length > 0}
-                      onChange={toggleSelectAll}
-                      className="size-4 cursor-pointer"
-                    />
-                  </TableHead>
-                  <TableHead>{t('promptFilter.ruleName')}</TableHead>
-                  <TableHead>{t('promptFilter.ruleCategory')}</TableHead>
-                  <TableHead>{t('promptFilter.ruleWeight')}</TableHead>
-                  <TableHead>{t('promptFilter.rulePattern')}</TableHead>
-                  <TableHead>{t('common.actions')}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {paginatedRules.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="h-20 text-center text-muted-foreground">{t('promptFilter.noRulesInCategory')}</TableCell>
-                  </TableRow>
-                ) : paginatedRules.map((rule) => (
-                  <RuleRow
-                    key={rule.name}
-                    rule={rule}
-                    selected={selectedRules.has(rule.name)}
-                    onSelect={() => toggleSelectRule(rule.name)}
-                    onPreview={() => openRulePreview(rule)}
-                    onToggle={() => void toggleBuiltin(rule)}
-                    busy={saving || savingRule !== ''}
-                  />
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-
-          <Pagination
-            page={page}
-            totalPages={totalPages}
-            totalItems={filteredBuiltinRules.length}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={(next) => {
-              setPage(1)
-              setPageSize(next)
-              setSelectedRules(new Set())
-            }}
-            pageSizeOptions={[10, 20, 50, 100]}
-          />
-        </CardContent>
-      </Card>
-
-      <Card className="mt-4">
-        <CardContent>
-          <div className="mb-4 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
-            <div>
-              <SectionTitle title={t('promptFilter.customRulesTitle')} />
-              <p className="mt-1 text-sm text-muted-foreground">{t('promptFilter.customRulesDesc')}</p>
-            </div>
-            <Button onClick={startCreateCustomRule} disabled={savingRule !== ''}>
-              <Plus className="size-4" />
-              {t('promptFilter.addCustomRule')}
-            </Button>
-          </div>
-
-          <div className="overflow-x-auto rounded-lg border border-border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t('promptFilter.ruleName')}</TableHead>
-                  <TableHead>{t('promptFilter.ruleCategory')}</TableHead>
-                  <TableHead>{t('promptFilter.ruleWeight')}</TableHead>
-                  <TableHead>{t('promptFilter.rulePattern')}</TableHead>
-                  <TableHead>{t('common.actions')}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {customPatterns.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={5} className="h-20 text-center text-muted-foreground">{t('promptFilter.noCustomRules')}</TableCell>
-                  </TableRow>
-                ) : customPatterns.map((rule, index) => (
-                  <RuleRow
-                    key={`${customRuleIdentity(rule)}-${index}`}
-                    rule={{ ...rule, builtin: false, enabled: rule.enabled !== false }}
-                    onPreview={() => openRulePreview({ ...rule, builtin: false, enabled: rule.enabled !== false })}
-                    onToggle={() => void toggleCustom(index)}
-                    onEdit={() => startEditCustomRule(index)}
-                    onDelete={() => void deleteCustom(index)}
-                    iconActions
-                    busy={savingRule !== ''}
-                  />
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Dialog open={customDialogMode !== null} onOpenChange={(open) => { if (!open) closeCustomRuleDialog() }}>
-        <DialogContent className="max-h-[calc(100vh-2rem)] max-w-2xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>{customDialogMode === 'create' ? t('promptFilter.addCustomRule') : t('promptFilter.editCustomRule')}</DialogTitle>
-            <DialogDescription>{customDialogMode === 'create' ? t('promptFilter.addCustomRuleDesc') : t('promptFilter.editCustomRuleDesc')}</DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3 sm:grid-cols-[minmax(160px,0.8fr)_minmax(0,1.2fr)]">
-            <Field label={t('promptFilter.ruleName')}>
-              <Input value={customDialogDraft.name} onChange={(event) => setCustomDialogDraft((current) => ({ ...current, name: event.target.value }))} placeholder="custom_rule" />
-            </Field>
-            <Field label={t('promptFilter.ruleCategory')}>
-              <Input value={customDialogDraft.category} onChange={(event) => setCustomDialogDraft((current) => ({ ...current, category: event.target.value }))} />
-            </Field>
-          </div>
-          <Field label={t('promptFilter.rulePattern')}>
-            <Textarea rows={5} value={customDialogDraft.pattern} onChange={(event) => setCustomDialogDraft((current) => ({ ...current, pattern: event.target.value }))} placeholder="(?i)dangerous phrase" />
-          </Field>
-          <RulePatternTester pattern={customDialogDraft.pattern} />
-          <div className="grid gap-3 sm:grid-cols-[minmax(120px,0.8fr)_minmax(140px,0.8fr)]">
-            <Field label={t('promptFilter.ruleWeight')}>
-              <Input type="number" min={1} max={1000} value={customDialogDraft.weight} onChange={(event) => setCustomDialogDraft((current) => ({ ...current, weight: event.target.value }))} />
-            </Field>
-            <Field label={t('promptFilter.ruleStrict')}>
-              <Select value={customDialogDraft.strict ? 'true' : 'false'} onValueChange={(value) => setCustomDialogDraft((current) => ({ ...current, strict: value === 'true' }))} triggerClassName="h-9 rounded-md px-3 text-sm" options={[{ label: t('common.enabled'), value: 'true' }, { label: t('common.disabled'), value: 'false' }]} />
-            </Field>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={closeCustomRuleDialog} disabled={savingRule !== ''}>{t('common.cancel')}</Button>
-            <Button onClick={() => void saveCustomRuleDialog()} disabled={savingRule !== '' || !customDialogDraft.name.trim() || !customDialogDraft.pattern.trim() || parseRuleWeight(customDialogDraft.weight) === null}>
-              <Save className="size-4" />
-              {savingRule !== '' ? t('common.saving') : t('common.save')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('promptFilter.ruleHelpTitle')}</DialogTitle>
-            <DialogDescription>{t('promptFilter.ruleHelpDesc')}</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 text-sm leading-relaxed text-muted-foreground">
-            <p>{t('promptFilter.ruleHelpBody1')}</p>
-            <pre className="max-h-64 overflow-auto rounded-lg bg-muted/50 p-3 text-xs text-foreground">{`{
-  "name": "custom_reverse_shell",
-  "pattern": "(?i)reverse\\\\s+shell",
-  "weight": 60,
-  "category": "remote_access",
-  "strict": true,
-  "enabled": true
-}`}</pre>
-            <p>{t('promptFilter.ruleHelpBody2')}</p>
-          </div>
-          <DialogFooter>
-            <Button onClick={() => setInfoOpen(false)}>{t('common.confirm')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog
-        open={previewRule !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setPreviewRule(null)
-            setPreviewPatternCopied(false)
-          }
-        }}
-      >
-        <DialogContent className="max-h-[calc(100vh-2rem)] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle className="font-mono text-base">{previewRule?.name}</DialogTitle>
-            <DialogDescription>{t('promptFilter.rulePreviewDesc')}</DialogDescription>
-          </DialogHeader>
-
-          {previewRule ? (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-2">
-                {previewRule.builtin ? (
-                  <Badge variant="secondary">{t('promptFilter.builtinRule')}</Badge>
-                ) : (
-                  <Badge variant="outline">{t('promptFilter.customRule')}</Badge>
-                )}
-                {previewRule.strict ? <Badge variant="destructive">{t('promptFilter.ruleStrict')}</Badge> : null}
-                <Badge variant={previewRule.enabled !== false ? 'default' : 'outline'}>
-                  {previewRule.enabled !== false ? t('common.enabled') : t('common.disabled')}
-                </Badge>
-                <Badge variant="outline" className="font-mono">
-                  {t('promptFilter.ruleWeight')}: {previewRule.weight}
-                </Badge>
-                <Badge variant="outline" className="font-mono">
-                  {t('promptFilter.ruleCategory')}: {previewRule.category || '-'}
-                </Badge>
-              </div>
-
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-foreground">{t('promptFilter.rulePattern')}</span>
-                  <Button type="button" size="sm" variant="outline" onClick={() => void copyPreviewPattern()}>
-                    <Copy className="size-3.5" />
-                    {previewPatternCopied ? t('promptFilter.patternCopied') : t('promptFilter.copyPattern')}
-                  </Button>
-                </div>
-                <pre className="max-h-[min(40vh,360px)] overflow-auto whitespace-pre-wrap break-all rounded-lg border border-foreground/12 bg-muted/40 p-3 font-mono text-xs leading-6 text-foreground">
-                  {previewRule.pattern || '-'}
-                </pre>
-              </div>
-
-              <RulePatternTester pattern={previewRule.pattern || ''} />
-            </div>
-          ) : null}
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPreviewRule(null)}>{t('common.close')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
-  )
-}
-
-function RulePatternTester({ pattern, className }: { pattern: string; className?: string }) {
-  const { t } = useTranslation()
-  const [state, setState] = useState<RulePatternTestState>(defaultRulePatternTestState)
-  const requestIdRef = useRef(0)
-
-  useEffect(() => {
-    requestIdRef.current += 1
-    setState((current) => ({ ...current, result: null, message: '' }))
-  }, [pattern])
-
-  const runPatternTest = async () => {
-    const text = state.text
-    if (!pattern.trim()) {
-      setState((current) => ({ ...current, result: 'invalid', message: t('promptFilter.rulePatternRequired') }))
-      return
-    }
-    if (!text.trim()) {
-      setState((current) => ({ ...current, result: 'invalid', message: t('promptFilter.ruleTestTextRequired') }))
-      return
-    }
-    const requestId = requestIdRef.current + 1
-    requestIdRef.current = requestId
-    setState((current) => ({ ...current, testing: true, result: null, message: '' }))
-    try {
-      const result = await api.testPromptFilterRulePattern({ pattern, text })
-      if (requestIdRef.current !== requestId) return
-      if (result.error) {
-        setState((current) => ({ ...current, testing: false, result: 'invalid', message: result.error || t('promptFilter.rulePatternInvalid') }))
-      } else if (result.matched) {
-        setState((current) => ({ ...current, testing: false, result: 'matched', message: t('promptFilter.ruleTestMatched') }))
-      } else {
-        setState((current) => ({ ...current, testing: false, result: 'not_matched', message: t('promptFilter.ruleTestNotMatched') }))
-      }
-    } catch (err) {
-      if (requestIdRef.current !== requestId) return
-      setState((current) => ({ ...current, testing: false, result: 'invalid', message: getErrorMessage(err) }))
-    }
-  }
-
-  const resultClass = state.result === 'matched'
-    ? 'border-[hsl(var(--success))]/30 bg-[hsl(var(--success-bg))] text-[hsl(var(--success))]'
-    : state.result === 'not_matched'
-      ? 'border-[hsl(var(--warning))]/30 bg-[hsl(var(--warning-bg))] text-[hsl(var(--warning))]'
-      : 'border-destructive/30 bg-destructive/10 text-destructive'
-
-  return (
-    <div className={cn('rounded-lg border border-border bg-muted/20 p-3', className)}>
-      <div className="mb-3 flex items-center justify-between gap-3 max-sm:flex-col max-sm:items-stretch">
-        <div>
-          <div className="text-sm font-semibold text-foreground">{t('promptFilter.rulePatternTesterTitle')}</div>
-          <p className="mt-1 text-xs text-muted-foreground">{t('promptFilter.rulePatternTesterDesc')}</p>
-        </div>
-        <Button size="sm" variant="outline" onClick={() => void runPatternTest()} disabled={state.testing || !pattern.trim() || !state.text.trim()}>
-          <Search className="size-3.5" />
-          {state.testing ? t('promptFilter.rulePatternTesting') : t('promptFilter.rulePatternTest')}
-        </Button>
-      </div>
-      <Textarea
-        rows={3}
-        value={state.text}
-        placeholder={t('promptFilter.ruleTestTextPlaceholder')}
-        onChange={(event) => {
-          requestIdRef.current += 1
-          setState((current) => ({ ...current, text: event.target.value, result: null, message: '' }))
-        }}
-      />
-      {state.result && state.message ? (
-        <div className={cn('mt-3 rounded-md border px-3 py-2 text-sm font-medium', resultClass)}>{state.message}</div>
-      ) : null}
-    </div>
-  )
-}
-
-function RuleRow({
-  rule,
-  selected,
-  onSelect,
-  onPreview,
-  onToggle,
-  onEdit,
-  onDelete,
-  iconActions = false,
-  busy,
-}: {
-  rule: PromptFilterRule
-  selected?: boolean
-  onSelect?: () => void
-  onPreview?: () => void
-  onToggle: () => void
-  onEdit?: () => void
-  onDelete?: () => void
-  iconActions?: boolean
-  busy?: boolean
-}) {
-  const { t } = useTranslation()
-  const enabled = rule.enabled !== false
-  return (
-    <TableRow
-      className={onPreview ? 'cursor-pointer hover:bg-muted/30' : undefined}
-      onClick={onPreview}
-    >
-      {onSelect !== undefined ? (
-        <TableCell onClick={(event) => event.stopPropagation()}>
-          <input
-            type="checkbox"
-            checked={selected}
-            onChange={onSelect}
-            className="size-4 cursor-pointer"
-          />
-        </TableCell>
-      ) : null}
-      <TableCell>
-        <button
-          type="button"
-          className="text-left"
-          onClick={(event) => {
-            if (!onPreview) return
-            event.stopPropagation()
-            onPreview()
-          }}
-        >
-          <div className="font-mono text-xs font-semibold text-foreground transition-colors hover:text-primary">
-            {rule.name}
-          </div>
-        </button>
-        <div className="mt-1 flex gap-1">
-          {rule.builtin ? <Badge variant="secondary">{t('promptFilter.builtinRule')}</Badge> : <Badge variant="outline">{t('promptFilter.customRule')}</Badge>}
-          {rule.strict ? <Badge variant="destructive">{t('promptFilter.ruleStrict')}</Badge> : null}
-          <Badge variant={enabled ? 'default' : 'outline'}>{enabled ? t('common.enabled') : t('common.disabled')}</Badge>
-        </div>
-      </TableCell>
-      <TableCell>{rule.category || '-'}</TableCell>
-      <TableCell className="font-mono text-sm">{rule.weight}</TableCell>
-      <TableCell className="max-w-[520px]">
-        <code
-          className={cn(
-            'line-clamp-2 whitespace-normal break-all rounded bg-muted/60 px-2 py-1 text-xs text-muted-foreground',
-            onPreview && 'transition-colors hover:bg-primary/10 hover:text-foreground',
-          )}
-          title={onPreview ? t('promptFilter.rulePreviewHint') : undefined}
-        >
-          {rule.pattern}
-        </code>
-      </TableCell>
-      <TableCell onClick={(event) => event.stopPropagation()}>
-        <div className="flex flex-wrap gap-2">
-          {iconActions ? (
-            <Button size="icon-sm" variant="ghost" onClick={onToggle} disabled={busy} aria-label={enabled ? t('promptFilter.disableRule') : t('promptFilter.enableRule')} title={enabled ? t('promptFilter.disableRule') : t('promptFilter.enableRule')}>
-              {enabled ? <PowerOff className="size-3.5" /> : <Power className="size-3.5" />}
-            </Button>
-          ) : (
-            <Button size="sm" variant="outline" onClick={onToggle} disabled={busy}>
-              {enabled ? t('promptFilter.disableRule') : t('promptFilter.enableRule')}
-            </Button>
-          )}
-          {onEdit ? (
-            <Button size="icon-sm" variant="ghost" onClick={onEdit} disabled={busy} aria-label={t('promptFilter.editCustomRule')} title={t('promptFilter.editCustomRule')}>
-              <Pencil className="size-3.5" />
-            </Button>
-          ) : null}
-          {onDelete ? (
-            <Button size="icon-sm" variant="ghost" onClick={onDelete} disabled={busy} aria-label={t('common.delete')} title={t('common.delete')}>
-              <Trash2 className="size-3.5" />
-            </Button>
-          ) : null}
-        </div>
-      </TableCell>
-    </TableRow>
-  )
 }
 
 function PromptPolicyIncidentsTable({ incidents, onDeleted }: { incidents: PromptPolicyIncident[]; onDeleted: () => Promise<void> }) {
@@ -5965,32 +2350,6 @@ function PromptRiskSubjectList({ subjects, compact = false }: { subjects: Prompt
   )
 }
 
-const DRAFT_AI_PREFERENCE_KEY = 'prompt_intel_draft_ai'
-type DraftAIPreference = { provider: PromptIntelligenceAIProvider; model: string; apiKeyId: string }
-function readDraftAIPreference(): DraftAIPreference {
-  const fallback: DraftAIPreference = { provider: 'account_pool', model: '', apiKeyId: '0' }
-  try {
-    const raw = window.localStorage.getItem(DRAFT_AI_PREFERENCE_KEY)
-    if (!raw) return fallback
-    const parsed = JSON.parse(raw) as Partial<DraftAIPreference>
-    return {
-      provider: parsed.provider === 'review' ? 'review' : 'account_pool',
-      model: typeof parsed.model === 'string' ? parsed.model : '',
-      apiKeyId: typeof parsed.apiKeyId === 'string' ? parsed.apiKeyId : '0',
-    }
-  } catch {
-    return fallback
-  }
-}
-function writeDraftAIPreference(value: DraftAIPreference) {
-  try {
-    window.localStorage.setItem(DRAFT_AI_PREFERENCE_KEY, JSON.stringify(value))
-  } catch {
-    /* 本地偏好写入失败不影响生成 */
-  }
-}
-
-// CY 关联主体只有主体键和身份信息；画像详情按钮会用主体键拉取完整画像，这里只需一个占位对象。
 function riskSubjectToProfileStub(subject: PromptRiskIncidentSubject): PromptRiskProfile {
   return {
     subject_type: subject.subject_type,
@@ -6163,125 +2522,6 @@ function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTextAreaEl
   )
 }
 
-function TestDecisionBadge({ result }: { result: PromptFilterTestResponse }) {
-  const { t } = useTranslation()
-  const action = result.decision?.action || result.verdict.action
-  if (action === 'block') {
-    return (
-      <Badge variant="destructive" className="gap-1.5">
-        <ShieldAlert className="size-3" />
-        {t('promptFilter.modeBlock')}
-      </Badge>
-    )
-  }
-  if (action === 'warn') {
-    return (
-      <Badge variant="outline" className="gap-1.5 border-[hsl(var(--warning))]/30 text-[hsl(var(--warning))]">
-        <AlertTriangle className="size-3" />
-        {t('promptFilter.modeWarn')}
-      </Badge>
-    )
-  }
-  return (
-    <Badge variant="outline" className="gap-1.5 border-[hsl(var(--success))]/30 text-[hsl(var(--success))]">
-      <CheckCircle2 className="size-3" />
-      {t('promptFilter.actionAllow')}
-    </Badge>
-  )
-}
-
-function PromptFilterTestResultPanel({ result }: { result: PromptFilterTestResponse }) {
-  const { t } = useTranslation()
-  const { verdict, decision } = result
-  const mode = decision?.mode || verdict.mode
-  const action = decision?.action || verdict.action
-  const localizedAction = action === 'block'
-    ? t('promptFilter.modeBlock')
-    : action === 'warn'
-      ? t('promptFilter.modeWarn')
-      : t('promptFilter.actionAllow')
-  const localizedMode = mode === 'block'
-    ? t('promptFilter.modeBlock')
-    : mode === 'warn'
-      ? t('promptFilter.modeWarn')
-      : mode === 'monitor'
-        ? t('promptFilter.modeMonitor')
-        : promptGuardModes.includes(mode as PromptGuardMode)
-          ? t(`promptFilter.guard.modes.${mode}.label`)
-          : t('promptFilter.unknownMode')
-  const localizedProfile = decision?.profile && promptGuardProfiles.includes(decision.profile as PromptGuardProfile)
-    ? t(`promptFilter.guard.profiles.${decision.profile}.label`)
-    : t('promptFilter.guard.unknownProfile')
-  const localizedOrigin = decision?.primary_origin
-    ? t(`promptFilter.origins.${decision.primary_origin}`, { defaultValue: decision.primary_origin })
-    : '-'
-  const localizedProvider = result.provider
-    ? t(`promptFilter.guard.providers.${result.provider}.label`, { defaultValue: result.provider })
-    : '-'
-  const decisionReason = decision?.reason?.trim() || ''
-  const verdictReason = verdict.reason?.trim() || ''
-  const localizedReview = verdict.reviewed
-    ? (verdict.review_flagged ? t('promptFilter.testReviewFlagged') : t('promptFilter.testReviewCleared'))
-    : t('promptFilter.testReviewSkipped')
-  return (
-    <div className="rounded-lg border border-border bg-muted/25 p-3">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-sm font-semibold text-foreground">{t('promptFilter.testResultPipelineTitle')}</div>
-          <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
-            {decision ? t('promptFilter.testResultPipelineHint') : t('promptFilter.testResultLegacyFallbackHint')}
-          </p>
-        </div>
-        <TestDecisionBadge result={result} />
-      </div>
-      <div className="grid grid-cols-[repeat(auto-fit,minmax(135px,1fr))] gap-2 text-sm">
-        <MiniStat label={t('promptFilter.testResultFinalAction')} value={localizedAction} />
-        <MiniStat label={t('promptFilter.testResultMode')} value={localizedMode} />
-        <MiniStat label={t('promptFilter.testResultProfile')} value={decision ? localizedProfile : '-'} />
-        <MiniStat
-          label={t('promptFilter.testResultProtocolProvider')}
-          value={[result.protocol || '-', localizedProvider].join(' · ')}
-        />
-        <MiniStat
-          label={t('promptFilter.testResultEndpointModel')}
-          value={[result.endpoint || '-', result.model || '-'].join(' · ')}
-        />
-        <MiniStat label={t('promptFilter.testResultExecutionScore')} value={`${decision?.score ?? verdict.score} / ${verdict.threshold}`} />
-        <MiniStat label={t('promptFilter.testResultAuditScore')} value={String(decision?.audit_score ?? 0)} />
-        <MiniStat label={t('promptFilter.testResultOrigin')} value={localizedOrigin} />
-        <MiniStat label={t('promptFilter.testResultReasonCode')} value={decision?.reason_code || '-'} mono />
-        <MiniStat
-          label={t('promptFilter.testResultStrikeEligible')}
-          value={decision?.strike_eligible ? t('promptFilter.testResultYes') : t('promptFilter.testResultNo')}
-        />
-        <MiniStat label={t('promptFilter.testResultMatches')} value={String(verdict.matched?.length ?? 0)} />
-        <MiniStat label={t('promptFilter.testResultReview')} value={localizedReview} />
-      </div>
-      {decision?.primary_detector ? (
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>{t('promptFilter.testResultPrimaryDetector')}</span>
-          <Badge variant="outline" className="font-mono text-[11px]">{decision.primary_detector}</Badge>
-        </div>
-      ) : null}
-      {decisionReason ? <p className="mt-3 text-sm text-muted-foreground">{decisionReason}</p> : null}
-      {verdictReason && verdictReason !== decisionReason ? <p className="mt-3 text-sm text-muted-foreground">{verdictReason}</p> : null}
-      {verdict.review_error ? <p className="mt-2 text-sm text-destructive">{verdict.review_error}</p> : null}
-      {verdict.matched?.length ? (
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {verdict.matched.map((match, index) => (
-            <Badge key={`${match.name}-${index}`} variant="outline">
-              {match.name} · {match.weight}
-            </Badge>
-          ))}
-        </div>
-      ) : null}
-      {verdict.text_preview ? (
-        <pre className="mt-3 max-h-28 overflow-auto rounded-md bg-background p-2 text-xs leading-5 text-muted-foreground"><HighlightedPromptPreview text={verdict.text_preview} /></pre>
-      ) : null}
-    </div>
-  )
-}
-
 function HighlightedPromptPreview({ text, className }: { text: string; className?: string }) {
   const parts = parseHitMarkedText(text)
   return <HighlightedParts parts={parts} className={className} />
@@ -6374,15 +2614,6 @@ function splitTextByHitTerms(text: string, terms: string[]): Array<{ text: strin
 
 function stripHitMarkers(text: string): string {
   return text.split(HIT_START_MARKER).join('').split(HIT_END_MARKER).join('')
-}
-
-function MiniStat({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="rounded-md border border-border bg-background px-3 py-2">
-      <div className="text-[11px] font-bold uppercase text-muted-foreground">{label}</div>
-      <div className={cn('mt-1 break-words font-semibold text-foreground', mono && 'font-mono text-xs')}>{value}</div>
-    </div>
-  )
 }
 
 function parseSidecarLogSummary(log: PromptFilterLog): {
@@ -6503,8 +2734,8 @@ function PromptFilterLogRow({ log, compact }: { log: PromptFilterLog; compact?: 
             ) : null}
             {log.review_model ? (
               <div className="flex min-w-0 items-center gap-1.5">
-                <Sparkles className={cn('size-3 shrink-0', log.review_flagged ? 'text-destructive' : 'text-[hsl(var(--success))]')} />
-                <span className="min-w-0 truncate">{log.review_flagged ? t('promptFilter.labels.reviewFlagged') : t('promptFilter.labels.reviewCleared')}</span>
+                <Sparkles className={cn('size-3 shrink-0', log.review_error || !log.reviewed ? 'text-muted-foreground' : log.review_flagged ? 'text-destructive' : 'text-[hsl(var(--success))]')} />
+                <span className="min-w-0 truncate">{log.review_error || !log.reviewed ? t('promptFilter.reviewResultError') : log.review_flagged ? t('promptFilter.labels.reviewFlagged') : t('promptFilter.labels.reviewCleared')}</span>
               </div>
             ) : null}
             {log.newapi_policy_status ? (

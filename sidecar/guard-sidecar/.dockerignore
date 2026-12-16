@@ -1,0 +1,16 @@
+# Only the COPY inputs of Dockerfile belong in this build context.
+**
+!requirements-v2.txt
+!app/__init__.py
+!app/main.py
+!app/config.py
+!app/capabilities.py
+!app/blocked_templates.py
+!app/template_cache.py
+!app/l0_scanner.py
+!app/policy.py
+!app/v2_activation.py
+!app/v2_pipeline.py
+!app/v2_profile.py
+!app/v2_status.py
+!app/moderation/*.py

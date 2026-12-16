@@ -584,6 +584,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	// 跨 attempt 继承事件与语义字节预算，严禁每次 attempt 重建。
 	requestGuard := outputguard.NewRequestGuard(nativeGuardCoreConfig())
 	h.capturePromptRequestIngress(c, rawBody)
+	h.captureGuardV2Ingress(c, rawBody)
 	capturePromptConversationSessionBody(c, rawBody, true)
 
 	if len(rawBody) == 0 {
@@ -1048,9 +1049,7 @@ func (h *Handler) Messages(c *gin.Context) {
 				claudeRequestBody = normalized
 			}
 			if !account.IsClaudeAPIKey() && !bytes.Equal(claudeRequestBody, reviewedClaudeBody) {
-				// Recheck changed prompt content once; transport-only normalization and
-				// retries of an already reviewed payload do not repeat external review.
-				if !sameAnthropicPromptContent(claudeRequestBody, reviewedClaudeBody) && h.inspectPromptFilterAnthropic(c, claudeRequestBody, "/v1/messages", model) {
+				if !sameAnthropicPromptContent(claudeRequestBody, reviewedClaudeBody) && h.stopChangedMessagesPrompt(c, claudeRequestBody, model) {
 					ttftGuard.Stop()
 					h.store.Release(account)
 					return
@@ -2184,6 +2183,15 @@ func (h *Handler) Messages(c *gin.Context) {
 		}
 		return
 	}
+}
+
+// A rewrite cannot inherit external coverage or cause a second dispatch.
+// Without an active external check, reapply only the applicable prechecks.
+func (h *Handler) stopChangedMessagesPrompt(c *gin.Context, body []byte, model string) bool {
+	if h.promptExternalExecutor(c, h.promptFilterConfigForRequest(c)) != nil {
+		return stopPromptReviewUnavailable(c, "/v1/messages")
+	}
+	return h.inspectPromptFilterAnthropic(c, body, "/v1/messages", model)
 }
 
 func sameAnthropicPromptContent(a, b []byte) bool {

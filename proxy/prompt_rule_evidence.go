@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -43,11 +42,6 @@ type promptRuleLearningEvidence struct {
 	// evaluation actually scanned (Decision.SyncInspectedOrigins). It lives only
 	// in this in-memory snapshot and is never persisted.
 	SyncInspectedOrigins promptfilter.GuardOriginSet
-	// DeferredAudit holds the shadow-only auxiliary audit snapshot when
-	// AsyncShadowAuxiliaryEnabled moved auxiliary segments off the synchronous
-	// path. Only evaluated on the rare upstream-CYB error path so shadow tool
-	// rounds report truthful local_detected / confirmed_miss comparisons.
-	DeferredAudit *promptfilter.DeferredAudit
 }
 
 const (
@@ -123,11 +117,14 @@ func (h *Handler) capturePromptPolicyRoutingSnapshot(accountID, apiKeyID int64) 
 	return snapshot
 }
 
-// capturePromptRuleLearningEvidence retains the immutable local decision that
-// was synchronously applied before forwarding. Deferred shadow audits remain
-// separate logs and never rewrite this snapshot.
+// Preserve explicitly supplied historical decisions for incident comparisons.
+// Routing-only allows are not evidence of a completed evaluation.
 func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, model string, evaluation promptGuardEvaluation) {
 	if c == nil {
+		return
+	}
+	if !evaluation.Verdict.Enabled || evaluation.Decision.ReasonCode == guardV2DegradedReasonCode {
+		c.Set(promptRuleLearningEvidenceContextKey, nil)
 		return
 	}
 	text := strings.TrimSpace(promptGuardReviewText(evaluation.Decision, evaluation.Envelope))
@@ -138,11 +135,6 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 	provider := ""
 	if evaluation.Envelope.ModelFamily != promptfilter.ModelFamilyUnknown {
 		provider = string(evaluation.Envelope.ModelFamily)
-	}
-	var deferredAudit *promptfilter.DeferredAudit
-	if audit, ok := evaluation.Decision.DeferredAudit(); ok {
-		auditCopy := audit
-		deferredAudit = &auditCopy
 	}
 	c.Set(promptRuleLearningEvidenceContextKey, promptRuleLearningEvidence{
 		EvaluationState: database.PromptPolicyEvaluationCompleted,
@@ -170,7 +162,6 @@ func (h *Handler) capturePromptRuleLearningEvidence(c *gin.Context, endpoint, mo
 		Envelope:        evaluation.Envelope,
 
 		SyncInspectedOrigins: evaluation.Decision.SyncInspectedOrigins,
-		DeferredAudit:        deferredAudit,
 	})
 }
 
@@ -181,7 +172,6 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 	requestCorrelationID := ensurePromptPolicyRequestCorrelationID(c)
 	incidentID := uuid.NewString()
 	captured, available := h.promptRuleLearningEvidenceForUpstreamFailure(c, endpoint, model)
-	captured = resolvePromptPolicyDeferredEvidence(promptGuardRequestContext(c), captured, available)
 	if endpoint == "" {
 		endpoint = captured.Endpoint
 	}
@@ -344,58 +334,7 @@ func (h *Handler) enqueueUpstreamCyberPolicyEvidence(c *gin.Context, endpoint, m
 		PromptPolicyIncidentID: incidentID,
 		ObservedAt:             incident.ObservedAt,
 	}
-	accepted := h.db.EnqueuePromptPolicyIncident(&incident, &candidate, &evidence)
-	if accepted {
-		if policy, subjectKey, trusted := h.promptRiskTrustPolicyForRequest(c); trusted {
-			h.suspendPromptRiskTrustPolicy(policy, subjectKey, "上游返回 cyber_policy，恢复同步模型复核")
-		}
-	}
-	return incidentID, accepted
-}
-
-// resolvePromptPolicyDeferredEvidence evaluates deferred shadow auxiliary
-// segments on the rare upstream-CYB error path when the request carried no
-// current-user prompt. This keeps async shadow mode off the latency-sensitive
-// hot path while producing truthful local_detected / confirmed_miss comparisons
-// for pure tool turns instead of mislabeling them evidence_unavailable.
-func resolvePromptPolicyDeferredEvidence(ctx context.Context, captured promptRuleLearningEvidence, promptAvailable bool) promptRuleLearningEvidence {
-	if captured.EvaluationState != database.PromptPolicyEvaluationCompleted || promptAvailable || captured.DeferredAudit == nil {
-		return captured
-	}
-	deferred := defaultPromptGuardPipeline.EvaluateDeferred(ctx, *captured.DeferredAudit)
-	captured.DeferredAudit = nil
-	captured.SyncInspectedOrigins |= deferred.SyncInspectedOrigins
-	if deferred.AuditScore > captured.AuditScore {
-		captured.AuditScore = deferred.AuditScore
-	}
-	if deferred.AuditRawScore > captured.AuditRawScore {
-		captured.AuditRawScore = deferred.AuditRawScore
-	}
-	deferredMatches := deferred.LegacyVerdict().Matched
-	if len(deferredMatches) > 0 {
-		seen := make(map[string]struct{}, len(captured.Matches)+len(deferredMatches))
-		for _, match := range captured.Matches {
-			seen[match.Name+"\x00"+match.Category] = struct{}{}
-		}
-		for _, match := range deferredMatches {
-			key := match.Name + "\x00" + match.Category
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-			captured.Matches = append(captured.Matches, match)
-		}
-	}
-	if captured.PrimaryOrigin == "" && deferred.PrimaryOrigin != "" {
-		captured.PrimaryOrigin = string(deferred.PrimaryOrigin)
-	}
-	if captured.ReasonCode == "" && deferred.ReasonCode != "" {
-		captured.ReasonCode = deferred.ReasonCode
-		if captured.Reason == "" {
-			captured.Reason = deferred.Reason
-		}
-	}
-	return captured
+	return incidentID, h.db.EnqueuePromptPolicyIncident(&incident, &candidate, &evidence)
 }
 
 func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvailable bool) string {
@@ -410,9 +349,8 @@ func promptPolicyLocalComparison(captured promptRuleLearningEvidence, promptAvai
 	}
 	// A completed evaluation of a turn without current-user text (such as a
 	// pure function_call_output round) is a real miss only when it synchronously
-	// scanned the tool/history text the turn carried. Text in a layer that was
-	// off or deferred to the async shadow audit was never checked before
-	// forwarding, so such a turn keeps the evidence_unavailable classification.
+	// scanned the tool/history text the turn carried. Extracting text for
+	// incident evidence cannot turn an uninspected layer into a confirmed miss.
 	if !promptAvailable && !promptPolicyInspectedAuxiliaryText(captured) {
 		return database.PromptPolicyComparisonEvidenceUnavailable
 	}
@@ -576,6 +514,12 @@ func (h *Handler) promptPolicyFullEvidenceEnvelope(c *gin.Context, endpoint, mod
 }
 
 func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
+	if state := promptRequestSecurityState(c); state != nil && state.guardV2Degraded {
+		captured, available := h.capturePromptRuleLearningEvidenceOnUpstreamFailure(c, endpoint, model)
+		captured.EvaluationState = database.PromptPolicyEvaluationUnavailable
+		captured.ReasonCode = guardV2DegradedReasonCode
+		return captured, available
+	}
 	if raw, exists := c.Get(promptRuleLearningEvidenceContextKey); exists {
 		if captured, ok := raw.(promptRuleLearningEvidence); ok {
 			available := strings.TrimSpace(captured.Text) != ""
@@ -597,9 +541,8 @@ func (h *Handler) promptRuleLearningEvidenceForUpstreamFailure(c *gin.Context, e
 	return h.capturePromptRuleLearningEvidenceOnUpstreamFailure(c, endpoint, model)
 }
 
-// capturePromptRuleLearningEvidenceOnUpstreamFailure is a rare-path fallback
-// used only after CY when local evaluation did not run. It extracts and redacts
-// the prompt without assigning a synthetic allow score. A turn without
+// Upstream incidents and fingerprint cooldowns share the same request-local
+// extraction, not an evaluation result. A turn without
 // current-user text keeps its tool/history envelope as learning context, but
 // still reports the prompt as unavailable.
 func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Context, endpoint, model string) (promptRuleLearningEvidence, bool) {
@@ -608,27 +551,15 @@ func (h *Handler) capturePromptRuleLearningEvidenceOnUpstreamFailure(c *gin.Cont
 		Endpoint:        endpoint,
 		Model:           model,
 	}
-	if h == nil || h.store == nil || c == nil {
+	envelope, ok := h.promptPolicyFullEvidenceEnvelope(c, endpoint, model, promptfilter.TransportHTTP)
+	if !ok {
 		return fallback, false
 	}
-	body := ingressRequestBody(c, nil)
-	if len(body) == 0 {
-		if raw, exists := c.Get("raw_body"); exists {
-			body, _ = raw.([]byte)
-		}
-	}
-	if len(body) == 0 {
-		return fallback, false
-	}
-	cfg := h.promptFilterConfigForRequest(c)
-	notePromptRequestEnvelopeBuild(c)
-	envelope := promptfilter.BuildEnvelopeWithModelsAndPerformance(
-		body, endpoint, model, model, promptfilter.TransportHTTP, cfg.MaxTextLength, cfg.Advanced.Guard.Performance,
-	)
 	text := strings.TrimSpace(envelopeCurrentUserText(envelope))
 	if text == "" && !promptPolicyEnvelopeHasAuxiliaryText(envelope) {
 		return fallback, false
 	}
+	cfg := h.promptFilterConfigForRequest(c)
 	fallback.EvaluationState = database.PromptPolicyEvaluationNotRun
 	fallback.Text = text
 	fallback.Envelope = envelope

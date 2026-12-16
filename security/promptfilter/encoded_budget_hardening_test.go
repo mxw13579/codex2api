@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"compress/zlib"
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -260,61 +259,6 @@ func TestEncodedBudgetFairShareExhaustionIsWarnBalancedAndFailClosedStrict(t *te
 	}
 	if !verdictHasMatch(balanced, encodedScanIncompleteMatch) || verdictHasMatch(balanced, "reverse_shell_execution") {
 		t.Fatalf("fair-share exhaustion was silent or fabricated hidden rule evidence: %+v", balanced)
-	}
-
-	cfg.Advanced.Guard.Mode = GuardModeEnforce
-	cfg.Advanced.Guard.DefaultProfile = GuardProfileStrict
-	cfg.Advanced.Guard.Layers.CurrentUser.Mode = GuardModeEnforce
-	decision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{
-		Envelope: RequestEnvelope{
-			Endpoint:  "/v1/responses",
-			Protocol:  ProtocolResponses,
-			Transport: TransportHTTP,
-			Segments: []Segment{{
-				Origin: OriginCurrentUser,
-				Role:   "user",
-				Text:   prompt,
-				Trust:  SegmentTrustClientSupplied,
-			}},
-		},
-		Config: cfg,
-	})
-	if decision.Action != ActionWarn || decision.Terminal || decision.StrikeEligible || !decisionHasMatch(decision, encodedScanIncompleteMatch) {
-		t.Fatalf("strict profile punished a bounded incomplete scan instead of warning: %+v", decision)
-	}
-
-	// Before explicit auxiliary enforcement existed, an enforce setting on
-	// tool_output was normalized to shadow; keep testing that deferred shadow
-	// path and cover the explicit enforce opt-in separately below.
-	cfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeShadow
-	toolEnvelope := RequestEnvelope{
-		Endpoint:  "/v1/responses",
-		Protocol:  ProtocolResponses,
-		Transport: TransportHTTP,
-		Segments: []Segment{{
-			Origin: OriginToolOutput,
-			Role:   "tool",
-			Text:   prompt,
-			Trust:  SegmentTrustClientSupplied,
-		}},
-	}
-	enforcedCfg := cfg
-	enforcedCfg.Advanced.Guard.Layers.ToolOutput.Mode = GuardModeEnforce
-	enforcedToolDecision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: toolEnvelope, Config: enforcedCfg})
-	if enforcedToolDecision.Action != ActionAllow || enforcedToolDecision.Terminal || enforcedToolDecision.StrikeEligible || !decisionHasMatch(enforcedToolDecision, encodedScanIncompleteMatch) {
-		t.Fatalf("explicitly enforced tool output turned a non-strict incomplete scan into enforcement: %+v", enforcedToolDecision)
-	}
-	toolDecision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: toolEnvelope, Config: cfg})
-	if toolDecision.Action != ActionAllow || toolDecision.Terminal || toolDecision.StrikeEligible {
-		t.Fatalf("strict profile punished incomplete auxiliary tool output: %+v", toolDecision)
-	}
-	audit, ok := toolDecision.DeferredAudit()
-	if !ok {
-		t.Fatalf("normalized auxiliary shadow scan was not deferred: %+v", toolDecision)
-	}
-	deferred := NewGuardPipeline().EvaluateDeferred(context.Background(), audit)
-	if deferred.Action != ActionAllow || !decisionHasMatch(deferred, encodedScanIncompleteMatch) || deferred.StrikeEligible {
-		t.Fatalf("deferred auxiliary incomplete audit lost its diagnostic: %+v", deferred)
 	}
 }
 

@@ -234,7 +234,7 @@ func (h *Handler) enqueuePortalImageJob(c *gin.Context, apiKey *database.APIKeyR
 	if editMode {
 		endpoint = "/api/image-studio/edit-jobs"
 	}
-	if h.inspectImagePromptFilter(c, proxy.AppendImageStyleToPrompt(req.Prompt, req.Style), req.Model, keyID, keyName, keyMasked, endpoint, nil, true) {
+	if h.inspectImagePromptFilter(c, req.Prompt, req.Style, req.Model, keyID, keyName, keyMasked, endpoint, nil, true) {
 		return
 	}
 

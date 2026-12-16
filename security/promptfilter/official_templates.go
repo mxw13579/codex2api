@@ -77,37 +77,6 @@ var (
 	officialTemplateDigestSet   map[[officialTemplateDigestBytes]byte]struct{}
 )
 
-// officialTemplateOrigin reports whether official client templates are
-// recognized for this origin.
-func officialTemplateOrigin(origin SegmentOrigin) bool {
-	switch origin {
-	case OriginSystem, OriginDeveloper, OriginInstructions:
-		return true
-	default:
-		return false
-	}
-}
-
-// auxiliaryEnforcementScanText returns the text an aggregated segment is scored
-// on. Only an explicitly enforcing system/developer/instructions segment is
-// reduced to its non-template residue; skip reports that nothing but official
-// template text remained.
-func auxiliaryEnforcementScanText(aggregate aggregatedGuardSegment, layerMode string) (text string, enforcing bool, skip bool) {
-	text = aggregate.Text
-	enforcing = guardAuxiliaryOriginEnforceable(aggregate.Origin) && (layerMode == GuardModeEnforce || layerMode == GuardModeWarn)
-	if !enforcing || !officialTemplateOrigin(aggregate.Origin) {
-		return text, enforcing, false
-	}
-	residue, stripped := officialClientTemplateResidue(text)
-	if !stripped {
-		return text, true, false
-	}
-	if strings.TrimSpace(residue) == "" {
-		return "", true, true
-	}
-	return residue, true, false
-}
-
 // officialClientTemplateResidue removes recognized official client template
 // text and returns what remains to be scored. stripped is false when nothing
 // was recognized; the original text is then returned unchanged.

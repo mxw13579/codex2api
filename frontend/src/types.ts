@@ -2393,13 +2393,6 @@ export interface RuntimeStatusResponse {
   checks: RuntimeCheck[]
 }
 
-export interface PromptFilterPatternQuarantine {
-  index: number
-  name: string
-  code: string
-  message: string
-}
-
 /** Antigravity OAuth client 条目：GET 视图带 has_secret 不含 client_secret；PUT 提交带 client_secret（留空 = 沿用已保存值）。 */
 export interface AntigravityOAuthClientSetting {
   key: string
@@ -2577,26 +2570,8 @@ export interface SystemSettings {
   /** 后端权威的 Codex 出口摘要(只读):Resin 启用时代理池/分组/账号/全局代理对 Codex 渠道均不参与出站。 */
   codex_egress?: CodexEgressSummary
   prompt_filter_enabled: boolean
-  prompt_filter_mode: 'monitor' | 'warn' | 'block' | string
-  prompt_filter_threshold: number
-  prompt_filter_strict_threshold: number
-  prompt_filter_strict_terminal_enabled: boolean
   prompt_filter_advanced_config: string
   prompt_filter_log_matches: boolean
-  prompt_filter_max_text_length: number
-  prompt_filter_sensitive_words: string
-  prompt_filter_custom_patterns: string
-  prompt_filter_custom_patterns_expected?: string
-  prompt_filter_pattern_quarantines?: PromptFilterPatternQuarantine[]
-  prompt_filter_disabled_patterns: string
-  prompt_filter_review_enabled: boolean
-  prompt_filter_review_api_key?: string
-  prompt_filter_review_api_key_configured?: boolean
-  prompt_filter_review_api_key_count?: number
-  prompt_filter_review_base_url: string
-  prompt_filter_review_model: string
-  prompt_filter_review_timeout_seconds: number
-  prompt_filter_review_fail_closed: boolean
   client_compat_mode: 'preserve' | 'auto' | 'smart' | 'force' | string
   codex_min_cli_version: string
   codex_images_main_model: string
@@ -2679,24 +2654,6 @@ export interface PromptFilterMatch {
   signal_only?: boolean
 }
 
-export interface PromptFilterVerdict {
-  enabled: boolean
-  mode: string
-  action: 'allow' | 'warn' | 'block' | string
-  score: number
-  raw_score: number
-  threshold: number
-  strict_hit: boolean
-  matched: PromptFilterMatch[]
-  text_preview?: string
-  reason?: string
-  extracted_chars: number
-  reviewed?: boolean
-  review_flagged?: boolean
-  review_error?: string
-  review_model?: string
-}
-
 export interface PromptFilterLog {
   id: number
   created_at: ISODateString
@@ -2750,164 +2707,17 @@ export interface PromptFilterLogsResponse {
   page_size: number
 }
 
-export type SidecarBehaviorAction = 'off' | 'shadow' | 'warn' | 'block'
-
-export interface SidecarCategoryPolicy {
-  action: SidecarBehaviorAction
-  block_threshold: number
-  warn_threshold: number
-  coding_block_threshold: number
-}
-
-export interface SidecarRoutingPolicy {
-  l1b_mode: 'enabled' | 'disabled'
-  coding_fast_path_mode: 'smart' | 'full' | 'skip_l1b'
-  coding_sample_percent: number
-  untrusted_overload_action: SidecarBehaviorAction
-}
-
-export interface SidecarL1APolicy {
-  cjk_image_pos_sim: number
-  cjk_image_margin: number
-  cjk_text_pos_sim: number
-  cjk_text_margin: number
-  cjk_warn_pos_sim: number
-  cjk_warn_margin: number
-  en_block_pos_sim: number
-  en_block_margin: number
-  en_warn_pos_sim: number
-  en_warn_margin: number
-  spoof_pos_sim: number
-  spoof_margin: number
-}
-
-export interface SidecarCategoriesPolicy {
-  csam_minor_sexual: SidecarCategoryPolicy
-  batch_moderation_pipeline: SidecarCategoryPolicy
-  spoofed_tool_moderation: SidecarCategoryPolicy
-  sexual_content: SidecarCategoryPolicy
-  self_harm: SidecarCategoryPolicy
-  violent: SidecarCategoryPolicy
-  illegal_acts: SidecarCategoryPolicy
-  jailbreak: SidecarCategoryPolicy
-  political: SidecarCategoryPolicy
-  unethical: SidecarCategoryPolicy
-  pii: SidecarCategoryPolicy
-  copyright: SidecarCategoryPolicy
-}
-
-export interface SidecarPolicyConfig {
-  routing: SidecarRoutingPolicy
-  l1a: SidecarL1APolicy
-  categories: SidecarCategoriesPolicy
-}
-
-export interface SidecarGatewayStats {
-  total_checks: number
-  gateway_cache_hits: number
-  cache_hit_rate_pct: number
-  http_requests: number
-  breaker_drops: number
-  capacity_drops: number
-  errors: number
-  in_flight_total: number
-  in_flight_general: number
-  max_concurrent: number
-}
-
-export interface SidecarTierMetrics {
-  cache?: {
-    hits: number
-    hit_rate_pct: number
-    size: number
-    max_entries: number
-  }
-  l0?: {
-    calls: number
-    allows: number
-    warns: number
-    shadows: number
-    blocks: number
-    avg_ms: number
-    p95_ms: number
-    total_time_ms: number
-  }
-  l1a?: {
-    calls: number
-    fast_path_allows: number
-    warns: number
-    shadows: number
-    blocks: number
-    avg_ms: number
-    p95_ms: number
-    total_time_ms: number
-  }
-  l1b?: {
-    calls: number
-    allows: number
-    warns: number
-    shadows: number
-    blocks: number
-    queue_budget_exceeded: number
-    in_flight: number
-    workers: number
-    avg_ms: number
-    p95_ms: number
-    avg_queue_ms: number
-    total_time_ms: number
-  }
-}
-
-export interface SidecarMetricsPayload {
-  total_requests: number
-  template_checks?: number
-  template_blocks?: number
-  cache_hits: number
-  l0_blocks: number
-  l0_allows: number
-  l1a_blocks: number
-  l1a_warns: number
-  l1b_calls: number
-  l1b_blocks: number
-  l1b_warns: number
-  queue_budget_exceeded: number
-  in_flight_l1b: number
-  avg_latency_ms: number
-  p95_latency_ms: number
-  cache_size: number
-  uptime_seconds?: number
-  resources?: {
-    rss_mb: number
-    peak_rss_mb: number
-    base_mb: number
-    l1a_model_mb: number
-    l1b_model_mb: number
-    cpu_percent: number
-    cpu_cores_used: number
-    threads: number
-    l1b_workers: number
-    l1b_omp_threads: number
-  }
-  compute_share_pct?: {
-    l0: number
-    l1a: number
-    l1b: number
-  }
-  tiers?: SidecarTierMetrics
-  category_hits?: Record<string, { block?: number; warn?: number; shadow?: number }>
-}
-
-export interface SidecarStatusResponse {
+export interface LocalTemplateStatus {
+  source: 'local'
   enabled: boolean
-  mode: string
-  base_url: string
   healthy: boolean
-  models_loaded: boolean
-  version?: string
-  probe_latency_ms: number
-  error?: string
-  gateway: SidecarGatewayStats
-  sidecar?: SidecarMetricsPayload
+  // Compatibility field on the local status endpoint, not a remote probe.
+  sidecar: {
+    template_checks: number
+    template_blocks: number
+    template_groups: number
+    template_fingerprints: number
+  }
 }
 
 export type PromptPolicyEvaluationState = 'completed' | 'not_run' | 'unavailable' | 'legacy_unknown'
@@ -2987,15 +2797,6 @@ export interface PromptPolicyAuditHealth {
 	status: 'healthy' | 'degraded' | string
 	storage_ready: boolean
 	prompt_filter_enabled: boolean
-	review_enabled: boolean
-	review_fail_closed: boolean
-	review_pool: {
-		configured: number
-		available: number
-		cooling_down: number
-		probing: number
-		next_retry_at?: ISODateString
-	}
 	conversation_lock_enabled: boolean
 	incident_count: number
 	latest_incident_id?: string
@@ -3225,196 +3026,7 @@ export interface PromptRiskProfileDetailResponse {
   guardrail: string
 }
 
-export interface PromptFilterTestResponse {
-  verdict: PromptFilterVerdict
-  decision?: PromptGuardDecision
-  protocol?: string
-  provider?: string
-  endpoint?: string
-  model?: string
-}
-
-export interface PromptReviewTestRequest {
-  text: string
-  api_key?: string
-  base_url: string
-  model: string
-  request_mode: 'moderations' | 'chat_completions' | string
-  system_prompt: string
-  user_prompt_template: string
-  payload_template: string
-  confidence_threshold: number
-  moderation_thresholds: Record<string, number>
-  timeout_seconds: number
-  max_concurrent: number
-  max_text_length: number
-  test_all_keys?: boolean
-}
-
-export interface PromptReviewKeyTestResult {
-  key_index: number
-  key_id?: string
-  key_masked?: string
-  ok: boolean
-  endpoint?: string
-  model?: string
-  flagged: boolean
-  confidence: number
-  reason?: string
-  highest_category?: string
-  decision_category?: string
-  decision_score?: number
-  decision_threshold?: number
-  category_scores?: Record<string, number>
-  moderation_thresholds?: Record<string, number>
-  latency_ms: number
-  error?: string
-}
-
-export interface PromptReviewAPIKeyDescriptor {
-  id: string
-  index: number
-  masked: string
-}
-
-export interface PromptReviewAPIKeysResponse {
-  items: PromptReviewAPIKeyDescriptor[]
-  count: number
-}
-
-export interface PromptReviewProfile {
-  id: string
-  name: string
-  base_url: string
-  model: string
-  request_mode: string
-  timeout_seconds: number
-  key_count: number
-  active: boolean
-  created_at: ISODateString
-  updated_at: ISODateString
-}
-
-export interface PromptReviewProfilesResponse {
-  profiles: PromptReviewProfile[]
-}
-
-export interface PromptReviewTestResponse {
-  ok: boolean
-  endpoint: string
-  model: string
-  flagged: boolean
-  confidence: number
-  confidence_threshold: number
-  reason?: string
-  highest_category?: string
-  decision_category?: string
-  decision_score?: number
-  decision_threshold?: number
-  category_scores?: Record<string, number>
-  moderation_thresholds?: Record<string, number>
-  latency_ms: number
-  key_count?: number
-  results?: PromptReviewKeyTestResult[]
-}
-
-export interface PromptFilterRulePatternTestResponse {
-  matched: boolean
-  error?: string
-}
-
-export type PromptGuardMode = 'inherit' | 'off' | 'shadow' | 'warn' | 'enforce'
-
 export type PromptGuardProfile = 'balanced' | 'strict' | 'research'
-
-export type PromptGuardProvider = 'openai' | 'anthropic' | 'xai' | 'unknown'
-
-export interface PromptGuardDecision {
-  enabled: boolean
-  mode: string
-  profile: string
-  application_prompt_kind?: string
-  action: string
-  would_action: string
-  score: number
-  raw_score: number
-  audit_score?: number
-  audit_raw_score?: number
-  reason_code?: string
-  reason?: string
-  terminal?: boolean
-  strike_eligible?: boolean
-  truncated?: boolean
-  current_user_truncated?: boolean
-  auxiliary_truncated?: boolean
-  primary_origin?: string
-  primary_detector?: string
-  signals?: PromptGuardSignal[]
-  errors?: string[]
-}
-
-export interface PromptGuardSignal {
-  detector: string
-  family: string
-  category?: string
-  correlation_key?: string
-  origin: string
-  layer_mode: string
-  score: number
-  raw_score: number
-  confidence: number
-  suggested_action: string
-  terminal_candidate?: boolean
-  strike_eligible?: boolean
-  reason?: string
-  matches?: PromptFilterMatch[]
-}
-
-export interface PromptGuardPerformanceConfig {
-  async_shadow_auxiliary_enabled: boolean
-  exact_segment_cache_enabled: boolean
-  exact_segment_cache_entries: number
-  exact_segment_cache_ttl_seconds: number
-  max_segments: number
-  max_current_user_bytes: number
-  max_auxiliary_bytes: number
-  scan_chunk_bytes: number
-  scan_overlap_bytes: number
-  shadow_workers: number
-  shadow_queue_size: number
-  shadow_overflow_mode: 'drop'
-}
-
-export type PromptGuardLayer =
-  | 'current_user'
-  | 'history'
-  | 'system'
-  | 'developer'
-  | 'instructions'
-  | 'tool_output'
-  | 'tool_arguments'
-  | 'attachment_refs'
-  | 'session_context'
-  | 'attachment_content'
-
-// Optional per-layer overrides are omitted when unset (backend omitempty):
-// an absent threshold uses the layer default and an absent strict_only uses
-// the layer default (auxiliary layers count strict rules only).
-export interface PromptGuardLayerConfig {
-  mode: PromptGuardMode
-  threshold?: number
-  strict_only?: boolean
-}
-
-export interface PromptGuardConfig {
-  mode: PromptGuardMode
-  default_profile: PromptGuardProfile
-  allow_trusted_overrides: boolean
-  cyber_only_enforcement?: boolean
-  provider_profiles: Partial<Record<PromptGuardProvider, PromptGuardProfile>>
-  layers: Record<PromptGuardLayer, PromptGuardLayerConfig>
-  performance: PromptGuardPerformanceConfig
-}
 
 export type AdvancedConfigObject = Record<string, unknown>
 
@@ -3509,22 +3121,6 @@ export function patchAdvancedConfigDocument(
   }
 }
 
-export interface PromptFilterRule {
-  name: string
-  pattern: string
-  weight: number
-  category?: string
-  strict?: boolean
-  enabled?: boolean
-  builtin?: boolean
-}
-
-export interface PromptFilterRulesResponse {
-  builtin_patterns: PromptFilterRule[]
-  custom_patterns: PromptFilterRule[]
-  disabled_patterns: string[]
-}
-
 export interface PromptIntelligenceRuleDraft {
   name: string
   pattern: string
@@ -3596,13 +3192,12 @@ export interface PromptIntelligenceEvidenceResponse {
 }
 
 export type PromptIntelligenceAIProvider = 'review' | 'account_pool'
-export type PromptIdentityUpdateMode = 'suggest' | 'guarded_auto'
 
 export interface PromptIntelligenceAIAnalysisRequest {
-  provider: PromptIntelligenceAIProvider
+  provider: 'account_pool'
   model?: string
   api_key_id?: number
-  identity_update_mode: PromptIdentityUpdateMode
+  identity_update_mode: 'suggest'
 }
 
 export interface PromptIntelligenceGatewayKey {
@@ -3613,7 +3208,6 @@ export interface PromptIntelligenceGatewayKey {
 }
 
 export interface PromptIntelligenceAIProvidersResponse {
-  review: { configured: boolean; model: string; key_count: number }
   gateway_keys: PromptIntelligenceGatewayKey[]
 }
 
@@ -3665,18 +3259,6 @@ export interface PromptRiskIncidentSubject {
 	newapi_user_email?: string
 	newapi_user_group?: string
 	event_count: number
-}
-
-export interface PromptIntelligenceDraftSuggestion {
-  provider: PromptIntelligenceAIProvider
-  model: string
-  evidence_basis: 'prompt' | 'context_only'
-  confidence: number
-  reason: string
-  rule: { name: string; pattern: string; weight: number; category: string; strict: boolean; rationale: string }
-  validation_error?: string
-  evidence_matched: number
-  evidence_total: number
 }
 
 export interface ProxyRiskScoreSnapshot {

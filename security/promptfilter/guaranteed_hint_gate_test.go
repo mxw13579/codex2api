@@ -213,7 +213,6 @@ func cloneEngineWithoutGuaranteedHintGate(engine *Engine) *Engine {
 	}
 	clone.viewMatchHintAutomaton = nil
 	clone.decodedPriorityScanner = cloneGuaranteedHintTestScannerWithoutGate(engine.decodedPriorityScanner)
-	clone.exactPrecheckScanner = cloneGuaranteedHintTestScannerWithoutGate(engine.exactPrecheckScanner)
 	return &clone
 }
 

@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -40,7 +39,8 @@ type AdvancedConfig struct {
 	AdaptiveReview  AdaptiveReviewConfig  `json:"adaptive_review"`
 	// TemplateBlockEnabled is independent of Sidecar. Omit false from the
 	// runtime JSON to preserve the default rule version digest.
-	TemplateBlockEnabled bool `json:"template_block_enabled,omitempty"`
+	TemplateBlockEnabled bool                  `json:"template_block_enabled,omitempty"`
+	KeywordPreblock      KeywordPreblockConfig `json:"keyword_preblock,omitzero"`
 }
 
 const (
@@ -58,29 +58,20 @@ const (
 	GuardShadowOverflowSync = "sync"
 )
 
-// GuardConfig controls the extensible request guard pipeline. The existing
-// prompt-filter switch remains the master switch; Mode "inherit" maps the
-// existing monitor/warn/block setting into shadow/warn/enforce.
-// New source layers default to profile-controlled behavior; the balanced
-// profile scans only the current user prompt, preserving legacy behavior.
+// GuardConfig preserves the historical document and evidence source settings.
+// These fields do not activate external review or select a request engine.
 type GuardConfig struct {
-	Mode                  string            `json:"mode"`
-	DefaultProfile        string            `json:"default_profile"`
-	AllowTrustedOverrides bool              `json:"allow_trusted_overrides"`
-	ProviderProfiles      map[string]string `json:"provider_profiles,omitempty"`
-	// CyberOnlyEnforcement 打开后，warn/enforce 只统计网络安全类别的证据
-	// （见 cyberEnforcementCategories）；其他类别、单独的敏感词、以及不伴随
-	// 网络安全规则命中的纯提示词注入只保留影子审计，不再产生拦截或警告。
-	// 默认关闭；关闭时 JSON 中省略该字段，使默认配置的序列化与旧版本逐字节一致。
-	CyberOnlyEnforcement bool                   `json:"cyber_only_enforcement,omitempty"`
-	Layers               GuardLayerConfig       `json:"layers"`
-	Performance          GuardPerformanceConfig `json:"performance"`
+	Mode                  string                 `json:"mode"`
+	DefaultProfile        string                 `json:"default_profile"`
+	AllowTrustedOverrides bool                   `json:"allow_trusted_overrides"`
+	ProviderProfiles      map[string]string      `json:"provider_profiles,omitempty"`
+	CyberOnlyEnforcement  bool                   `json:"cyber_only_enforcement,omitempty"`
+	Layers                GuardLayerConfig       `json:"layers"`
+	Performance           GuardPerformanceConfig `json:"performance"`
 }
 
-// GuardPerformanceConfig controls transparent local scan acceleration and the
-// optional removal of audit-only auxiliary shadow scans from the client-visible
-// first-token path. Current-user/application input and every warn/enforce layer
-// always remain synchronous regardless of these settings.
+// GuardPerformanceConfig retains byte limits for evidence and output scanning.
+// Shadow and segment-cache fields round-trip for rollback only.
 type GuardPerformanceConfig struct {
 	AsyncShadowAuxiliaryEnabled bool   `json:"async_shadow_auxiliary_enabled"`
 	ExactSegmentCacheEnabled    bool   `json:"exact_segment_cache_enabled"`
@@ -97,26 +88,24 @@ type GuardPerformanceConfig struct {
 }
 
 const (
-	MinGuardMaxSegments                    = 1
-	MaxGuardMaxSegments                    = 256
-	MinGuardCurrentUserBytes               = 8 * 1024
-	MaxGuardCurrentUserBytes               = 1024 * 1024
-	MinGuardAuxiliaryBytes                 = 0
-	MaxGuardAuxiliaryBytes                 = 256 * 1024
-	MinGuardScanChunkBytes                 = 1024
-	MaxGuardScanChunkBytes                 = 64 * 1024
-	MinGuardScanOverlapBytes               = 64
-	MaxGuardScanOverlapBytes               = 8 * 1024
-	DefaultGuardScanChunkBytes             = 16 * 1024
-	DefaultGuardScanOverlapBytes           = 8 * 1024
-	RecommendedGuardMaxSegments            = 64
-	RecommendedGuardCurrentUserBytes       = 128 * 1024
-	RecommendedGuardAuxiliaryBytes         = 32 * 1024
-	RecommendedGuardScanChunkBytes         = 8 * 1024
-	RecommendedGuardScanOverlapBytes       = 512
-	RecommendedGuardSegmentCacheEntries    = 32768
-	RecommendedGuardSegmentCacheTTLSeconds = 1800
-	MaxGuardSegmentCacheEntries            = 131072
+	MinGuardMaxSegments              = 1
+	MaxGuardMaxSegments              = 256
+	MinGuardCurrentUserBytes         = 8 * 1024
+	MaxGuardCurrentUserBytes         = 1024 * 1024
+	MinGuardAuxiliaryBytes           = 0
+	MaxGuardAuxiliaryBytes           = 256 * 1024
+	MinGuardScanChunkBytes           = 1024
+	MaxGuardScanChunkBytes           = 64 * 1024
+	MinGuardScanOverlapBytes         = 64
+	MaxGuardScanOverlapBytes         = 8 * 1024
+	DefaultGuardScanChunkBytes       = 16 * 1024
+	DefaultGuardScanOverlapBytes     = 8 * 1024
+	RecommendedGuardMaxSegments      = 64
+	RecommendedGuardCurrentUserBytes = 128 * 1024
+	RecommendedGuardAuxiliaryBytes   = 32 * 1024
+	RecommendedGuardScanChunkBytes   = 8 * 1024
+	RecommendedGuardScanOverlapBytes = 512
+	MaxGuardSegmentCacheEntries      = 131072
 )
 
 type GuardLayerConfig struct {
@@ -354,17 +343,17 @@ type AdaptiveReviewConfig struct {
 }
 
 type SidecarConfig struct {
-	Enabled                bool                `json:"enabled"`
-	BaseURL                string              `json:"base_url"`
-	TimeoutSeconds         int                 `json:"timeout_seconds"`
-	FailClosed             bool                `json:"fail_closed"`
-	MinScore               int                 `json:"min_score"`
-	ScanCleanEnabled       bool                `json:"scan_clean_enabled"`
-	SamplePercent          int                 `json:"sample_percent"`
-	Mode                   string              `json:"mode"`
-	MaxTextLength          int                 `json:"max_text_length"`
-	CacheTTLSeconds        int                 `json:"cache_ttl_seconds"`
-	MaxConcurrent          int                 `json:"max_concurrent"`
+	Enabled                bool                 `json:"enabled"`
+	BaseURL                string               `json:"base_url"`
+	TimeoutSeconds         int                  `json:"timeout_seconds"`
+	FailClosed             bool                 `json:"fail_closed"`
+	MinScore               int                  `json:"min_score"`
+	ScanCleanEnabled       bool                 `json:"scan_clean_enabled"`
+	SamplePercent          int                  `json:"sample_percent"`
+	Mode                   string               `json:"mode"`
+	MaxTextLength          int                  `json:"max_text_length"`
+	CacheTTLSeconds        int                  `json:"cache_ttl_seconds"`
+	MaxConcurrent          int                  `json:"max_concurrent"`
 	CircuitBreakerFailures int                  `json:"circuit_breaker_failures"`
 	CircuitBreakerSeconds  int                  `json:"circuit_breaker_seconds"`
 	Policy                 *SidecarPolicyConfig `json:"policy,omitempty"`
@@ -428,6 +417,8 @@ func DefaultIntelligenceQueries() []string {
 
 func DefaultAdvancedConfig() AdvancedConfig {
 	return AdvancedConfig{
+		KeywordPreblock: KeywordPreblockConfig{Mode: KeywordPreblockModeOff, Phrases: []string{}, Groups: []KeywordPreblockGroup{}},
+
 		Normalization:   NormalizationConfig{MaxDecodeRuns: 1, MaxDecodedBytes: 32768, MaxEncodedBlocks: 16},
 		ContextDiscount: ContextDiscountConfig{Enabled: true, IntentAware: true, MaxDiscount: 90, OperationalMaxDiscount: 0},
 		Risk:            RiskConfig{WindowSeconds: 600, BlockThreshold: 100, ReviewThreshold: 60, UserWeightPercent: 50, IPWeightPercent: 30, SessionWeightPercent: 20},
@@ -503,8 +494,7 @@ func DefaultGuardConfig() GuardConfig {
 			ExactSegmentCacheEnabled: true,
 			// 段缓存默认值保持 4096 条 / 600 秒：这两个字段参与 MarshalAdvancedConfig，
 			// 进而决定 NewAPI 决策的 rule_version / decision_id / 签名，改默认值会让
-			// 依赖默认值的配置与旧版本不一致。线上需要更大的缓存时显式配置
-			// exact_segment_cache_entries=32768、exact_segment_cache_ttl_seconds=1800。
+			// 依赖默认值的配置与旧版本不一致。仅保留文档，不再创建段缓存。
 			ExactSegmentCacheEntries:    4096,
 			ExactSegmentCacheTTLSeconds: 600,
 			// Compatibility defaults intentionally mirror the pre-budget
@@ -542,7 +532,11 @@ func ParseAdvancedConfig(raw string) (AdvancedConfig, error) {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return AdvancedConfig{}, err
 	}
-	return NormalizeAdvancedConfig(cfg), nil
+	normalized, err := normalizeAdvancedConfigChecked(cfg)
+	if err != nil {
+		return AdvancedConfig{}, err
+	}
+	return normalized, nil
 }
 
 // AdvancedConfigDocument keeps the persisted JSON separate from the
@@ -635,12 +629,21 @@ func parseAdvancedConfigObject(raw string) (map[string]json.RawMessage, error) {
 func marshalAdvancedConfigDocument(root map[string]json.RawMessage, cfg AdvancedConfig) (string, error) {
 	removeAdvancedConfigSensitiveFields(root)
 	removeAdvancedConfigRetiredFields(root)
-	normalized := NormalizeAdvancedConfig(cfg)
+	normalized, err := normalizeAdvancedConfigChecked(cfg)
+	if err != nil {
+		return "", err
+	}
 	knownRaw, err := json.Marshal(normalized)
 	if err != nil {
 		return "", err
 	}
 	known, err := parseAdvancedConfigObject(string(knownRaw))
+	if err != nil {
+		return "", err
+	}
+	// Runtime JSON omits the default; document overlays must explicitly clear
+	// old lists and retain unknown fields on surviving groups.
+	known["keyword_preblock"], err = keywordPreblockOverlay(root["keyword_preblock"], normalized.KeywordPreblock)
 	if err != nil {
 		return "", err
 	}
@@ -1019,7 +1022,17 @@ func normalizeEnforcementModels(models []string, defaults []string) []string {
 }
 
 func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
+	normalized, _ := normalizeAdvancedConfigChecked(cfg)
+	return normalized
+}
+
+func normalizeAdvancedConfigChecked(cfg AdvancedConfig) (AdvancedConfig, error) {
 	d := DefaultAdvancedConfig()
+	keyword, keywordErr := NormalizeKeywordPreblockConfig(cfg.KeywordPreblock)
+	if keywordErr != nil {
+		keyword = d.KeywordPreblock
+	}
+	cfg.KeywordPreblock = keyword
 	cfg.Guard = NormalizeGuardConfig(cfg.Guard)
 	seenCategories := map[string]bool{}
 	categories := make([]string, 0, len(cfg.Enforcement.TerminalCategories))
@@ -1300,7 +1313,7 @@ func NormalizeAdvancedConfig(cfg AdvancedConfig) AdvancedConfig {
 		}
 	}
 	cfg.Intelligence.Queries = queries
-	return cfg
+	return cfg, keywordErr
 }
 
 func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
@@ -1388,9 +1401,7 @@ func NormalizeGuardConfig(cfg GuardConfig) GuardConfig {
 
 	cfg.Layers.CurrentUser.Mode = normalizeGuardMode(cfg.Layers.CurrentUser.Mode, d.Layers.CurrentUser.Mode)
 	cfg.Layers.History.Mode = normalizeAuxiliaryGuardMode(cfg.Layers.History.Mode, d.Layers.History.Mode)
-	// system/developer/instructions/tool_output/tool_arguments 允许显式 enforce
-	// （经阈值与 Strict 门槛后生效，见 guardOriginCanEnforce）；其余辅助层仍只做
-	// 影子审计。
+	// Preserve the historical layer-mode encoding when editing other settings.
 	cfg.Layers.System.Mode = normalizeGuardMode(cfg.Layers.System.Mode, d.Layers.System.Mode)
 	cfg.Layers.Developer.Mode = normalizeGuardMode(cfg.Layers.Developer.Mode, d.Layers.Developer.Mode)
 	cfg.Layers.Instructions.Mode = normalizeGuardMode(cfg.Layers.Instructions.Mode, d.Layers.Instructions.Mode)
@@ -1891,9 +1902,11 @@ func decodeEmbeddedBlockBatchWithWindow(text string, cfg NormalizationConfig, re
 	// safety pre-scan from the current Engine. Compressed candidates are discovered
 	// across the complete input and receive fair, bounded streaming scan budgets.
 	allCandidates := encodedCandidates(text, cfg, maxFragmentBytes)
-	priorityScanner := builtinDecodedSafetyPriorityScanner()
+	var priorityScanner decodedSafetyPriorityScanner
 	if len(currentEngines) > 0 && currentEngines[0] != nil {
 		priorityScanner = decodedSafetyPriorityScannerForEngine(currentEngines[0])
+	} else {
+		priorityScanner = builtinDecodedSafetyPriorityScanner()
 	}
 	// A deliberately tiny administrator budget is an explicit resource policy,
 	// not permission for an out-of-budget safety probe. At normal production
@@ -2181,11 +2194,9 @@ type decodedSafetyPriorityPattern struct {
 }
 
 type decodedSafetyPriorityScanner struct {
-	patterns                   []decodedSafetyPriorityPattern
-	sensitiveWords             []string
-	hintIndex                  *decodedSafetyHintIndex
-	decisionThreshold          int
-	retainAnyDecisionCandidate bool
+	patterns       []decodedSafetyPriorityPattern
+	sensitiveWords []string
+	hintIndex      *decodedSafetyHintIndex
 }
 
 type decodedSafetyHintIndex struct {
@@ -2205,25 +2216,12 @@ type decodedSafetyHintNode struct {
 	outputs []string
 }
 
-var (
-	decodedSafetyPriorityOnce    sync.Once
-	decodedSafetyPriorityBuiltin decodedSafetyPriorityScanner
-)
-
 func builtinDecodedSafetyPriorityScanner() decodedSafetyPriorityScanner {
-	decodedSafetyPriorityOnce.Do(func() {
-		// Initialize lazily so defaultPatternConfigs has completed package
-		// initialization before NewEngine reads it.
-		cfg := DefaultConfig()
-		cfg.Enabled = true
-		cfg.Advanced.Normalization.Enabled = false
-		engine, err := NewEngine(cfg)
-		if err != nil {
-			return
-		}
-		decodedSafetyPriorityBuiltin = decodedSafetyPriorityScannerForEngine(engine)
-	})
-	return decodedSafetyPriorityBuiltin
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.Advanced.Normalization.Enabled = false
+	engine, _ := engineForConfig(cfg)
+	return decodedSafetyPriorityScannerForEngine(engine)
 }
 
 func decodedSafetyPriorityScannerForEngine(engine *Engine) decodedSafetyPriorityScanner {
@@ -2234,23 +2232,12 @@ func decodedSafetyPriorityScannerForEngine(engine *Engine) decodedSafetyPriority
 }
 
 func buildDecodedSafetyPriorityScanner(compiled []compiledPattern) decodedSafetyPriorityScanner {
-	return buildDecodedSafetyScanner(compiled, false, DefaultThreshold, false)
-}
-
-func buildDecodedSafetyExactPrecheckScanner(compiled []compiledPattern, threshold int) decodedSafetyPriorityScanner {
-	return buildDecodedSafetyScanner(compiled, true, threshold, true)
-}
-
-func buildDecodedSafetyScanner(compiled []compiledPattern, includeAll bool, threshold int, retainAnyDecisionCandidate bool) decodedSafetyPriorityScanner {
-	if threshold <= 0 {
-		threshold = DefaultThreshold
-	}
 	patterns := make([]decodedSafetyPriorityPattern, 0, len(compiled))
 	for _, pattern := range compiled {
 		// Signal-only vocabulary is useful audit evidence but must not crowd
 		// enforceable candidates out of the decode budget. Strict rules and
 		// standalone decision rules cover every built-in high-risk family.
-		if !includeAll && (pattern.cfg.SignalOnly || (!pattern.cfg.Strict && pattern.cfg.Weight < DefaultThreshold)) {
+		if pattern.cfg.SignalOnly || (!pattern.cfg.Strict && pattern.cfg.Weight < DefaultThreshold) {
 			continue
 		}
 		clauses := decodedSafetyMandatoryHintClauses(pattern)
@@ -2261,9 +2248,7 @@ func buildDecodedSafetyScanner(compiled []compiledPattern, includeAll bool, thre
 		})
 	}
 	return decodedSafetyPriorityScanner{
-		patterns:                   patterns,
-		decisionThreshold:          threshold,
-		retainAnyDecisionCandidate: retainAnyDecisionCandidate,
+		patterns: patterns,
 	}
 }
 
@@ -2391,28 +2376,9 @@ func (a *decodedSafetyHintAutomaton) match(text string) map[string]struct{} {
 }
 
 // matchNormalizedSource feeds the same lowercase, whitespace-collapsed byte
-// stream produced by normalizeForScan directly into the automaton. Clean
-// overflow windows therefore avoid materializing strings.Map/Fields/Join
-// intermediates; the full normalized string is only built after a hint match
-// (or when an unhinted custom rule requires regex evaluation).
+// stream produced by normalizeForScan directly into the keyword automaton.
+// Only potential hits need to materialize the normalized string.
 func (a *decodedSafetyHintAutomaton) matchNormalizedSource(text string) map[string]struct{} {
-	return a.matchNormalizedSourceWithTransform(text, nil)
-}
-
-func (a *decodedSafetyHintAutomaton) matchNormalizedROT13Source(text string) map[string]struct{} {
-	return a.matchNormalizedSourceWithTransform(text, func(value rune) rune {
-		switch {
-		case value >= 'a' && value <= 'z':
-			return 'a' + (value-'a'+13)%26
-		case value >= 'A' && value <= 'Z':
-			return 'A' + (value-'A'+13)%26
-		default:
-			return value
-		}
-	})
-}
-
-func (a *decodedSafetyHintAutomaton) matchNormalizedSourceWithTransform(text string, transformRune func(rune) rune) map[string]struct{} {
 	if a == nil || len(a.nodes) == 0 || text == "" {
 		return nil
 	}
@@ -2452,9 +2418,6 @@ func (a *decodedSafetyHintAutomaton) matchNormalizedSourceWithTransform(text str
 		offset += size
 		if unicode.IsControl(value) && value != '\n' && value != '\r' && value != '\t' {
 			value = ' '
-		}
-		if transformRune != nil {
-			value = transformRune(value)
 		}
 		value = unicode.ToLower(value)
 		if unicode.IsSpace(value) {
@@ -2542,28 +2505,8 @@ func decodedSafetyPriorityNormalizedWithHints(normalized string, scanner decoded
 			decisionEvidence = append(decisionEvidence, patternEvidence)
 		}
 	}
-	decisionThreshold := scanner.decisionThreshold
-	if decisionThreshold <= 0 {
-		decisionThreshold = DefaultThreshold
-	}
-	if decisionScore >= decisionThreshold {
+	if decisionScore >= DefaultThreshold {
 		candidatePriority := 200 + min(decisionScore, 99)
-		if candidatePriority > priority {
-			priority = candidatePriority
-			if decisionEvidenceComplete {
-				evidence = strings.Join(decisionEvidence, " ")
-			} else {
-				evidence = ""
-			}
-		}
-	} else if scanner.retainAnyDecisionCandidate && decisionScore > 0 {
-		// The exact CurrentUser precheck evaluates every retained derived view in
-		// one shared scoring pass. Preserve individually sub-threshold candidates
-		// so rules split across several Base64/hex blocks can still accumulate under
-		// the active configuration threshold. This changes candidate admission only;
-		// the original weights, strictness, signal-only flags, and final action are
-		// applied later by inspectPreparedScanViews.
-		candidatePriority := 150 + min(decisionScore, 49)
 		if candidatePriority > priority {
 			priority = candidatePriority
 			if decisionEvidenceComplete {
@@ -2588,11 +2531,6 @@ func decodedSafetyPriorityNormalizedWithHints(normalized string, scanner decoded
 	return priority, evidence
 }
 
-func decodedSafetyPriorityMayMatch(normalized string, scanner decodedSafetyPriorityScanner) bool {
-	matched, unhinted := decodedSafetyPriorityMatchedHints(normalized, scanner)
-	return unhinted || len(matched) > 0
-}
-
 func decodedSafetyPriorityMatchedHints(normalized string, scanner decodedSafetyPriorityScanner) (map[string]struct{}, bool) {
 	index := scanner.hintIndex
 	if index == nil {
@@ -2613,50 +2551,6 @@ func decodedSafetyPriorityMatchedHints(normalized string, scanner decodedSafetyP
 		}
 	}
 	return matched, index.unhinted
-}
-
-func decodedSafetyPriorityMatchedHintsSource(source string, scanner decodedSafetyPriorityScanner) (map[string]struct{}, bool) {
-	index := scanner.hintIndex
-	if index == nil {
-		index = buildDecodedSafetyHintIndex(scanner)
-	}
-	if index.automaton != nil {
-		return index.automaton.matchNormalizedSource(source), index.unhinted
-	}
-	return decodedSafetyPriorityMatchedHints(normalizeForScan(source), scanner)
-}
-
-func decodedSafetyPriorityMatchedHintSetCanMatch(scanner decodedSafetyPriorityScanner, matchedHints map[string]struct{}) bool {
-	if len(matchedHints) == 0 {
-		return false
-	}
-	for _, candidate := range scanner.patterns {
-		if len(candidate.hintClauses) == 0 || containsDecodedSafetyHintClauseWithMatches("", candidate.hintClauses, matchedHints) {
-			return true
-		}
-	}
-	for _, word := range scanner.sensitiveWords {
-		if _, exists := matchedHints[word]; exists {
-			return true
-		}
-	}
-	return false
-}
-
-func decodedSafetyWordEvidence(text string, loc []int) string {
-	if len(loc) != 2 || loc[0] < 0 || loc[1] <= loc[0] || loc[1] > len(text) {
-		return ""
-	}
-	const padding = 192
-	start := max(0, loc[0]-padding)
-	end := min(len(text), loc[1]+padding)
-	for start < loc[0] && !utf8.RuneStart(text[start]) {
-		start++
-	}
-	for end > loc[1] && end < len(text) && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return strings.TrimSpace(text[start:end])
 }
 
 func decodedSafetyPatternEvidence(text string, pattern compiledPattern, fallbackLoc []int) string {

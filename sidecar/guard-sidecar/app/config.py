@@ -35,8 +35,6 @@ class Settings:
     qwen_model_dir: str = "/models/Qwen3Guard-Stream-0.6B"
     prototypes_path: str = _DEFAULT_PROTOTYPES_PATH
     queue_budget_ms: int = 2100
-    lru_max_entries: int = 32768
-    lru_ttl_seconds: int = 1800
     max_text_chars: int = 16384
     max_system_chars: int = 4096
     l1b_workers: int = 4
@@ -59,16 +57,29 @@ class Settings:
     l1a_en_warn_margin: float = 0.08
     l1a_spoof_pos_sim: float = 0.82
     l1a_spoof_margin: float = 0.12
+    runtime_mode: str = "template_only"
+    v2_profile_db: str = ""
+    v2_external_enabled: bool = False
+    v2_keys_file: str = ""
 
 
 def load_settings() -> Settings:
+    mode = os.getenv("GUARD_RUNTIME_MODE", "").strip().lower() or "template_only"
+    if mode == "v2":
+        # Preserve the exact path: only an empty setting selects memory storage.
+        return Settings(
+            runtime_mode=mode,
+            api_key=os.getenv("PROMPT_FILTER_SIDECAR_API_KEY", "").strip(),
+            v2_profile_db=os.getenv("GUARD_V2_PROFILE_DB", ""),
+            v2_external_enabled=os.getenv("GUARD_V2_EXTERNAL_ENABLED", "").strip().lower() == "true",
+            v2_keys_file=os.getenv("GUARD_V2_KEYS_FILE", ""),
+        )
     return Settings(
+        runtime_mode=mode,
         bge_model_dir=os.getenv("BGE_MODEL_DIR", "/models/bge-small-zh-v1.5").strip() or "/models/bge-small-zh-v1.5",
         qwen_model_dir=os.getenv("QWEN_MODEL_DIR", "/models/Qwen3Guard-Stream-0.6B").strip() or "/models/Qwen3Guard-Stream-0.6B",
         prototypes_path=os.getenv("PROTOTYPES_PATH", _DEFAULT_PROTOTYPES_PATH).strip() or _DEFAULT_PROTOTYPES_PATH,
         queue_budget_ms=max(100, _env_int("QUEUE_BUDGET_MS", 2100)),
-        lru_max_entries=max(1, _env_int("LRU_MAX_ENTRIES", 32768)),
-        lru_ttl_seconds=max(1, _env_int("LRU_TTL_SECONDS", 1800)),
         max_text_chars=max(256, _env_int("MAX_TEXT_CHARS", 16384)),
         max_system_chars=max(256, _env_int("MAX_SYSTEM_CHARS", 4096)),
         l1b_workers=max(1, _env_int("L1B_WORKERS", 4)),

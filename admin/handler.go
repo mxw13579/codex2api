@@ -62,6 +62,8 @@ type Handler struct {
 	proxyRiskJobs            map[string]*proxyRiskScoringJob
 	cache                    cache.TokenCache
 	authCacheProxy           *proxy.Handler
+	guardV2Control           *proxy.GuardV2Control
+	guardV2ExecutionMu       sync.Mutex
 	db                       *database.DB
 	cacheCfgStore            responseCacheSettingsStore
 	rateLimiter              *proxy.RateLimiter
@@ -1402,22 +1404,17 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/prompt-policy/incidents/:incident_id", h.GetPromptPolicyIncident)
 	api.GET("/prompt-policy/risk-profiles", h.ListPromptRiskProfiles)
 	api.GET("/prompt-policy/risk-profiles/:subject_type/:subject_key", h.GetPromptRiskProfile)
-	api.PUT("/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.UpsertPromptRiskTrustPolicy)
-	api.DELETE("/prompt-policy/risk-profiles/:subject_type/:subject_key/trust", h.RevokePromptRiskTrustPolicy)
 	api.POST("/prompt-policy/conversation-locks/:lock_key/unlock", h.UnlockPromptConversation)
-	api.POST("/prompt-filter/test", h.TestPromptFilter)
+	api.POST("/prompt-filter/keyword-preblock/test", h.TestKeywordPreblock)
+	api.GET("/prompt-filter/keyword-preblock/stats", h.GetKeywordPreblockStats)
 	api.GET("/prompt-filter/sidecar/status", h.GetPromptFilterSidecarStatus)
-	api.POST("/prompt-filter/sidecar/cache/clear", h.ClearPromptFilterSidecarCache)
-	api.GET("/prompt-filter/review/keys", h.ListPromptReviewAPIKeys)
-	api.DELETE("/prompt-filter/review/keys/:key_id", h.DeletePromptReviewAPIKey)
-	api.GET("/prompt-filter/review/profiles", h.ListPromptReviewProfiles)
-	api.POST("/prompt-filter/review/profiles", h.SavePromptReviewProfile)
-	api.POST("/prompt-filter/review/profiles/:profile_id/activate", h.ActivatePromptReviewProfile)
-	api.DELETE("/prompt-filter/review/profiles/:profile_id", h.DeletePromptReviewProfile)
-	api.POST("/prompt-filter/review/test", h.TestPromptReviewConnection)
-	api.POST("/prompt-filter/review/models", h.ListPromptReviewModels)
-	api.POST("/prompt-filter/rules/test", h.TestPromptFilterRulePattern)
-	api.GET("/prompt-filter/rules", h.GetPromptFilterRules)
+	api.GET("/prompt-filter/guard-v2/status", h.GetGuardV2Status)
+	api.GET("/prompt-filter/guard-v2/profile", h.GuardV2Profile)
+	api.PUT("/prompt-filter/guard-v2/profile", h.GuardV2Profile)
+	api.GET("/prompt-filter/guard-v2/slots", h.guardV2Slots)
+	api.POST("/prompt-filter/guard-v2/slots", h.guardV2Slots)
+	api.GET("/prompt-filter/guard-v2/execution", h.guardV2Execution)
+	api.POST("/prompt-filter/guard-v2/execution", h.guardV2Execution)
 	api.GET("/prompt-filter/newapi-bindings", h.ListPromptFilterNewAPIBindings)
 	api.POST("/prompt-filter/newapi-bindings", h.CreatePromptFilterNewAPIBinding)
 	api.GET("/prompt-filter/newapi-bindings/:api_key_id", h.GetPromptFilterNewAPIBinding)
@@ -1431,11 +1428,6 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	api.GET("/prompt-filter/intelligence/ai-providers", h.GetPromptIntelligenceAIProviders)
 	api.GET("/prompt-filter/intelligence/candidates/:id/evidence", h.GetPromptIntelligenceCandidateEvidence)
 	api.POST("/prompt-filter/intelligence/candidates/:id/analyze", h.AnalyzePromptIntelligenceCandidate)
-	api.POST("/prompt-filter/intelligence/candidates/:id/identity-updates/:evidence_id/apply", h.ApplyPromptIntelligenceIdentityUpdate)
-	api.POST("/prompt-filter/intelligence/candidates/:id/identity-updates/:evidence_id/rollback", h.RollbackPromptIntelligenceIdentityUpdate)
-	api.POST("/prompt-filter/intelligence/candidates/:id/draft", h.CreatePromptIntelligenceCandidateDraft)
-	api.POST("/prompt-filter/intelligence/candidates/:id/draft/suggest", h.SuggestPromptIntelligenceCandidateDraft)
-	api.POST("/prompt-filter/intelligence/candidates/:id/publish", h.PublishPromptIntelligenceCandidate)
 	api.POST("/prompt-filter/intelligence/candidates/:id/dismiss", h.DismissPromptIntelligenceCandidate)
 	api.GET("/models", h.ListModels)
 	api.POST("/models/sync", h.SyncModels)
@@ -9755,83 +9747,67 @@ type settingsResponse struct {
 	ResinPlatformName                 string   `json:"resin_platform_name"`
 	// CodexEgress 是后端权威的"Codex 渠道当前由谁承担出站"摘要:Resin 启用时代理池与
 	// proxy_url 对 Codex 不生效,界面据此标注,避免三套配置并存看不出谁在生效(issue #679)。
-	CodexEgress                        proxy.CodexEgressSummary         `json:"codex_egress"`
-	PromptFilterEnabled                bool                             `json:"prompt_filter_enabled"`
-	PromptFilterMode                   string                           `json:"prompt_filter_mode"`
-	PromptFilterThreshold              int                              `json:"prompt_filter_threshold"`
-	PromptFilterStrictThreshold        int                              `json:"prompt_filter_strict_threshold"`
-	PromptFilterStrictTerminalEnabled  bool                             `json:"prompt_filter_strict_terminal_enabled"`
-	PromptFilterAdvancedConfig         string                           `json:"prompt_filter_advanced_config"`
-	PromptFilterLogMatches             bool                             `json:"prompt_filter_log_matches"`
-	PromptFilterMaxTextLength          int                              `json:"prompt_filter_max_text_length"`
-	PromptFilterSensitiveWords         string                           `json:"prompt_filter_sensitive_words"`
-	PromptFilterCustomPatterns         string                           `json:"prompt_filter_custom_patterns"`
-	PromptFilterPatternQuarantines     []promptfilter.PatternQuarantine `json:"prompt_filter_pattern_quarantines,omitempty"`
-	PromptFilterDisabledPatterns       string                           `json:"prompt_filter_disabled_patterns"`
-	PromptFilterReviewEnabled          bool                             `json:"prompt_filter_review_enabled"`
-	PromptFilterReviewAPIKeyConfigured bool                             `json:"prompt_filter_review_api_key_configured"`
-	PromptFilterReviewAPIKeyCount      int                              `json:"prompt_filter_review_api_key_count"`
-	PromptFilterReviewBaseURL          string                           `json:"prompt_filter_review_base_url"`
-	PromptFilterReviewModel            string                           `json:"prompt_filter_review_model"`
-	PromptFilterReviewTimeoutSeconds   int                              `json:"prompt_filter_review_timeout_seconds"`
-	PromptFilterReviewFailClosed       bool                             `json:"prompt_filter_review_fail_closed"`
-	ClientCompatMode                   string                           `json:"client_compat_mode"`
-	CodexMinCLIVersion                 string                           `json:"codex_min_cli_version"`
-	CodexUserAgentConfig               string                           `json:"codex_user_agent_config"`
-	CodexTelemetryEnabled              bool                             `json:"codex_telemetry_enabled"`
-	CodexUpstreamCookieLogEnabled      bool                             `json:"codex_upstream_cookie_log_enabled"`
-	CodexTelemetryTimingDebug          bool                             `json:"codex_telemetry_timing_debug"`
-	CodexTurnRateLimitRerollEnabled    bool                             `json:"codex_turn_rate_limit_reroll_enabled"`
-	CodexTurnRateLimitRerollTarget     string                           `json:"codex_turn_rate_limit_reroll_target"`
-	CodexTurnIDScopeMode               string                           `json:"codex_turn_id_scope_mode"`
-	UsageLogMode                       string                           `json:"usage_log_mode"`
-	UsageLogBatchSize                  int                              `json:"usage_log_batch_size"`
-	UsageLogFlushIntervalSeconds       int                              `json:"usage_log_flush_interval_seconds"`
-	StreamFlushPolicy                  string                           `json:"stream_flush_policy"`
-	StreamFlushIntervalMS              int                              `json:"stream_flush_interval_ms"`
-	FirstTokenMode                     string                           `json:"first_token_mode"`
-	FirstTokenTimeoutSeconds           int                              `json:"first_token_timeout_seconds"`
-	BillingTierPolicy                  string                           `json:"billing_tier_policy"`
-	ModelsListReadMaxBytes             int64                            `json:"models_list_read_max_bytes"`
-	ShowFullUsageNumbers               bool                             `json:"show_full_usage_numbers"`
-	ShowUpstreamModelMismatch          bool                             `json:"show_upstream_model_mismatch"`
-	PublicKeyUsagePageEnabled          bool                             `json:"public_key_usage_page_enabled"`
-	PublicImageStudioPageEnabled       bool                             `json:"public_image_studio_page_enabled"`
-	PublicAccountPortalPageEnabled     bool                             `json:"public_account_portal_page_enabled"`
-	ImageStorageBackend                string                           `json:"image_storage_backend"`
-	ImageS3Endpoint                    string                           `json:"image_s3_endpoint"`
-	ImageS3Region                      string                           `json:"image_s3_region"`
-	ImageS3Bucket                      string                           `json:"image_s3_bucket"`
-	ImageS3AccessKey                   string                           `json:"image_s3_access_key"`
-	ImageS3SecretKey                   string                           `json:"image_s3_secret_key"`
-	ImageS3Prefix                      string                           `json:"image_s3_prefix"`
-	ImageS3ForcePathStyle              bool                             `json:"image_s3_force_path_style"`
-	AutoPause5hThreshold               float64                          `json:"auto_pause_5h_threshold"`
-	AutoPause7dThreshold               float64                          `json:"auto_pause_7d_threshold"`
-	AutoPause5hGuardBandPercent        float64                          `json:"auto_pause_5h_guard_band_percent"`
-	AutoPause5hGuardConcurrency        int                              `json:"auto_pause_5h_guard_concurrency"`
-	SmartPacingEnabled                 bool                             `json:"smart_pacing_enabled"`
-	SmartPacingMinConcurrency          int                              `json:"smart_pacing_min_concurrency"`
-	SmartPacingWindows                 string                           `json:"smart_pacing_windows"`
-	IgnoreUsageLimitStatus             bool                             `json:"ignore_usage_limit_status"`
-	ResponseCacheLocalMaxBytes         int64                            `json:"response_cache_local_max_bytes"`
-	ResponseCacheLocalMaxEntryBytes    int64                            `json:"response_cache_local_max_entry_bytes"`
-	ResponseCacheReconstructMaxBytes   int64                            `json:"response_cache_reconstruct_max_bytes"`
-	ResponseCacheWritePolicy           string                           `json:"response_cache_write_policy"`
-	ResponseCacheConfigGeneration      int64                            `json:"response_cache_config_generation"`
-	RelayModelCooldownMode             string                           `json:"relay_model_cooldown_mode"`
-	RelayModelCooldownSeconds          int                              `json:"relay_model_cooldown_seconds"`
-	RelayModelCooldownBackoffEnabled   bool                             `json:"relay_model_cooldown_backoff_enabled"`
-	OAuthModelCooldownMode             string                           `json:"oauth_model_cooldown_mode"`
-	OAuthModelCooldownSeconds          int                              `json:"oauth_model_cooldown_seconds"`
-	OAuthModelCooldownBackoffEnabled   bool                             `json:"oauth_model_cooldown_backoff_enabled"`
-	OAuthUnsupportedCooldownSeconds    int                              `json:"oauth_unsupported_model_cooldown_seconds"`
-	OutputGuardEnabled                 bool                             `json:"output_guard_enabled"`
-	OutputGuardMaxToolArgumentBytes    int64                            `json:"output_guard_max_tool_argument_bytes"`
-	OutputGuardMaxToolArgumentDeltas   int                              `json:"output_guard_max_tool_argument_deltas"`
-	OutputGuardMaxChannelBytes         int64                            `json:"output_guard_max_channel_bytes"`
-	OutputGuardMaxRequestBytes         int64                            `json:"output_guard_max_request_bytes"`
-	OutputGuardConfigGeneration        int64                            `json:"output_guard_config_generation"`
+	CodexEgress                      proxy.CodexEgressSummary `json:"codex_egress"`
+	PromptFilterEnabled              bool                     `json:"prompt_filter_enabled"`
+	PromptFilterAdvancedConfig       string                   `json:"prompt_filter_advanced_config"`
+	PromptFilterLogMatches           bool                     `json:"prompt_filter_log_matches"`
+	ClientCompatMode                 string                   `json:"client_compat_mode"`
+	CodexMinCLIVersion               string                   `json:"codex_min_cli_version"`
+	CodexUserAgentConfig             string                   `json:"codex_user_agent_config"`
+	CodexTelemetryEnabled            bool                     `json:"codex_telemetry_enabled"`
+	CodexUpstreamCookieLogEnabled    bool                     `json:"codex_upstream_cookie_log_enabled"`
+	CodexTelemetryTimingDebug        bool                     `json:"codex_telemetry_timing_debug"`
+	CodexTurnRateLimitRerollEnabled  bool                     `json:"codex_turn_rate_limit_reroll_enabled"`
+	CodexTurnRateLimitRerollTarget   string                   `json:"codex_turn_rate_limit_reroll_target"`
+	CodexTurnIDScopeMode             string                   `json:"codex_turn_id_scope_mode"`
+	UsageLogMode                     string                   `json:"usage_log_mode"`
+	UsageLogBatchSize                int                      `json:"usage_log_batch_size"`
+	UsageLogFlushIntervalSeconds     int                      `json:"usage_log_flush_interval_seconds"`
+	StreamFlushPolicy                string                   `json:"stream_flush_policy"`
+	StreamFlushIntervalMS            int                      `json:"stream_flush_interval_ms"`
+	FirstTokenMode                   string                   `json:"first_token_mode"`
+	FirstTokenTimeoutSeconds         int                      `json:"first_token_timeout_seconds"`
+	BillingTierPolicy                string                   `json:"billing_tier_policy"`
+	ModelsListReadMaxBytes           int64                    `json:"models_list_read_max_bytes"`
+	ShowFullUsageNumbers             bool                     `json:"show_full_usage_numbers"`
+	ShowUpstreamModelMismatch        bool                     `json:"show_upstream_model_mismatch"`
+	PublicKeyUsagePageEnabled        bool                     `json:"public_key_usage_page_enabled"`
+	PublicImageStudioPageEnabled     bool                     `json:"public_image_studio_page_enabled"`
+	PublicAccountPortalPageEnabled   bool                     `json:"public_account_portal_page_enabled"`
+	ImageStorageBackend              string                   `json:"image_storage_backend"`
+	ImageS3Endpoint                  string                   `json:"image_s3_endpoint"`
+	ImageS3Region                    string                   `json:"image_s3_region"`
+	ImageS3Bucket                    string                   `json:"image_s3_bucket"`
+	ImageS3AccessKey                 string                   `json:"image_s3_access_key"`
+	ImageS3SecretKey                 string                   `json:"image_s3_secret_key"`
+	ImageS3Prefix                    string                   `json:"image_s3_prefix"`
+	ImageS3ForcePathStyle            bool                     `json:"image_s3_force_path_style"`
+	AutoPause5hThreshold             float64                  `json:"auto_pause_5h_threshold"`
+	AutoPause7dThreshold             float64                  `json:"auto_pause_7d_threshold"`
+	AutoPause5hGuardBandPercent      float64                  `json:"auto_pause_5h_guard_band_percent"`
+	AutoPause5hGuardConcurrency      int                      `json:"auto_pause_5h_guard_concurrency"`
+	SmartPacingEnabled               bool                     `json:"smart_pacing_enabled"`
+	SmartPacingMinConcurrency        int                      `json:"smart_pacing_min_concurrency"`
+	SmartPacingWindows               string                   `json:"smart_pacing_windows"`
+	IgnoreUsageLimitStatus           bool                     `json:"ignore_usage_limit_status"`
+	ResponseCacheLocalMaxBytes       int64                    `json:"response_cache_local_max_bytes"`
+	ResponseCacheLocalMaxEntryBytes  int64                    `json:"response_cache_local_max_entry_bytes"`
+	ResponseCacheReconstructMaxBytes int64                    `json:"response_cache_reconstruct_max_bytes"`
+	ResponseCacheWritePolicy         string                   `json:"response_cache_write_policy"`
+	ResponseCacheConfigGeneration    int64                    `json:"response_cache_config_generation"`
+	RelayModelCooldownMode           string                   `json:"relay_model_cooldown_mode"`
+	RelayModelCooldownSeconds        int                      `json:"relay_model_cooldown_seconds"`
+	RelayModelCooldownBackoffEnabled bool                     `json:"relay_model_cooldown_backoff_enabled"`
+	OAuthModelCooldownMode           string                   `json:"oauth_model_cooldown_mode"`
+	OAuthModelCooldownSeconds        int                      `json:"oauth_model_cooldown_seconds"`
+	OAuthModelCooldownBackoffEnabled bool                     `json:"oauth_model_cooldown_backoff_enabled"`
+	OAuthUnsupportedCooldownSeconds  int                      `json:"oauth_unsupported_model_cooldown_seconds"`
+	OutputGuardEnabled               bool                     `json:"output_guard_enabled"`
+	OutputGuardMaxToolArgumentBytes  int64                    `json:"output_guard_max_tool_argument_bytes"`
+	OutputGuardMaxToolArgumentDeltas int                      `json:"output_guard_max_tool_argument_deltas"`
+	OutputGuardMaxChannelBytes       int64                    `json:"output_guard_max_channel_bytes"`
+	OutputGuardMaxRequestBytes       int64                    `json:"output_guard_max_request_bytes"`
+	OutputGuardConfigGeneration      int64                    `json:"output_guard_config_generation"`
 
 	BackgroundQuietHours []database.BackgroundQuietPeriod `json:"background_quiet_hours"`
 }
@@ -9949,23 +9925,8 @@ type updateSettingsReq struct {
 	ResinURL                            *string                          `json:"resin_url"`
 	ResinPlatformName                   *string                          `json:"resin_platform_name"`
 	PromptFilterEnabled                 *bool                            `json:"prompt_filter_enabled"`
-	PromptFilterMode                    *string                          `json:"prompt_filter_mode"`
-	PromptFilterThreshold               *int                             `json:"prompt_filter_threshold"`
-	PromptFilterStrictThreshold         *int                             `json:"prompt_filter_strict_threshold"`
-	PromptFilterStrictTerminalEnabled   *bool                            `json:"prompt_filter_strict_terminal_enabled"`
 	PromptFilterAdvancedConfig          *string                          `json:"prompt_filter_advanced_config"`
 	PromptFilterLogMatches              *bool                            `json:"prompt_filter_log_matches"`
-	PromptFilterMaxTextLength           *int                             `json:"prompt_filter_max_text_length"`
-	PromptFilterSensitiveWords          *string                          `json:"prompt_filter_sensitive_words"`
-	PromptFilterCustomPatterns          *string                          `json:"prompt_filter_custom_patterns"`
-	PromptFilterCustomPatternsExpected  *string                          `json:"prompt_filter_custom_patterns_expected"`
-	PromptFilterDisabledPatterns        *string                          `json:"prompt_filter_disabled_patterns"`
-	PromptFilterReviewEnabled           *bool                            `json:"prompt_filter_review_enabled"`
-	PromptFilterReviewAPIKey            *string                          `json:"prompt_filter_review_api_key"`
-	PromptFilterReviewBaseURL           *string                          `json:"prompt_filter_review_base_url"`
-	PromptFilterReviewModel             *string                          `json:"prompt_filter_review_model"`
-	PromptFilterReviewTimeoutSeconds    *int                             `json:"prompt_filter_review_timeout_seconds"`
-	PromptFilterReviewFailClosed        *bool                            `json:"prompt_filter_review_fail_closed"`
 	ClientCompatMode                    *string                          `json:"client_compat_mode"`
 	CodexMinCLIVersion                  *string                          `json:"codex_min_cli_version"`
 	CodexUserAgentConfig                *string                          `json:"codex_user_agent_config"`
@@ -10025,21 +9986,6 @@ type updateSettingsReq struct {
 	OutputGuardConfigGeneration         rawJSON                          `json:"output_guard_config_generation"`
 
 	BackgroundQuietHours *[]database.BackgroundQuietPeriod `json:"background_quiet_hours"`
-}
-
-func updateSettingsHasFieldsOtherThanCustomPatterns(req updateSettingsReq) bool {
-	value := reflect.ValueOf(req)
-	typeOf := value.Type()
-	for index := 0; index < value.NumField(); index++ {
-		name := typeOf.Field(index).Name
-		if name == "PromptFilterCustomPatterns" || name == "PromptFilterCustomPatternsExpected" {
-			continue
-		}
-		if !value.Field(index).IsZero() {
-			return true
-		}
-	}
-	return false
 }
 
 type brandingResponse struct {
@@ -10831,23 +10777,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		ResinPlatformName:                   resinPlatformName,
 		CodexEgress:                         proxy.CurrentCodexEgressSummary(),
 		PromptFilterEnabled:                 promptFilterCfg.Enabled,
-		PromptFilterMode:                    promptFilterCfg.Mode,
-		PromptFilterThreshold:               promptFilterCfg.Threshold,
-		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
-		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
-		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterAdvancedConfig:          publicPromptSettings(promptFilterAdvancedRaw),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
-		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
-		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
-		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
-		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
-		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
-		PromptFilterReviewAPIKeyConfigured:  promptFilterCfg.Review.APIKey != "",
-		PromptFilterReviewAPIKeyCount:       len(promptFilterCfg.Review.APIKeyList()),
-		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
-		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
-		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
-		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
 		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
 		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
@@ -10896,106 +10827,24 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	})
 }
 
-func promptFilterCustomPatternSnapshotsEquivalent(leftRaw, rightRaw string) bool {
-	var leftUnknown, rightUnknown []map[string]any
-	if json.Unmarshal([]byte(leftRaw), &leftUnknown) != nil || json.Unmarshal([]byte(rightRaw), &rightUnknown) != nil || len(leftUnknown) != len(rightUnknown) {
-		return false
+// Reject retired settings rather than reporting a successful no-op to an
+// outdated editor. Other namespaces retain their existing decoding behavior.
+func (req *updateSettingsReq) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
 	}
-	knownFields := []string{
-		"name", "pattern", "weight", "category", "strict", "signal_only", "enabled",
-		"all_patterns", "any_patterns", "exclude_patterns", "min_matches",
-	}
-	for index := range leftUnknown {
-		for _, field := range knownFields {
-			delete(leftUnknown[index], field)
-			delete(rightUnknown[index], field)
-		}
-		if !reflect.DeepEqual(leftUnknown[index], rightUnknown[index]) {
-			return false
-		}
-	}
-	left, leftErr := promptfilter.ParseCustomPatterns(leftRaw)
-	right, rightErr := promptfilter.ParseCustomPatterns(rightRaw)
-	if leftErr != nil || rightErr != nil || len(left) != len(right) {
-		return false
-	}
-	// Settings responses expose the effective runtime snapshot. Unsafe legacy
-	// rules are quarantined there with enabled=false, while the persisted JSON
-	// deliberately remains unchanged until an administrator saves the rule set.
-	// Compare both sides after applying that same quarantine transformation so
-	// deleting or editing a quarantined rule does not fail forever with 409.
-	left, _ = promptfilter.SanitizeCustomPatterns(left)
-	right, _ = promptfilter.SanitizeCustomPatterns(right)
-	// Omitted enabled and explicit true are the same active runtime rule.
-	for index := range left {
-		if left[index].Enabled != nil && *left[index].Enabled {
-			left[index].Enabled = nil
-		}
-		if right[index].Enabled != nil && *right[index].Enabled {
-			right[index].Enabled = nil
-		}
-	}
-	return promptfilter.MarshalCustomPatterns(left) == promptfilter.MarshalCustomPatterns(right)
-}
-
-func (h *Handler) updatePromptFilterCustomPatterns(c *gin.Context, patterns []promptfilter.PatternConfig, expectedRaw string) {
-	ctx := c.Request.Context()
-	persisted, err := h.db.GetSystemSettings(ctx)
-	if err != nil {
-		writeError(c, http.StatusInternalServerError, "读取现有 Prompt 自定义规则失败："+err.Error())
-		return
-	}
-	persistedRaw := "[]"
-	if persisted != nil {
-		persistedRaw = strings.TrimSpace(persisted.PromptFilterCustomPatterns)
-		if persistedRaw == "" {
-			persistedRaw = "[]"
-		}
-	}
-	if _, err := promptfilter.ParseCustomPatterns(persistedRaw); err != nil {
-		writeError(c, http.StatusInternalServerError, "数据库中的 Prompt 自定义规则无效，请先修复持久化配置")
-		return
-	}
-	expectedForCAS := strings.TrimSpace(expectedRaw)
-	if expectedForCAS == "" {
-		expectedForCAS = "[]"
-	}
-	// The settings response exposes canonical runtime JSON, while an older
-	// database may still contain equivalent pretty-printed JSON. Compare
-	// against the exact persisted bytes only when both decode to the same
-	// ordered snapshot; a real semantic difference must remain a conflict.
-	if promptFilterCustomPatternSnapshotsEquivalent(persistedRaw, expectedForCAS) {
-		expectedForCAS = persistedRaw
-	}
-	replacement := promptfilter.MarshalCustomPatterns(patterns)
-	swapped, err := h.db.CompareAndSwapPromptFilterCustomPatterns(ctx, expectedForCAS, replacement)
-	if err != nil {
-		writeError(c, http.StatusInternalServerError, "保存 Prompt 自定义规则失败："+err.Error())
-		return
-	}
-	if !swapped {
-		// Refresh this replica before returning 409 so the frontend's immediate
-		// reload sees the authoritative snapshot without waiting for the periodic
-		// multi-replica synchronizer.
-		if latest, readErr := h.db.GetSystemSettings(ctx); readErr == nil && latest != nil {
-			if latestPatterns, parseErr := promptfilter.ParseCustomPatterns(latest.PromptFilterCustomPatterns); parseErr == nil {
-				latestCfg := h.store.GetPromptFilterConfig()
-				latestCfg.CustomPatterns = latestPatterns
-				h.store.SetPromptFilterConfig(latestCfg)
-			} else {
-				log.Printf("Prompt 自定义规则冲突后无法解析数据库快照: %v", parseErr)
+	for name := range fields {
+		if strings.HasPrefix(strings.ToLower(name), "prompt_filter_") {
+			switch name {
+			case "prompt_filter_enabled", "prompt_filter_log_matches", "prompt_filter_advanced_config":
+			default:
+				return errors.New("unsupported prompt setting")
 			}
-		} else if readErr != nil {
-			log.Printf("Prompt 自定义规则冲突后无法刷新数据库快照: %v", readErr)
 		}
-		writeError(c, http.StatusConflict, "Prompt 自定义规则已被其他页面或实例更新，请刷新后重试")
-		return
 	}
-	latestCfg := h.store.GetPromptFilterConfig()
-	latestCfg.CustomPatterns = patterns
-	h.store.SetPromptFilterConfig(latestCfg)
-	log.Printf("设置已更新: prompt_filter custom_patterns=%d", len(patterns))
-	h.GetSettings(c)
+	type plain updateSettingsReq
+	return json.Unmarshal(data, (*plain)(req))
 }
 
 // UpdateSettings 更新系统设置（实时生效）
@@ -11007,14 +10856,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if value := req.BadRequestRetryMaxRetries; value != nil && (*value < 0 || *value > database.MaxBadRequestRetryMaxRetries) {
 		writeError(c, http.StatusBadRequest, "bad_request_retry_max_retries 必须是 0 到 10 之间的整数（额外重试次数，0 表示不重试）")
-		return
-	}
-	if req.PromptFilterCustomPatternsExpected != nil && req.PromptFilterCustomPatterns == nil {
-		writeError(c, http.StatusBadRequest, "Prompt 自定义规则版本快照不能单独提交")
-		return
-	}
-	if req.PromptFilterCustomPatterns != nil && updateSettingsHasFieldsOtherThanCustomPatterns(req) {
-		writeError(c, http.StatusBadRequest, "Prompt 自定义规则必须单独保存，请刷新后从规则页面重试")
 		return
 	}
 	h.settingsUpdateMu.Lock()
@@ -11069,35 +10910,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	if value := req.OAuthUnsupportedCooldownSeconds; value != nil && (*value < 0 || *value > database.MaxModelCooldownSeconds) {
 		writeError(c, http.StatusBadRequest, fmt.Sprintf("oauth_unsupported_model_cooldown_seconds 必须在 0-%d 之间（0 表示关闭）", database.MaxModelCooldownSeconds))
-		return
-	}
-	var submittedPromptFilterCustomPatterns []promptfilter.PatternConfig
-	var promptFilterPatternQuarantines []promptfilter.PatternQuarantine
-	var expectedPromptFilterCustomPatterns string
-	if req.PromptFilterCustomPatterns != nil {
-		patterns, err := promptfilter.ParseCustomPatterns(*req.PromptFilterCustomPatterns)
-		if err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 检查自定义规则 JSON 无效: "+err.Error())
-			return
-		}
-		if err := promptfilter.ValidateCustomPatterns(patterns); err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 检查自定义规则未通过安全校验: "+err.Error())
-			return
-		}
-		submittedPromptFilterCustomPatterns = patterns
-		if req.PromptFilterCustomPatternsExpected == nil {
-			writeError(c, http.StatusConflict, "Prompt 自定义规则缺少版本快照，请刷新页面后重试")
-			return
-		}
-		expectedPromptFilterCustomPatterns = strings.TrimSpace(*req.PromptFilterCustomPatternsExpected)
-		if expectedPromptFilterCustomPatterns == "" {
-			expectedPromptFilterCustomPatterns = "[]"
-		}
-		if _, err := promptfilter.ParseCustomPatterns(expectedPromptFilterCustomPatterns); err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 自定义规则版本快照无效: "+err.Error())
-			return
-		}
-		h.updatePromptFilterCustomPatterns(c, submittedPromptFilterCustomPatterns, expectedPromptFilterCustomPatterns)
 		return
 	}
 	if req.AutoPause5hThreshold != nil {
@@ -11236,6 +11048,41 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	if settingsErr != nil {
 		writeError(c, http.StatusInternalServerError, "读取现有设置失败："+settingsErr.Error())
 		return
+	}
+	// Validate the full prompt patch before applying unrelated runtime changes.
+	// Keep the persisted JSON verbatim unless an advanced field was edited.
+	promptFilterCfg := h.store.GetPromptFilterConfig()
+	promptFilterAdvancedRaw := h.store.GetPromptFilterAdvancedConfig()
+	if existingSettings != nil {
+		promptFilterAdvancedRaw = existingSettings.PromptFilterAdvancedConfig
+		promptFilterCfg.Enabled = existingSettings.PromptFilterEnabled
+		promptFilterCfg.LogMatches = existingSettings.PromptFilterLogMatches
+	}
+	promptFilterChanged := req.PromptFilterEnabled != nil || req.PromptFilterLogMatches != nil || req.PromptFilterAdvancedConfig != nil
+	if promptFilterChanged {
+		var document promptfilter.AdvancedConfigDocument
+		var parseErr error
+		if req.PromptFilterAdvancedConfig != nil {
+			document, parseErr = mergePromptSettings(promptFilterAdvancedRaw, *req.PromptFilterAdvancedConfig)
+			promptFilterAdvancedRaw = document.Raw
+		} else {
+			document, parseErr = promptfilter.ParseAdvancedConfigDocument(promptFilterAdvancedRaw)
+		}
+		if parseErr != nil {
+			message := "prompt_filter_advanced_config JSON 无效"
+			if strings.HasPrefix(parseErr.Error(), "keyword_preblock.") {
+				message += ": " + parseErr.Error()
+			}
+			writeError(c, http.StatusBadRequest, message)
+			return
+		}
+		promptFilterCfg.Advanced = document.Effective
+		if req.PromptFilterEnabled != nil {
+			promptFilterCfg.Enabled = *req.PromptFilterEnabled
+		}
+		if req.PromptFilterLogMatches != nil {
+			promptFilterCfg.LogMatches = *req.PromptFilterLogMatches
+		}
 	}
 	if existingSettings != nil {
 		currentAdminSecret = existingSettings.AdminSecret
@@ -12192,116 +12039,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		usageLogFlushIntervalSeconds = h.db.GetUsageLogFlushIntervalSeconds()
 	}
 
-	promptFilterCfg := h.store.GetPromptFilterConfig()
-	promptFilterAdvancedRaw := h.store.GetPromptFilterAdvancedConfig()
-	// The database is authoritative for the persisted JSON in multi-instance
-	// deployments. Invalid persisted JSON must not replace the Store's last
-	// valid raw/effective pair.
-	if existingSettings != nil {
-		if document, err := promptfilter.ParseAdvancedConfigDocument(existingSettings.PromptFilterAdvancedConfig); err == nil {
-			promptFilterAdvancedRaw = document.Raw
-			promptFilterCfg.Advanced = document.Effective
-		}
-	}
-	promptFilterChanged := false
-	if req.PromptFilterEnabled != nil {
-		promptFilterCfg.Enabled = *req.PromptFilterEnabled
-		promptFilterChanged = true
-	}
-	if req.PromptFilterMode != nil {
-		promptFilterCfg.Mode = *req.PromptFilterMode
-		promptFilterChanged = true
-	}
-	if req.PromptFilterThreshold != nil {
-		promptFilterCfg.Threshold = *req.PromptFilterThreshold
-		promptFilterChanged = true
-	}
-	if req.PromptFilterStrictThreshold != nil {
-		promptFilterCfg.StrictThreshold = *req.PromptFilterStrictThreshold
-		promptFilterChanged = true
-	}
-	if req.PromptFilterStrictTerminalEnabled != nil {
-		promptFilterCfg.StrictTerminalEnabled = *req.PromptFilterStrictTerminalEnabled
-		promptFilterChanged = true
-	}
-	if req.PromptFilterAdvancedConfig != nil {
-		document, err := promptfilter.MergeAdvancedConfigDocument(promptFilterAdvancedRaw, *req.PromptFilterAdvancedConfig)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "prompt_filter_advanced_config JSON 无效: " + err.Error()})
-			return
-		}
-		promptFilterAdvancedRaw = document.Raw
-		promptFilterCfg.Advanced = document.Effective
-		promptFilterChanged = true
-	}
-	if req.PromptFilterLogMatches != nil {
-		promptFilterCfg.LogMatches = *req.PromptFilterLogMatches
-		promptFilterChanged = true
-	}
-	if req.PromptFilterMaxTextLength != nil {
-		promptFilterCfg.MaxTextLength = *req.PromptFilterMaxTextLength
-		promptFilterChanged = true
-	}
-	if req.PromptFilterSensitiveWords != nil {
-		promptFilterCfg.SensitiveWords = *req.PromptFilterSensitiveWords
-		promptFilterChanged = true
-	}
-	if req.PromptFilterCustomPatterns != nil {
-		promptFilterCfg.CustomPatterns = submittedPromptFilterCustomPatterns
-		promptFilterChanged = true
-	}
-	if req.PromptFilterDisabledPatterns != nil {
-		disabled, err := promptfilter.ParseDisabledPatterns(*req.PromptFilterDisabledPatterns)
-		if err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 检查禁用规则 JSON 无效: "+err.Error())
-			return
-		}
-		promptFilterCfg.DisabledPatterns = disabled
-		promptFilterChanged = true
-	}
-	if req.PromptFilterReviewEnabled != nil {
-		promptFilterCfg.Review.Enabled = *req.PromptFilterReviewEnabled
-		promptFilterChanged = true
-	}
-	if req.PromptFilterReviewAPIKey != nil {
-		if key := strings.TrimSpace(*req.PromptFilterReviewAPIKey); key != "" {
-			promptFilterCfg.Review.APIKey = key
-			promptFilterChanged = true
-		}
-	}
-	if req.PromptFilterReviewBaseURL != nil {
-		promptFilterCfg.Review.BaseURL = strings.TrimSpace(*req.PromptFilterReviewBaseURL)
-		promptFilterChanged = true
-	}
-	if req.PromptFilterReviewModel != nil {
-		promptFilterCfg.Review.Model = strings.TrimSpace(*req.PromptFilterReviewModel)
-		promptFilterChanged = true
-	}
-	if req.PromptFilterReviewTimeoutSeconds != nil {
-		promptFilterCfg.Review.TimeoutSeconds = *req.PromptFilterReviewTimeoutSeconds
-		promptFilterChanged = true
-	}
-	if req.PromptFilterReviewFailClosed != nil {
-		promptFilterCfg.Review.FailClosed = *req.PromptFilterReviewFailClosed
-		promptFilterChanged = true
-	}
-	if promptFilterChanged {
-		promptFilterCfg.Review.Adapter = promptFilterCfg.Advanced.ReviewAdapter
-		promptFilterCfg = promptfilter.NormalizeConfig(promptFilterCfg)
-		if promptFilterCfg.Review.Enabled && strings.TrimSpace(promptFilterCfg.Review.APIKey) == "" {
-			writeError(c, http.StatusBadRequest, "Prompt 检查二次审查已启用时必须填写审查 API Key")
-			return
-		}
-		if err := promptfilter.ValidateReviewConfig(promptFilterCfg.Review); err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 检查审查配置无效: "+err.Error())
-			return
-		}
-		if _, err := promptfilter.NewEngine(promptFilterCfg); err != nil {
-			writeError(c, http.StatusBadRequest, "Prompt 检查规则无效: "+err.Error())
-			return
-		}
-	}
-
 	// Resin 粘性代理池配置
 	resinURL := ""
 	resinPlatformName := ""
@@ -12470,24 +12207,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ResinURL:                            resinURL,
 		ResinPlatformName:                   resinPlatformName,
 		PromptFilterEnabled:                 promptFilterCfg.Enabled,
-		PromptFilterMode:                    promptFilterCfg.Mode,
-		PromptFilterThreshold:               promptFilterCfg.Threshold,
-		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
-		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
 		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
-		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
-		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
-		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
-		PreservePromptFilterCustomPatterns:  req.PromptFilterCustomPatterns == nil,
-		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
-		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
-		PromptFilterReviewAPIKey:            promptFilterCfg.Review.APIKey,
-		PreservePromptFilterReviewAPIKey:    req.PromptFilterReviewAPIKey == nil || strings.TrimSpace(*req.PromptFilterReviewAPIKey) == "",
-		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
-		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
-		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
-		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
+		PreservePromptFilterCustomPatterns:  true,
+		PreservePromptFilterReviewAPIKey:    true,
 		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
 		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,
@@ -12522,6 +12245,28 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		IgnoreUsageLimitStatus:              h.store.IgnoreUsageLimitStatus(),
 		ModelPricingOverrides:               modelPricingOverrides,
 		ModelPricingSyncURL:                 modelPricingSyncURL,
+	}
+
+	// UpdateSystemSettings replaces the whole row. Carry forward opaque
+	// rollback columns only from storage; the two CAS guards above preserve
+	// keys and rules in SQL, without copying either into the request.
+	if existingSettings != nil {
+		if promptFilterChanged && req.GlobalRPM == nil {
+			// Never replay a stale runtime rate limit on a prompt settings save.
+			systemSettings.GlobalRPM = existingSettings.GlobalRPM
+		}
+		systemSettings.PromptFilterMode = existingSettings.PromptFilterMode
+		systemSettings.PromptFilterThreshold = existingSettings.PromptFilterThreshold
+		systemSettings.PromptFilterStrictThreshold = existingSettings.PromptFilterStrictThreshold
+		systemSettings.PromptFilterStrictTerminalEnabled = existingSettings.PromptFilterStrictTerminalEnabled
+		systemSettings.PromptFilterMaxTextLength = existingSettings.PromptFilterMaxTextLength
+		systemSettings.PromptFilterSensitiveWords = existingSettings.PromptFilterSensitiveWords
+		systemSettings.PromptFilterDisabledPatterns = existingSettings.PromptFilterDisabledPatterns
+		systemSettings.PromptFilterReviewEnabled = existingSettings.PromptFilterReviewEnabled
+		systemSettings.PromptFilterReviewBaseURL = existingSettings.PromptFilterReviewBaseURL
+		systemSettings.PromptFilterReviewModel = existingSettings.PromptFilterReviewModel
+		systemSettings.PromptFilterReviewTimeoutSeconds = existingSettings.PromptFilterReviewTimeoutSeconds
+		systemSettings.PromptFilterReviewFailClosed = existingSettings.PromptFilterReviewFailClosed
 	}
 
 	// 防护列与 system_settings 其余列在同一行、同一事务中提交：任一写入失败
@@ -12658,23 +12403,6 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			log.Printf("设置已更新: continuous_retry enabled=%t catch_all=%t categories=%d status_codes=%d error_codes=%d", continuousRetryPolicy.Enabled, continuousRetryPolicy.CatchAll, len(continuousRetryPolicy.Categories), len(continuousRetryPolicy.StatusCodes), len(continuousRetryPolicy.ErrorCodes))
 		}
 		if promptFilterChanged {
-			if req.PromptFilterCustomPatterns == nil {
-				// The database preserved this field atomically because the request did
-				// not edit rules. Reload the committed value so a different replica's
-				// just-published rule is not temporarily replaced in this Store by the
-				// older snapshot used to edit unrelated Prompt settings.
-				if persisted, readErr := h.db.GetSystemSettings(c.Request.Context()); readErr == nil && persisted != nil {
-					if patterns, parseErr := promptfilter.ParseCustomPatterns(persisted.PromptFilterCustomPatterns); parseErr == nil {
-						promptFilterCfg.CustomPatterns = patterns
-					} else {
-						log.Printf("无法解析数据库中的 Prompt 自定义规则，保留当前运行时规则: %v", parseErr)
-						promptFilterCfg.CustomPatterns = h.store.GetPromptFilterConfig().CustomPatterns
-					}
-				} else {
-					log.Printf("无法重新读取 Prompt 自定义规则，保留当前运行时规则: %v", readErr)
-					promptFilterCfg.CustomPatterns = h.store.GetPromptFilterConfig().CustomPatterns
-				}
-			}
 			if err := h.store.SetPromptFilterConfigWithAdvancedRaw(promptFilterCfg, promptFilterAdvancedRaw); err != nil {
 				// The document was validated before persistence, so reaching this
 				// branch indicates an internal invariant violation. Keep the last
@@ -12683,7 +12411,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 				writeError(c, http.StatusInternalServerError, "Prompt 检查设置已保存，但运行时配置更新失败")
 				return
 			}
-			log.Printf("设置已更新: prompt_filter enabled=%t mode=%s threshold=%d", promptFilterCfg.Enabled, promptFilterCfg.Mode, promptFilterCfg.Threshold)
+			log.Printf("设置已更新: prompt_filter enabled=%t", promptFilterCfg.Enabled)
 		}
 		if autoResetCreditsChanged {
 			runtimeCfg = proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
@@ -12959,24 +12687,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ResinPlatformName:                   resinPlatformName,
 		CodexEgress:                         proxy.CurrentCodexEgressSummary(),
 		PromptFilterEnabled:                 promptFilterCfg.Enabled,
-		PromptFilterMode:                    promptFilterCfg.Mode,
-		PromptFilterThreshold:               promptFilterCfg.Threshold,
-		PromptFilterStrictThreshold:         promptFilterCfg.StrictThreshold,
-		PromptFilterStrictTerminalEnabled:   promptFilterCfg.StrictTerminalEnabled,
-		PromptFilterAdvancedConfig:          promptFilterAdvancedRaw,
+		PromptFilterAdvancedConfig:          publicPromptSettings(promptFilterAdvancedRaw),
 		PromptFilterLogMatches:              promptFilterCfg.LogMatches,
-		PromptFilterMaxTextLength:           promptFilterCfg.MaxTextLength,
-		PromptFilterSensitiveWords:          promptFilterCfg.SensitiveWords,
-		PromptFilterCustomPatterns:          promptfilter.MarshalCustomPatterns(promptFilterCfg.CustomPatterns),
-		PromptFilterPatternQuarantines:      promptFilterPatternQuarantines,
-		PromptFilterDisabledPatterns:        promptfilter.MarshalDisabledPatterns(promptFilterCfg.DisabledPatterns),
-		PromptFilterReviewEnabled:           promptFilterCfg.Review.Enabled,
-		PromptFilterReviewAPIKeyConfigured:  promptFilterCfg.Review.APIKey != "",
-		PromptFilterReviewAPIKeyCount:       len(promptFilterCfg.Review.APIKeyList()),
-		PromptFilterReviewBaseURL:           promptFilterCfg.Review.BaseURL,
-		PromptFilterReviewModel:             promptFilterCfg.Review.Model,
-		PromptFilterReviewTimeoutSeconds:    promptFilterCfg.Review.TimeoutSeconds,
-		PromptFilterReviewFailClosed:        promptFilterCfg.Review.FailClosed,
 		ClientCompatMode:                    runtimeCfg.ClientCompatMode,
 		CodexMinCLIVersion:                  runtimeCfg.CodexMinCLIVersion,
 		CodexUserAgentConfig:                runtimeCfg.CodexUserAgentConfig,

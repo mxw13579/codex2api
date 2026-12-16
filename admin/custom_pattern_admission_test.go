@@ -6,394 +6,170 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/proxy"
-	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
 
-func TestUpdateSettingsRejectsBroadCustomRuleWithoutChangingPersistenceOrStore(t *testing.T) {
+func TestRetiredPromptFilterRoutesAreNotRegistered(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := newTestAdminDB(t)
 	tc := cache.NewMemory(4)
 	t.Cleanup(func() { _ = tc.Close() })
+	store := auth.NewStore(db, tc, nil)
+	t.Cleanup(store.Stop)
+	h := NewHandler(store, db, tc, nil, "admin-secret")
+	router := gin.New()
+	h.RegisterRoutes(router)
+
+	const prefix = "/api/admin/prompt-filter/"
+	live := map[string]bool{"GET logs": false, "POST keyword-preblock/test": false, "POST guard-v2/execution": false}
+	for _, route := range router.Routes() {
+		path, ok := strings.CutPrefix(route.Path, prefix)
+		if !ok {
+			continue
+		}
+		if path == "test" || path == "rules" || strings.HasPrefix(path, "rules/") ||
+			strings.HasPrefix(path, "review/") || strings.HasPrefix(path, "sidecar/cache/") {
+			t.Errorf("retired route still registered: %s %s", route.Method, route.Path)
+		}
+		key := route.Method + " " + path
+		if _, exists := live[key]; exists {
+			live[key] = true
+		}
+	}
+	for key, found := range live {
+		if !found {
+			t.Errorf("missing live prompt route: %s", key)
+		}
+	}
+}
+
+func TestUpdateSettingsRejectsRetiredPromptFieldsAndPreservesRollbackData(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	db := newTestAdminDB(t)
+	tc := cache.NewMemory(4)
+	t.Cleanup(func() { _ = tc.Close() })
 	settings := defaultBootstrapSettings()
-	settings.PromptFilterCustomPatterns = `[{
-		"name":"existing_safe_rule",
-		"pattern":"terminal-safe-marker",
-		"weight":60,
-		"category":"custom"
-	}]`
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
+	settings.GlobalRPM = 100
+	settings.PromptFilterCustomPatterns = `[{"name":"first","pattern":"fixture-one","weight":60}]`
+	settings.PromptFilterReviewAPIKey = "fixture-first"
+	settings.PromptFilterAdvancedConfig = `{"guard":{"mode":"shadow"},"future_root":{"revision":9}}`
+	if err := db.UpdateSystemSettings(ctx, settings); err != nil {
+		t.Fatal(err)
 	}
 	store := auth.NewStore(db, tc, settings)
 	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
+	limiter := proxy.NewRateLimiter(settings.GlobalRPM)
+	h := NewHandler(store, db, tc, limiter, "admin-secret")
+	beforeRaw := store.GetPromptFilterAdvancedConfig()
 
-	before := promptfilter.MarshalCustomPatterns(store.GetPromptFilterConfig().CustomPatterns)
-	submitted := []promptfilter.PatternConfig{{Name: "all", Pattern: `(?i)\ball\b`, Weight: 100, Strict: true}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want 400 body=%s", recorder.Code, recorder.Body.String())
-	}
-	if got := promptfilter.MarshalCustomPatterns(store.GetPromptFilterConfig().CustomPatterns); got != before {
-		t.Fatalf("runtime rules changed\nbefore=%s\nafter=%s", before, got)
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
+	// A newer snapshot in storage, not the process's startup view, must survive.
+	latest, err := db.GetSystemSettings(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if persisted.PromptFilterCustomPatterns != settings.PromptFilterCustomPatterns {
-		t.Fatalf("persisted rules changed\nbefore=%s\nafter=%s", settings.PromptFilterCustomPatterns, persisted.PromptFilterCustomPatterns)
-	}
-}
-
-func TestUpdateSettingsAllowsExplicitlyDisabledBroadLegacyRule(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	disabled := false
-	submitted := []promptfilter.PatternConfig{{Name: "all", Pattern: `(?i)\ball\b`, Weight: 100, Strict: true, Enabled: &disabled}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200 body=%s", recorder.Code, recorder.Body.String())
-	}
-	got := store.GetPromptFilterConfig().CustomPatterns
-	if len(got) != 1 || got[0].Enabled == nil || *got[0].Enabled {
-		t.Fatalf("disabled legacy rule was not retained: %#v", got)
-	}
-}
-
-func TestUpdateSettingsDeletesQuarantinedLegacyRuleFromRuntimeSnapshot(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	settings.PromptFilterCustomPatterns = `[
-		{"name":"legacy_broad_rule","pattern":"(?i)\\ball\\b","weight":100,"category":"custom","strict":true},
-		{"name":"existing_safe_rule","pattern":"terminal-safe-marker","weight":60,"category":"custom"}
+	latest.SiteName = "concurrent update"
+	latest.GlobalRPM = 177
+	latest.PromptFilterCustomPatterns = `[
+		{"name":"future_rule","pattern":"fixture-two","weight":60,"category":"custom","future_mode":"v2"}
 	]`
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	runtimeBefore := store.GetPromptFilterConfig().CustomPatterns
-	if len(runtimeBefore) != 2 || runtimeBefore[0].Enabled == nil || *runtimeBefore[0].Enabled {
-		t.Fatalf("legacy rule was not quarantined in runtime snapshot: %#v", runtimeBefore)
-	}
-	expected := promptfilter.MarshalCustomPatterns(runtimeBefore)
-	replacement := []promptfilter.PatternConfig{runtimeBefore[1]}
-	replacementJSON := promptfilter.MarshalCustomPatterns(replacement)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          replacementJSON,
-		"prompt_filter_custom_patterns_expected": expected,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
+	latest.PromptFilterSensitiveWords = `["fixture-word"]`
+	latest.PromptFilterDisabledPatterns = `["fixture-rule"]`
+	latest.PromptFilterThreshold = 73
+	latest.PromptFilterReviewEnabled = true
+	latest.PromptFilterReviewAPIKey = "fixture-second\nfixture-third"
+	latest.PromptFilterReviewBaseURL = "https://review.invalid/v1"
+	latest.PromptFilterReviewModel = "fixture-model"
+	latest.PromptFilterReviewTimeoutSeconds = 17
+	latest.PromptFilterReviewFailClosed = true
+	if err := db.UpdateSystemSettings(ctx, latest); err != nil {
 		t.Fatal(err)
 	}
-	if persisted.PromptFilterCustomPatterns != replacementJSON {
-		t.Fatalf("quarantined rule was not deleted from persistence: %s", persisted.PromptFilterCustomPatterns)
-	}
-	runtimeAfter := store.GetPromptFilterConfig().CustomPatterns
-	if len(runtimeAfter) != 1 || runtimeAfter[0].Name != "existing_safe_rule" {
-		t.Fatalf("runtime rules after delete = %#v", runtimeAfter)
-	}
-}
 
-func TestUpdateSettingsRejectsStaleCustomRuleSnapshot(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	settings.PromptFilterCustomPatterns = `[{"name":"first_rule","pattern":"first-marker","weight":60,"category":"custom"}]`
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
+	put := func(t *testing.T, patch map[string]any, status int) {
+		t.Helper()
+		body, err := json.Marshal(patch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		h.UpdateSettings(c)
+		if w.Code != status {
+			t.Fatalf("status=%d, want %d", w.Code, status)
+		}
+		if bytes.Contains(w.Body.Bytes(), []byte("fixture-")) {
+			t.Fatal("settings response exposed retired prompt data")
+		}
+		if status == http.StatusOK {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+				t.Fatal(err)
+			}
+			for name := range fields {
+				if strings.HasPrefix(name, "prompt_filter_") && name != "prompt_filter_enabled" && name != "prompt_filter_log_matches" && name != "prompt_filter_advanced_config" {
+					t.Errorf("retired field returned to settings client: %s", name)
+				}
+			}
+		}
 	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	concurrent := `[{"name":"second_rule","pattern":"second-marker","weight":60,"category":"custom"}]`
-	if err := db.ReplacePromptFilterCustomPatterns(context.Background(), concurrent); err != nil {
-		t.Fatalf("publish concurrent rules: %v", err)
+	checkStored := func(t *testing.T, enabled bool) {
+		t.Helper()
+		got, err := db.GetSystemSettings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.SiteName != latest.SiteName || got.GlobalRPM != latest.GlobalRPM || got.PromptFilterEnabled != enabled ||
+			got.PromptFilterLogMatches != latest.PromptFilterLogMatches || got.PromptFilterAdvancedConfig != latest.PromptFilterAdvancedConfig {
+			t.Fatal("unexpected change to independent settings or advanced document")
+		}
+		if got.PromptFilterCustomPatterns != latest.PromptFilterCustomPatterns || got.PromptFilterThreshold != latest.PromptFilterThreshold ||
+			got.PromptFilterSensitiveWords != latest.PromptFilterSensitiveWords || got.PromptFilterDisabledPatterns != latest.PromptFilterDisabledPatterns ||
+			got.PromptFilterReviewEnabled != latest.PromptFilterReviewEnabled || got.PromptFilterReviewAPIKey != latest.PromptFilterReviewAPIKey ||
+			got.PromptFilterReviewBaseURL != latest.PromptFilterReviewBaseURL || got.PromptFilterReviewModel != latest.PromptFilterReviewModel ||
+			got.PromptFilterReviewTimeoutSeconds != latest.PromptFilterReviewTimeoutSeconds || got.PromptFilterReviewFailClosed != latest.PromptFilterReviewFailClosed {
+			t.Fatal("retired prompt settings changed; rollback data must remain intact")
+		}
 	}
-	submitted := []promptfilter.PatternConfig{{Name: "third_rule", Pattern: `third-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status=%d, want 409 body=%s", recorder.Code, recorder.Body.String())
+	for name, patch := range map[string]map[string]any{
+		"custom rule":   {"prompt_filter_custom_patterns": `[{"name":"new","pattern":"fixture-four","weight":60}]`},
+		"snapshot only": {"prompt_filter_custom_patterns_expected": latest.PromptFilterCustomPatterns},
+		"delete with matching snapshot": {
+			"prompt_filter_custom_patterns": "[]", "prompt_filter_custom_patterns_expected": latest.PromptFilterCustomPatterns,
+		},
+		"stale mixed": {
+			"prompt_filter_custom_patterns": "[]", "prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
+			"prompt_filter_enabled": true, "site_name": "not applied", "global_rpm": 200,
+		},
+		"review key":     {"prompt_filter_review_api_key": "fixture-replacement"},
+		"review mixed":   {"prompt_filter_review_enabled": false, "prompt_filter_log_matches": false},
+		"legacy mode":    {"prompt_filter_mode": "warn"},
+		"threshold":      {"prompt_filter_threshold": 80},
+		"advanced mixed": {"prompt_filter_advanced_config": `{"template_block_enabled":true,"guard":{"mode":"enforce"}}`, "prompt_filter_enabled": true, "global_rpm": 200},
+		"sidecar mixed":  {"prompt_filter_advanced_config": `{"sidecar":{"base_url":"http://127.0.0.1:18081","enabled":true}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			put(t, patch, http.StatusBadRequest)
+			checkStored(t, false)
+			cfg := store.GetPromptFilterConfig()
+			if cfg.Enabled || cfg.LogMatches != settings.PromptFilterLogMatches || store.GetPromptFilterAdvancedConfig() != beforeRaw || limiter.GetRPM() != settings.GlobalRPM {
+				t.Fatal("rejected settings partially applied to runtime")
+			}
+		})
 	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.PromptFilterCustomPatterns != concurrent {
-		t.Fatalf("stale request overwrote concurrent rules: %s", persisted.PromptFilterCustomPatterns)
-	}
-	runtime := store.GetPromptFilterConfig().CustomPatterns
-	if len(runtime) != 1 || runtime[0].Name != "second_rule" {
-		t.Fatalf("conflict did not refresh authoritative runtime rules: %#v", runtime)
-	}
-}
-
-func TestUpdateSettingsRequiresCustomRuleSnapshot(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	submitted := []promptfilter.PatternConfig{{Name: "safe_rule", Pattern: `safe-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{"prompt_filter_custom_patterns": string(submittedJSON)})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status=%d, want 409 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.PromptFilterCustomPatterns != settings.PromptFilterCustomPatterns {
-		t.Fatalf("snapshot-less request changed rules: %s", persisted.PromptFilterCustomPatterns)
-	}
-}
-
-func TestUpdateSettingsRejectsMixedCustomRuleAndSettingsRequest(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	submitted := []promptfilter.PatternConfig{{Name: "safe_rule", Pattern: `safe-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]any{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
-		"prompt_filter_enabled":                  !settings.PromptFilterEnabled,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status=%d, want 400 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.PromptFilterCustomPatterns != settings.PromptFilterCustomPatterns || persisted.PromptFilterEnabled != settings.PromptFilterEnabled {
-		t.Fatalf("mixed request changed settings: %#v", persisted)
-	}
-	if store.GetPromptFilterConfig().Enabled != settings.PromptFilterEnabled {
-		t.Fatal("mixed request changed runtime Prompt configuration")
-	}
-}
-
-func TestUpdateSettingsAcceptsSemanticallyEqualFormattedRuleSnapshot(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	settings.PromptFilterCustomPatterns = `[
-		{"name":"existing_rule","pattern":"existing-marker","weight":60,"category":"custom"}
-	]`
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	expected := promptfilter.MarshalCustomPatterns(store.GetPromptFilterConfig().CustomPatterns)
-	submitted := []promptfilter.PatternConfig{{Name: "replacement_rule", Pattern: `replacement-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": expected,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.PromptFilterCustomPatterns != promptfilter.MarshalCustomPatterns(submitted) {
-		t.Fatalf("formatted equivalent snapshot was not accepted: %s", persisted.PromptFilterCustomPatterns)
-	}
-}
-
-func TestUpdateSettingsCustomRuleSaveDoesNotOverwriteUnrelatedConcurrentSettings(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	settings.SiteName = "before concurrent update"
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	concurrent, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	concurrent.SiteName = "preserve concurrent update"
-	concurrent.GlobalRPM = settings.GlobalRPM + 77
-	if err := db.UpdateSystemSettings(context.Background(), concurrent); err != nil {
-		t.Fatalf("save concurrent unrelated settings: %v", err)
-	}
-	submitted := []promptfilter.PatternConfig{{Name: "new_rule", Pattern: `new-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": settings.PromptFilterCustomPatterns,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status=%d, want 200 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.SiteName != concurrent.SiteName || persisted.GlobalRPM != concurrent.GlobalRPM {
-		t.Fatalf("rule-only save overwrote unrelated settings: site=%q rpm=%d", persisted.SiteName, persisted.GlobalRPM)
-	}
-	if persisted.PromptFilterCustomPatterns != promptfilter.MarshalCustomPatterns(submitted) {
-		t.Fatalf("rule-only save did not update rules: %s", persisted.PromptFilterCustomPatterns)
-	}
-}
-
-func TestUpdateSettingsCustomRuleSnapshotPreservesUnknownFutureFields(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	db := newTestAdminDB(t)
-	tc := cache.NewMemory(4)
-	t.Cleanup(func() { _ = tc.Close() })
-	settings := defaultBootstrapSettings()
-	settings.PromptFilterCustomPatterns = `[{"name":"future_rule","pattern":"future-marker","weight":60,"category":"custom","future_mode":"v2"}]`
-	if err := db.UpdateSystemSettings(context.Background(), settings); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-	store := auth.NewStore(db, tc, settings)
-	t.Cleanup(store.Stop)
-	handler := NewHandler(store, db, tc, proxy.NewRateLimiter(settings.GlobalRPM), "admin-secret")
-
-	expectedWithoutFutureField := promptfilter.MarshalCustomPatterns(store.GetPromptFilterConfig().CustomPatterns)
-	submitted := []promptfilter.PatternConfig{{Name: "replacement_rule", Pattern: `replacement-marker`, Weight: 60, Category: "custom"}}
-	submittedJSON, _ := json.Marshal(submitted)
-	body, _ := json.Marshal(map[string]string{
-		"prompt_filter_custom_patterns":          string(submittedJSON),
-		"prompt_filter_custom_patterns_expected": expectedWithoutFutureField,
-	})
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPut, "/api/admin/settings", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	handler.UpdateSettings(ctx)
-
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("status=%d, want 409 body=%s", recorder.Code, recorder.Body.String())
-	}
-	persisted, err := db.GetSystemSettings(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if persisted.PromptFilterCustomPatterns != settings.PromptFilterCustomPatterns {
-		t.Fatalf("unknown future rule field was lost: %s", persisted.PromptFilterCustomPatterns)
+	// Bring the independent runtime limiter in sync before a legitimate save.
+	limiter.UpdateRPM(latest.GlobalRPM)
+	put(t, map[string]any{"prompt_filter_enabled": true}, http.StatusOK)
+	checkStored(t, true)
+	if !store.GetPromptFilterConfig().Enabled {
+		t.Fatal("explicit master switch change did not reach runtime")
 	}
 }

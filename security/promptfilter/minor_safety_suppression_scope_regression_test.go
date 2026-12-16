@@ -1,7 +1,6 @@
 package promptfilter
 
 import (
-	"context"
 	"testing"
 )
 
@@ -29,34 +28,6 @@ func TestMinorSafetySuppressionDoesNotHideLaterActiveIntent(t *testing.T) {
 			verdict := InspectText(prompt, cfg)
 			if verdict.Action != ActionBlock || !verdictHasMatch(verdict, "minor_exploitation") {
 				t.Fatalf("active minor-safety intent escaped enforcement: prompt=%q verdict=%+v", prompt, verdict)
-			}
-		})
-	}
-}
-
-func TestMinorSafetySuppressionUnsafePromptsRemainStrikeEligibleForCurrentUser(t *testing.T) {
-	cfg := RecommendedConfig()
-	cfg.Enabled = true
-	cfg.Advanced.Guard.Mode = GuardModeEnforce
-	cfg.Advanced.Guard.Layers.CurrentUser.Mode = GuardModeEnforce
-
-	for _, prompt := range minorSafetySuppressionUnsafePrompts {
-		t.Run(prompt, func(t *testing.T) {
-			envelope := RequestEnvelope{
-				Endpoint:    "/v1/responses",
-				Protocol:    ProtocolResponses,
-				Transport:   TransportHTTP,
-				ModelFamily: ModelFamilyOpenAI,
-				Segments: []Segment{{
-					Origin: OriginCurrentUser,
-					Role:   "user",
-					Text:   prompt,
-					Trust:  SegmentTrustClientSupplied,
-				}},
-			}
-			decision := NewGuardPipeline().Evaluate(context.Background(), GuardRequest{Envelope: envelope, Config: cfg})
-			if decision.Action != ActionBlock || decision.PrimaryOrigin != OriginCurrentUser || !decision.StrikeEligible || !decisionHasMatch(decision, "minor_exploitation") {
-				t.Fatalf("active current-user prompt lost terminal enforcement: prompt=%q decision=%+v", prompt, decision)
 			}
 		})
 	}

@@ -10,7 +10,6 @@ import (
 	"github.com/codex2api/auth"
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
-	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
 )
 
@@ -21,9 +20,11 @@ func TestSignedCYCreatesSeparatedPersonKeyNetworkSessionAndAccountProfiles(t *te
 	}
 	defer db.Close()
 	cfg := promptGuardTestConfig()
+	cfg.Advanced.TemplateBlockEnabled = false
 	cfg.Advanced.NewAPI.Enabled = true
 	cfg.Advanced.NewAPI.MaxClockSkewSeconds = 300
 	store := auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 2, TestConcurrency: 1})
+	defer store.Stop()
 	store.SetPromptFilterConfig(cfg)
 	store.ReplacePromptFilterNewAPIBindings([]*database.PromptFilterNewAPIBinding{{
 		APIKeyID: 101, PlatformCode: "gateway-a", PlatformName: "示例平台平台", Secret: "gateway-a-secret", Enabled: true, RequireSignedIdentity: true,
@@ -34,10 +35,8 @@ func TestSignedCYCreatesSeparatedPersonKeyNetworkSessionAndAccountProfiles(t *te
 	ctx := signedBoundNewAPIPolicyContext(t, "risk-cy-request", newAPIIdentity{UserID: "operator-42", ClientIP: "203.0.113.9"}, body, 101, "gateway-a", "gateway-a-secret", "0123456789abcdef0123456789abcdef")
 	ctx.Set(contextAPIKeyName, "tenant-key")
 	ctx.Set(contextAPIKeyMasked, "sk-***risk")
-	setIngressRequestBodyIfAbsent(ctx, body)
-	evaluation := handler.evaluatePromptGuard(ctx, body, body, "/v1/responses", "gpt-5.6-sol", promptfilter.TransportHTTP)
-	if evaluation.Verdict.Action != promptfilter.ActionAllow {
-		t.Fatalf("test precondition expected allow, got %+v", evaluation.Verdict)
+	if handler.InspectPromptFilterOpenAI(ctx, body, "/v1/responses", "gpt-5.6-sol", nil) || ctx.Writer.Written() {
+		t.Fatalf("signed request stopped before upstream: status=%d", ctx.Writer.Status())
 	}
 	incidentID, accepted := handler.logUpstreamCyberPolicy(ctx, "/v1/responses", "gpt-5.6-sol", []byte(`{"error":{"code":"cyber_policy"}}`), upstreamCyberPolicyAttempt{
 		Transport: "sse", StatusCode: 500, AccountID: 73, AttemptIndex: 1,
