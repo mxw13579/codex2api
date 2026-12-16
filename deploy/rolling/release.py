@@ -8,6 +8,8 @@ keep the state directory private and outside the source checkout.
 import argparse
 import copy
 import csv
+import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -23,10 +25,63 @@ from contextlib import contextmanager
 
 SLOTS = ("blue", "green")
 BACKEND = "app"
+MAX_ADMIN_REPLY = 2 * 1024 * 1024
 
 
 class ReleaseError(Exception):
     pass
+
+
+def json_object(raw):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ReleaseError("Invalid Guard JSON response.") from None
+    if not isinstance(value, dict):
+        raise ReleaseError("Expected a Guard JSON object.")
+    return value
+
+
+def validate_local_guard(settings, status, execution):
+    """Check the single-gateway profile. Never print settings, rules or replies."""
+    def count_is(obj, field, expected):
+        return type(obj.get(field)) is int and obj[field] == expected
+
+    raw = settings.get("prompt_filter_advanced_config")
+    if settings.get("prompt_filter_enabled") is not True or not isinstance(raw, str):
+        raise ReleaseError("Guard master switch disabled or configuration unavailable.")
+    advanced = json_object(raw)
+    stats = status.get("sidecar")
+    if (advanced.get("template_block_enabled") is not True or status.get("source") != "local"
+            or status.get("enabled") is not True or status.get("healthy") is not True
+            or not isinstance(stats, dict) or not count_is(stats, "template_groups", 38)
+            or not count_is(stats, "template_fingerprints", 55)):
+        raise ReleaseError("Local template blocking requires an enabled, ready library of 38 groups and 55 fingerprints.")
+    if (execution.get("enabled") is not False or execution.get("active") is not False
+            or execution.get("rules") != "off" or execution.get("l1a") is not False
+            or not count_is(execution, "revision", 0) or not count_is(execution, "degraded", 0)):
+        raise ReleaseError("External Guard controls must be disabled, inactive and undegraded.")
+
+    def words(items):
+        return isinstance(items, list) and all(isinstance(s, str) and s.strip() for s in items)
+
+    ac = advanced.get("keyword_preblock")
+    if not isinstance(ac, dict) or ac.get("mode") != "block":
+        raise ReleaseError("AC keyword blocking is not enabled.")
+    phrases, groups = ac.get("phrases"), ac.get("groups")
+    if not words(phrases) or not isinstance(groups, list) or not (phrases or groups):
+        raise ReleaseError("AC keyword rules are empty or malformed.")
+    for group in groups:
+        if (not isinstance(group, dict) or not isinstance(group.get("id"), str) or not group["id"].strip()
+                or not words(group.get("all")) or not 2 <= len(set(group["all"])) <= 8):
+            raise ReleaseError("Invalid AC keyword group.")
+    return hashlib.sha256(json.dumps(ac, sort_keys=True).encode()).hexdigest()
 
 
 def atomic_write(path, content):
@@ -228,6 +283,7 @@ class Release:
         self.root = Path(root).resolve()
         self.path = self.root / "state.json"
         self.state = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else None
+        self.admin_key = None
 
     def persist(self):
         save_json(self.path, self.state)
@@ -287,15 +343,78 @@ class Release:
         data = json.loads(run(["docker", "image", "inspect", reference]))[0]
         return {"reference": reference, "image": data["Id"]}
 
-    def healthy(self, slot):
+    def healthy_container(self, slot):
         name = self.state["project"] + "-" + slot
         try:
             item = inspect_container(name)
         except ReleaseError:
-            return False
-        return (item.get("Image") == self.state["slots"][slot]["image"]
-                and item["State"].get("Running", False)
-                and item["State"].get("Health", {}).get("Status") == "healthy")
+            return None
+        if (item.get("Image") == self.state["slots"][slot]["image"]
+                and item["State"].get("Running") is True
+                and item["State"].get("Health", {}).get("Status") == "healthy"):
+            return item
+        return None
+
+    def healthy(self, slot):
+        return self.healthy_container(slot) is not None
+
+    def guard_key(self):
+        key = self.admin_key
+        if key is None:
+            key = self.state["base"]["environment"].get("ADMIN_SECRET", "")
+        key = key.strip()
+        if not key or len(key) > 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+            raise ReleaseError("Guard requires an admin key. Use --admin-key-stdin for a database-managed key.")
+        return key.encode("utf-8")
+
+    def guard_target(self, slot):
+        item = self.healthy_container(slot)
+        if not item:
+            raise ReleaseError("Guard candidate is no longer healthy or has the wrong image.")
+        try:
+            network = item["NetworkSettings"]["Networks"][self.state["project"] + "-ingress"]
+            ip = ipaddress.IPv4Address(network["IPAddress"])
+            started = item["State"]["StartedAt"]
+            if (not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+                    or not item["Id"] or not started):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise ReleaseError("Cannot identify the candidate on its private Docker ingress network.") from None
+        return {"slot": slot, "image": item["Image"], "id": item["Id"], "started": started, "ip": str(ip)}
+
+    def guard_get(self, target, path):
+        # Connect only to the inspected slot, never to the public listener.
+        # Recheck after connect before sending the key in case Docker reused an IP.
+        connection = http.client.HTTPConnection(target["ip"], self.state["app_port"], timeout=5)
+        try:
+            connection.connect()
+            if self.guard_target(target["slot"]) != target:
+                raise ReleaseError("Guard candidate changed during verification.")
+            connection.request("GET", "/api/admin/" + path, headers={
+                "X-Admin-Key": self.guard_key(), "Connection": "close",
+            })
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ReleaseError(f"Guard check {path} returned HTTP {response.status}.")
+            data = response.read(MAX_ADMIN_REPLY + 1)
+            if len(data) > MAX_ADMIN_REPLY or response.length:
+                raise ReleaseError("Oversized or incomplete Guard response.")
+            return json_object(data)
+        except (OSError, ValueError, http.client.HTTPException):
+            raise ReleaseError(f"Guard check {path} failed. Check candidate reachability and credentials.") from None
+        finally:
+            connection.close()
+
+    def verify_guard(self, slot):
+        target = self.guard_target(slot)
+        digest = validate_local_guard(
+            self.guard_get(target, "settings"),
+            self.guard_get(target, "prompt-filter/sidecar/status"),
+            self.guard_get(target, "prompt-filter/guard-v2/execution"),
+        )
+        if self.guard_target(slot) != target:
+            raise ReleaseError("Guard candidate changed during verification.")
+        return dict(target, ac_digest=digest)
 
     def wait_healthy(self, slot, timeout):
         deadline = time.monotonic() + timeout
@@ -343,7 +462,14 @@ class Release:
                 raise ReleaseError("Bootstrap already started. Resume its saved image first, then use deploy for another version.")
             pinned = self.resolve_image(image, pull)
             self.state["bootstrap_image"] = copy.deepcopy(pinned)
+        # The unchanged source may predate the local Guard APIs. A new
+        # bootstrap image must be checked before the first edge startup.
+        check_guard = pinned["image"] != self.state["previous_release"]["release"]["image"]
+        if check_guard:
+            self.guard_key()
         self.state["slots"]["blue"] = copy.deepcopy(pinned)
+        if check_guard:
+            self.state["slots"]["blue"]["local_guard"] = True
         self.state["bootstrap_edge_started"] = edge_started
         self.persist()
         self.render()
@@ -352,6 +478,8 @@ class Release:
         options = ("--no-recreate",) if edge_started else ()
         self.compose("up", "-d", "--no-deps", *options, "blue")
         self.wait_healthy("blue", timeout)
+        if check_guard:
+            self.verify_guard("blue")
         # Record entry into the edge phase before Compose: a failed command or
         # later removal of edge does not prove that it never served traffic.
         self.state["bootstrap_edge_started"] = True
@@ -370,23 +498,75 @@ class Release:
         if row["sessions"] or row["queued"] or not row["status"].startswith(("DRAIN", "MAINT")):
             raise ReleaseError(f"{slot} still has connections or accepts traffic; run drain first.")
 
-    def deploy(self, image, pull, timeout, drain_timeout, force_stop=True):
+    def start_candidate(self, image, pull, timeout):
         self.require_idle_transaction()
         if not self.state["bootstrapped"]:
             raise ReleaseError("Run bootstrap first.")
         target = self.inactive()
         self.safe_to_replace(target)
+        self.guard_key()
         self.state["slots"][target] = self.resolve_image(image, pull)
+        self.state["slots"][target]["local_guard"] = True
+        self.state.pop("staged", None)
         self.persist()
         self.render()
         self.compose("up", "-d", "--no-deps", target)
         self.wait_healthy(target, timeout)
+        return target
+
+    def stage(self, image, pull, timeout):
+        target = self.start_candidate(image, pull, timeout)
+        self.state["staged"] = self.verify_guard(target)
+        self.persist()
+        print(f"{target} passed local Guard checks and was staged without switching traffic. "
+              "Run promote after independent checks.")
+
+    def promote(self, timeout, drain_timeout):
+        self.require_idle_transaction()
+        target = self.inactive()
+        staged = self.state.get("staged")
+        if not self.state["bootstrapped"] or not staged or staged["slot"] != target:
+            raise ReleaseError("No verified candidate. Run stage first.")
+        self.safe_to_replace(target)
+        self.wait_healthy(target, timeout)
+        self.switch(target, timeout)
+        return self.drain(drain_timeout, force_stop=False)
+
+    def discard(self):
+        """Cancel a stage without promoting anything or invoking rollback."""
+        self.require_idle_transaction()
+        target = self.inactive()
+        if (self.state.get("staged") or {}).get("slot") != target:
+            raise ReleaseError("No staged candidate to discard.")
+        if self.stats()[self.state["active"]]["status"] != "UP":
+            raise ReleaseError("Active application is not UP. Retaining both slots.")
+        self.safe_to_replace(target)
+        self.compose("stop", "--timeout", "120", target)
+        self.state.pop("staged")
+        self.persist()
+        print(f"Stopped staged {target}. Active routing unchanged.")
+
+    def deploy(self, image, pull, timeout, drain_timeout, force_stop=True):
+        if self.state and self.state.get("staged"):
+            raise ReleaseError("A candidate is already staged. Use promote or repeat stage.")
+        target = self.start_candidate(image, pull, timeout)
         self.switch(target, timeout)
         return self.drain(drain_timeout, force_stop)
 
-    def switch(self, target, timeout):
+    def switch(self, target, timeout, *, rollback=False):
         previous = self.state["active"]
+        # The switch journal and on-disk HAProxy configuration must remain
+        # untouched until the candidate passes. Revalidate on forward recovery.
+        if not rollback or self.state["slots"][target].get("local_guard"):
+            verified = self.verify_guard(target)
+            staged = self.state.get("staged")
+            if not rollback and staged is not None and staged != verified:
+                raise ReleaseError("Candidate or AC rules changed since stage. Repeat stage and verification.")
+            print(f"{target} passed local Guard checks (38 groups, 55 fingerprints, AC block, external review off).")
         self.state["pending"] = {"target": target, "previous": previous}
+        if rollback:
+            self.state["pending"]["rollback"] = True
+            self.state.pop("staged", None)
         self.persist()
         # Persist the desired startup routing before changing live routing. A
         # crash is journaled; recover verifies health and completes this switch.
@@ -404,6 +584,7 @@ class Release:
         self.state["previous_release"] = {"slot": previous, "release": copy.deepcopy(self.state["slots"][previous])}
         self.state["active"] = target
         self.state["pending"] = None
+        self.state.pop("staged", None)
         self.persist()
         print(f"New requests now use {target}; existing connections stay on {previous}.")
         self.apply_drain_modes(active=target, draining=previous)
@@ -423,12 +604,13 @@ class Release:
             self.set_server(target, "drain")
             self.state["active"] = previous
             self.state["pending"] = None
+            self.state.pop("staged", None)
             self.persist()
             print("Previous routing restored. Candidate connections are retained; run drain later.")
             self.apply_drain_modes(active=previous, draining=target)
         else:
             self.wait_healthy(target, timeout)
-            self.switch(target, timeout)
+            self.switch(target, timeout, rollback=pending.get("rollback") is True)
 
     def rollback(self, timeout, drain_timeout, force_stop=True):
         self.require_idle_transaction()
@@ -436,7 +618,11 @@ class Release:
             raise ReleaseError("Run bootstrap first.")
         target = self.inactive()
         previous = self.state.get("previous_release", {})
-        restore_image = previous.get("slot") == target and previous.get("release") != self.state["slots"][target]
+        if previous.get("slot") != target or not previous.get("release"):
+            raise ReleaseError("No saved previous release for the inactive slot.")
+        restore_image = previous["release"] != self.state["slots"][target]
+        if self.state.pop("staged", None) is not None:
+            self.persist()
         # A failed candidate may already have replaced the inactive slot. Keep
         # the last successful image separately, so rollback never activates an
         # unverified candidate just because it eventually becomes healthy.
@@ -450,13 +636,15 @@ class Release:
             self.render()
             self.compose("up", "-d", "--no-deps", target)
             self.wait_healthy(target, timeout)
-        self.switch(target, timeout)
+        self.switch(target, timeout, rollback=True)
         return self.drain(drain_timeout, force_stop)
 
     def drain(self, timeout, force_stop=True):
         self.require_idle_transaction()
         if not self.state["bootstrapped"]:
             raise ReleaseError("Run bootstrap first.")
+        if self.state.get("staged"):
+            raise ReleaseError("Inactive slot is staged, not draining.")
         old = self.inactive()
         deadline = time.monotonic() + timeout
         signalled = False
@@ -541,6 +729,7 @@ class Release:
     def status(self):
         self.require_initialized()
         result = {key: self.state.get(key) for key in ("project", "bind", "port", "active", "bootstrapped", "bootstrap_image", "pending", "slots", "previous_release")}
+        result["staged"] = (self.state.get("staged") or {}).get("slot")
         if self.state["bootstrapped"]:
             result["proxy"] = self.stats()
             # None: slot stopped/unreachable, or an older release without drain mode.
@@ -588,21 +777,32 @@ def parser():
     prepare.add_argument("--bind", default="127.0.0.1")
     prepare.add_argument("--port", type=int, default=18910)
     prepare.add_argument("--proxy-image", default="haproxy:3.2-alpine")
-    for action in ("bootstrap", "deploy"):
-        command = sub.add_parser(action)
+    for action, help_text in (("bootstrap", "Initialize the first listener"),
+                              ("stage", "Start and verify an inactive candidate without switching traffic"),
+                              ("deploy", "Verify and immediately switch traffic in one step")):
+        command = sub.add_parser(action, help=help_text)
         command.add_argument("image")
         command.add_argument("--pull", action="store_true", help="Pull image before pinning its local immutable ID")
         command.add_argument("--ready-timeout", type=int, default=180)
         if action == "deploy":
             add_drain_options(command)
-    for action in ("rollback", "recover"):
-        command = sub.add_parser(action)
+    for action, help_text in (("promote", "Recheck the staged candidate and switch, retaining busy old connections"),
+                              ("rollback", "Restore the last successful image"),
+                              ("recover", "Resume or abort an interrupted switch")):
+        command = sub.add_parser(action, help=help_text)
         command.add_argument("--ready-timeout", type=int, default=180)
         if action == "rollback":
             add_drain_options(command)
+        elif action == "promote":
+            command.add_argument("--drain-timeout", type=int, default=DRAIN_TIMEOUT,
+                                 help="Seconds to wait for old connections. Never force stop on promote.")
         else:
             command.add_argument("--abort", action="store_true", help="Restore previous routing instead of completing the switch")
+    for action in ("bootstrap", "stage", "promote", "deploy", "rollback", "recover"):
+        sub.choices[action].add_argument("--admin-key-stdin", action="store_true",
+                                         help="Read the admin key from stdin instead of the prepared ADMIN_SECRET.")
     sub.add_parser("status")
+    sub.add_parser("discard", help="Stop an idle staged candidate without switching traffic")
     drain = sub.add_parser("drain")
     add_drain_options(drain)
     return result
@@ -615,10 +815,20 @@ def main(argv=None):
             raise ReleaseError("Timeouts cannot be negative.")
     with locked(args.state_dir):
         release = Release(args.state_dir)
+        if getattr(args, "admin_key_stdin", False):
+            if sys.stdin.isatty():
+                raise ReleaseError("Redirect the admin key from a private file or secret manager.")
+            release.admin_key = sys.stdin.readline(4098).rstrip("\r\n")
         if args.action == "prepare":
             release.prepare(args.source, args.project, args.bind, args.port, args.proxy_image)
         elif args.action == "bootstrap":
             release.bootstrap(args.image, args.pull, args.ready_timeout)
+        elif args.action == "stage":
+            release.stage(args.image, args.pull, args.ready_timeout)
+        elif args.action == "promote":
+            return 0 if release.promote(args.ready_timeout, args.drain_timeout) else 2
+        elif args.action == "discard":
+            release.discard()
         elif args.action == "deploy":
             return 0 if release.deploy(args.image, args.pull, args.ready_timeout, args.drain_timeout, args.force_stop) else 2
         elif args.action == "rollback":

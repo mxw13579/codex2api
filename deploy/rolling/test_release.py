@@ -8,6 +8,7 @@ Safety regressions are ordinary failures, not expectedFailure/skip markers.
 import copy
 from contextlib import nullcontext
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -43,6 +44,7 @@ def source_inspect():
                 "DATABASE_DRIVER=postgres", "DATABASE_HOST=synthetic-postgres",
                 "CACHE_DRIVER=redis", "REDIS_ADDR=synthetic-redis:6379",
                 "CODEX_PORT=8187", "CODEX_BIND=::", "IMAGE_JOB_WORKERS=0",
+                "ADMIN_SECRET=fixture-admin",
                 "SYNTHETIC_LITERAL=one$two${THREE}$$four=value", "EMPTY=",
             ],
             "Volumes": {"/data": {}, "/app/logs": {}},
@@ -131,10 +133,20 @@ class IsolatedReleaseTest(unittest.TestCase):
         self.output = self.patch(release, "print", create=True)
         self.docker = self.patch(release, "run", side_effect=self.fake_docker)
         self.containers = {
-            slot: {"Running": True, "Health": {"Status": "healthy"}}
+            slot: {"Running": True, "Health": {"Status": "healthy"}, "StartedAt": "fixture-start"}
             for slot in release.SLOTS
         }
         self.running_images = {slot: SOURCE_IMAGE for slot in release.SLOTS}
+        self.ips = {"blue": "172.21.0.2", "green": "172.21.0.3"}
+        self.ac = {"mode": "block", "phrases": ["fixture-rule"], "groups": []}
+        self.advanced = {"template_block_enabled": True, "keyword_preblock": self.ac}
+        self.settings = {"prompt_filter_enabled": True}
+        self.local = {"source": "local", "healthy": True, "enabled": True,
+                      "sidecar": {"template_groups": 38, "template_fingerprints": 55}}
+        self.execution = {"enabled": False, "active": False, "rules": "off", "revision": 0,
+                          "l1a": False, "l1b": "third_party", "degraded": 0}
+        self.http = self.patch(release.http.client, "HTTPConnection")
+        self.http.return_value.getresponse.side_effect = self.admin_reply
         self.edge = {"Status": "running", "Running": True}
         # Default: an older release whose /health lacks drain_mode_supported,
         # so no drain signal may ever be sent to it.
@@ -156,6 +168,17 @@ class IsolatedReleaseTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return result
 
+    def admin_reply(self):
+        method, path = self.http.return_value.request.call_args.args
+        self.assertEqual(method, "GET")
+        self.events.append(("admin", path))
+        reply = {
+            "/api/admin/settings": dict(self.settings, prompt_filter_advanced_config=json.dumps(self.advanced)),
+            "/api/admin/prompt-filter/sidecar/status": self.local,
+            "/api/admin/prompt-filter/guard-v2/execution": self.execution,
+        }[path]
+        return SimpleNamespace(status=200, length=0, read=io.BytesIO(json.dumps(reply).encode()).read)
+
     def fake_docker(self, arguments, timeout=60):
         if arguments[:4] == ["docker", "inspect", "--type", "container"]:
             name = arguments[4]
@@ -164,7 +187,9 @@ class IsolatedReleaseTest(unittest.TestCase):
                 return json.dumps([source_inspect()])
             for slot in release.SLOTS:
                 if name == PROJECT + "-" + slot:
-                    return json.dumps([{"State": self.containers[slot], "Image": self.running_images[slot]}])
+                    return json.dumps([{"State": self.containers[slot], "Image": self.running_images[slot],
+                                        "Id": slot + "-fixture", "NetworkSettings": {"Networks": {
+                                            PROJECT + "-ingress": {"IPAddress": self.ips[slot]}}}}])
         elif arguments == ["docker", "container", "ls", "--all", "--quiet", "--filter",
                            f"name=^/{PROJECT}-edge$"]:
             self.events.append(("edge_lookup", PROJECT + "-edge"))
@@ -593,7 +618,7 @@ class BootstrapRecoveryTests(IsolatedReleaseTest):
         self.assertTrue(self.disk_state()["bootstrapped"])
         self.assertTrue(self.disk_state()["bootstrap_edge_started"])
         self.assertEqual(self.disk_state()["bootstrap_image"], pinned)
-        self.assertEqual(self.disk_state()["slots"]["blue"], pinned)
+        self.assertEqual(self.disk_state()["slots"]["blue"], dict(pinned, local_guard=True))
         self.assertEqual(self.running_images["blue"], CANDIDATE_IMAGE)
         self.assertEqual(self.running_images["green"], SOURCE_IMAGE)
         self.assertEqual(self.compose_actions(), [
@@ -742,6 +767,175 @@ class BootstrapRecoveryTests(IsolatedReleaseTest):
             ("up", "-d", "--no-deps", "--no-recreate", "edge"),
         ])
         self.assertEqual(self.running_images["blue"], SOURCE_IMAGE)
+
+
+class GuardReleaseTests(IsolatedReleaseTest):
+    def test_new_bootstrap_fails_before_edge_start_but_source_image_remains_usable(self):
+        self.edge = None
+        self.app.state["bootstrapped"] = False
+        self.local["enabled"] = False
+        with self.assertRaises(release.ReleaseError):
+            self.app.bootstrap(CANDIDATE_REFERENCE, False, 0)
+        self.assertIsNone(self.edge)
+        self.assertFalse(self.disk_state()["bootstrap_edge_started"])
+        self.app.bootstrap("synthetic.invalid/app:initial", False, 0)
+        self.assertTrue(self.disk_state()["bootstrapped"])
+
+    def assert_unswitched(self):
+        state = self.disk_state()
+        self.assertEqual(state["active"], "blue")
+        self.assertIsNone(state["pending"])
+        self.assertEqual(state["previous_release"]["release"]["image"], SOURCE_IMAGE)
+        self.assertEqual(self.rows["blue"]["status"], "UP")
+        self.assertEqual(self.rows["green"]["status"], "MAINT")
+        self.assertEqual(self.stops(), [])
+        self.assertEqual(self.signals, [])
+        self.assertFalse(any(k == "proxy" and v.startswith("set server") for k, v in self.events))
+        self.assertEqual((self.root / "proxy/haproxy.cfg").read_text(), release.haproxy_config(state, "blue"))
+
+    def test_stage_then_promote_rechecks_the_same_candidate_and_never_forces_old_connections(self):
+        self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
+        self.assert_unswitched()
+        self.assertEqual(self.disk_state()["staged"]["image"], CANDIDATE_IMAGE)
+        self.assertNotIn("fixture-rule", self.app.path.read_text())
+        with self.assertRaises(release.ReleaseError):
+            self.app.deploy(CANDIDATE_REFERENCE, False, 0, 0)
+        with self.assertRaises(release.ReleaseError):
+            self.app.drain(0)
+        self.rows["blue"]["sessions"] = 1
+        restarted = release.Release(self.root)
+        with mock.patch.object(restarted, "socket_command", side_effect=self.fake_control):
+            self.assertFalse(restarted.promote(0, 0))
+        self.assertEqual(self.disk_state()["active"], "green")
+        self.assertNotIn("staged", self.disk_state())
+        self.assertTrue(self.containers["blue"]["Running"])
+        self.assertEqual(self.compose_actions(), [("up", "-d", "--no-deps", "green")])
+        self.assertEqual(self.http.call_args_list, [mock.call(self.ips["green"], 8187, timeout=5)] * 6)
+        ready = self.events.index(("proxy", "set server app/green state ready"))
+        self.assertEqual([v for k, v in self.events[:ready] if k == "admin"], [
+            "/api/admin/settings", "/api/admin/prompt-filter/sidecar/status",
+            "/api/admin/prompt-filter/guard-v2/execution",
+        ] * 2)
+
+    def test_stage_symmetry_and_cli_promotion(self):
+        self.app.state["active"] = "green"
+        self.rows = {"blue": counters("DRAIN"), "green": counters("UP")}
+        self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
+        self.assertEqual(self.cli("promote", "--drain-timeout", "0"), 0)
+        self.assertEqual(self.http.call_args_list, [mock.call(self.ips["blue"], 8187, timeout=5)] * 6)
+        self.assertEqual(self.disk_state()["active"], "blue")
+        self.assertEqual(self.stops(), [("stop", "--timeout", "120", "green")])
+
+    def test_unsafe_profiles_block_one_step_deploy_before_any_routing_change(self):
+        cases = [
+            (self.settings, "prompt_filter_enabled", False), (self.advanced, "template_block_enabled", False),
+            (self.local, "enabled", False), (self.local, "source", "remote"), (self.local, "healthy", 1),
+            (self.local["sidecar"], "template_groups", 37), (self.local["sidecar"], "template_fingerprints", 54),
+            (self.ac, "mode", "shadow"), (self.ac, "phrases", []), (self.ac, "phrases", [" "]),
+            (self.ac, "groups", [{"id": "group", "all": ["a"]}]),
+            (self.execution, "enabled", True), (self.execution, "active", True),
+            (self.execution, "degraded", 1), (self.execution, "revision", False),
+            (self.execution, "rules", "observe"), (self.execution, "l1a", True),
+        ]
+        for target, key, bad in cases:
+            with self.subTest(key=key), mock.patch.dict(target, {key: bad}):
+                with self.assertRaises(release.ReleaseError):
+                    self.app.deploy(CANDIDATE_REFERENCE, False, 0, 0)
+                self.assert_unswitched()
+
+    def test_only_groups_is_valid_but_changes_or_restarts_require_new_stage(self):
+        self.ac.update(phrases=[], groups=[{"id": "group", "all": ["abc", "xyz"]}])
+        self.app.stage(CANDIDATE_REFERENCE, False, 0)
+        for target, key, value in ((self.ac, "phrases", ["changed"]), (self.execution, "active", True),
+                                   (self.containers["green"], "StartedAt", "restarted")):
+            with self.subTest(key=key), mock.patch.dict(target, {key: value}):
+                with self.assertRaises(release.ReleaseError):
+                    self.app.promote(0, 0)
+                self.assert_unswitched()
+
+    def test_failed_restage_cannot_promote_an_earlier_success(self):
+        self.app.stage(CANDIDATE_REFERENCE, False, 0)
+        self.local["enabled"] = False
+        with self.assertRaises(release.ReleaseError):
+            self.app.stage(CANDIDATE_REFERENCE, False, 0)
+        self.local["enabled"] = True
+        with self.assertRaises(release.ReleaseError):
+            self.app.promote(0, 0)
+        self.assert_unswitched()
+
+    def test_discard_only_stops_idle_staged_slot_and_never_switches(self):
+        self.cli("stage", CANDIDATE_REFERENCE)
+        for slot, bad in (("blue", counters("DOWN")), ("green", counters("DRAIN", sessions=1)),
+                          ("green", counters("MAINT", queued=1)), ("green", counters("UP"))):
+            with self.subTest(slot=slot), mock.patch.dict(self.rows, {slot: bad}):
+                with self.assertRaises(release.ReleaseError):
+                    self.cli("discard")
+                self.assertEqual(self.stops(), [])
+        self.assertEqual(self.cli("discard"), 0)
+        self.assertEqual(self.stops(), [("stop", "--timeout", "120", "green")])
+        self.assertEqual(self.disk_state()["active"], "blue")
+        self.assertIsNone(self.disk_state().get("staged"))
+        with self.assertRaises(release.ReleaseError):
+            self.cli("promote")
+
+    def test_recover_checks_guard_and_abort_preserves_legacy_escape_path(self):
+        pending = {"target": "green", "previous": "blue"}
+        self.app.state["pending"] = pending
+        self.app.persist()
+        self.local["enabled"] = False
+        with self.assertRaises(release.ReleaseError):
+            self.app.recover(0)
+        self.assertEqual(self.disk_state()["pending"], pending)
+        self.control.assert_not_called()
+        self.app.recover(0, abort=True)
+        self.assertEqual(self.disk_state()["active"], "blue")
+
+    def test_rollback_to_legacy_works_but_return_to_guarded_image_rechecks(self):
+        self.app.deploy(CANDIDATE_REFERENCE, False, 0, 0)
+        self.local["enabled"] = False
+        self.http.reset_mock()
+        self.app.rollback(0, 0)
+        self.http.assert_not_called()
+        with self.assertRaises(release.ReleaseError):
+            self.app.rollback(0, 0)
+        self.assertEqual(self.disk_state()["active"], "blue")
+
+    def test_no_key_no_start_and_stdin_key_never_persisted_or_logged(self):
+        del self.app.state["base"]["environment"]["ADMIN_SECRET"]
+        with self.assertRaises(release.ReleaseError):
+            self.cli("stage", CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [])
+        with mock.patch.object(release.sys, "stdin", io.StringIO("synthetic-stdin-key\n")):
+            self.cli("stage", CANDIDATE_REFERENCE, "--admin-key-stdin")
+        self.assertEqual(self.http.return_value.request.call_args.kwargs["headers"]["X-Admin-Key"],
+                         b"synthetic-stdin-key")
+        for text in (self.app.path.read_text(), (self.root / "compose.json").read_text(),
+                     str(self.output.mock_calls), str(self.docker.mock_calls)):
+            self.assertNotIn("synthetic-stdin-key", text)
+
+    def test_malformed_responses_network_failures_and_redirects_never_switch(self):
+        responses = [TimeoutError("private-details"), release.http.client.BadStatusLine("private-details")]
+        for status, body in ((302, b"private-details"), (403, b"private-details"), (200, b"not-json"),
+                             (200, b'{"enabled":true,"enabled":false}'), (200, b"null"),
+                             (200, b"x" * (release.MAX_ADMIN_REPLY + 1))):
+            responses.append(SimpleNamespace(status=status, length=0, read=io.BytesIO(body).read))
+        for response in responses:
+            with self.subTest(response=type(response)):
+                self.http.reset_mock()
+                self.http.return_value.getresponse.side_effect = [response]
+                with self.assertRaises(release.ReleaseError) as raised:
+                    self.cli("deploy", CANDIDATE_REFERENCE)
+                self.assertNotIn("private-details", str(raised.exception))
+                self.http.return_value.request.assert_called_once()
+                self.http.return_value.close.assert_called_once()
+                self.assert_unswitched()
+
+    def test_docker_ip_change_at_connect_prevents_sending_credentials(self):
+        self.http.return_value.connect.side_effect = lambda: self.ips.update(green="172.21.0.4")
+        with self.assertRaises(release.ReleaseError):
+            self.app.stage(CANDIDATE_REFERENCE, False, 0)
+        self.http.return_value.request.assert_not_called()
+        self.assert_unswitched()
 
 
 class DeploymentTests(IsolatedReleaseTest):

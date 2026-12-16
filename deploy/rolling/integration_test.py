@@ -115,6 +115,7 @@ def main():
                 (context / "fixture-name").write_text(slot, encoding="utf-8")
                 docker("build", "--pull=false", "-q", "-t", image, str(context))
             docker("run", "-d", "--name", source, "--network", network,
+                   "-e", "ADMIN_SECRET=synthetic-rollout",
                    "-e", "SYNTHETIC_LITERAL=one$two${THREE}$$four", images[0])
             source_info = json.loads(docker("inspect", source))[0]
             source_volumes = [m["Name"] for m in source_info["Mounts"] if m["Type"] == "volume"]
@@ -141,7 +142,19 @@ def main():
                 connections.append(response)
                 assert response.status == 200
                 sse_next(response, "blue")
-                assert app.deploy(images[1], False, 45, 0, force_stop=False) is False, "Must retain busy old version"
+                app.stage(images[1], False, 45)
+                assert http_get(port) == "blue"
+                app.admin_key = "synthetic-wrong-key"
+                try:
+                    app.promote(45, 0)
+                    raise AssertionError("Guard allowed an unauthenticated promotion")
+                except release.ReleaseError as error:
+                    assert "HTTP 401" in str(error)
+                finally:
+                    app.admin_key = None
+                assert http_get(port) == "blue" and app.state["pending"] is None
+                assert app.promote(45, 0) is False, "Must retain busy old version"
+                results.append("stage-and-failed-guard-retain-active-route")
                 assert app.state["active"] == "green"
                 # The fixture's /health has no drain_mode_supported (like releases
                 # before drain mode): no SIGUSR1 may be sent, or Go would exit.

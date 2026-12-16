@@ -1,8 +1,9 @@
 // Synthetic HTTP/SSE/WebSocket backend for the opt-in Docker release test.
-// It has no database, credentials or upstream calls.
+// It has no database, production credentials or upstream calls.
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -32,6 +33,26 @@ func main() {
 	mux.HandleFunc("/unhealthy", func(w http.ResponseWriter, r *http.Request) {
 		unhealthy.Store(true)
 		fmt.Fprint(w, "OK")
+	})
+	mux.HandleFunc("/api/admin/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("X-Admin-Key") != "synthetic-rollout" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/admin/settings":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"prompt_filter_enabled":         true,
+				"prompt_filter_advanced_config": `{"template_block_enabled":true,"keyword_preblock":{"mode":"block","phrases":["fixture"],"groups":[]}}`,
+			})
+		case "/api/admin/prompt-filter/sidecar/status":
+			fmt.Fprint(w, `{"source":"local","enabled":true,"healthy":true,"sidecar":{"template_groups":38,"template_fingerprints":55}}`)
+		case "/api/admin/prompt-filter/guard-v2/execution":
+			fmt.Fprint(w, `{"enabled":false,"active":false,"rules":"off","l1a":false,"l1b":"third_party","revision":0,"degraded":0}`)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, name)

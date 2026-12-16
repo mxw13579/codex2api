@@ -10,7 +10,7 @@
              └── green ─┴── 原 PostgreSQL / Redis
 ```
 
-**保证范围：**正常发版不重启入口；旧 HTTP/SSE 响应和已升级的 WS 连接继续由旧应用处理。脚本在旧后端停止接收新请求、新后端仍健康的前提下，等旧后端活动连接与排队数归零后停止旧应用；排空等待（默认 180 秒）超时后**默认强制停止**旧应用，此时仍未结束的连接会被断开。需要保留旧应用等待自然排空时加 `--no-force-stop`（超时退出码 `2`，旧应用继续运行）。应用自身或上游的超时仍然生效。
+**单网关本地审核版本建议使用 [stage 和 promote 两步发版](#日常发版与回滚)。** 正常发版保持入口运行，旧 HTTP/SSE 响应和已升级的 WS 连接继续由旧应用处理。`promote` 等旧槽连接与排队归零再停止旧应用，排空超时保留仍有连接的旧槽并返回 `2`。原有 `deploy`、`rollback` 和 `drain` 默认仍可能在超时后强制停止，需要保留长连接时加 `--no-force-stop`。
 
 **适用范围：**Linux Docker Engine、Docker Compose v2+、Python 3.9+，标准 codex2api 镜像中提供 BusyBox `wget`，PostgreSQL + Redis，主要服务同步 HTTP、SSE 和 Responses WebSocket。Docker socket 权限等同宿主机管理权限。脚本使用本地 Unix socket 操作 HAProxy；建议以 `sudo python3` 运行。
 
@@ -64,14 +64,51 @@ curl --fail http://127.0.0.1:18910/health
 
 ## 日常发版与回滚
 
-使用新的、明确版本的镜像：
+### 单网关 Guard 上线
+
+**在启动任何新实例前**，备份数据库、配置和可回滚镜像，暂停异步生图等任务提交并确认队列和执行中任务已清空。两槽共享数据，默认模式下网关启动就可能将未完成的生图任务标记为中断。脚本不会暂停或检查这些任务。已有活动实例应继续提供服务。
+
+确认脚本与目标镜像版本匹配。使用本机 Linux Docker Engine，发布进程需能直连候选容器在 `<project>-ingress` 私网内的应用端口。管理检查只向该容器发 GET，不经过公网入口、环境代理或重定向。默认使用 `prepare` 快照中的 `ADMIN_SECRET`。如果密钥由数据库管理，可为每条需要验收的命令加 `--admin-key-stdin`，从权限受限的文件或密钥管理器重定向一行密钥。不要将密钥写入参数或日志。
+
+先启动非活动槽。以下示例假定已完成 `bootstrap`，仅在获准操作的环境执行。
+
+```bash
+R=/opt/codex2api/deploy/rolling/release.py
+sudo python3 "$R" status
+sudo python3 "$R" stage muze/codex2api:YOUR_NEXT_VERSION --pull
+sudo python3 "$R" status
+```
+
+`stage` 固定镜像 ID、启动候选并等到健康，然后核对三个管理接口。验收成功后，`status` 的 `staged` 显示候选槽，`active` 保持原槽。验收失败时不写切流日志、不改变活动路由、不停止旧应用，候选容器可能已运行。修正问题后重新执行 `stage`。脚本不修改审核策略。
+
+| 只读接口（前缀 `/api/admin/`） | 通过条件 |
+|---|---|
+| `settings` | 审核总开关和模板开关均开启，AC 模式为 `block`，短语或组合至少有一项 |
+| `prompt-filter/sidecar/status` | `source=local`，`enabled=true`，`healthy=true`，38 组、55 个指纹 |
+| `prompt-filter/guard-v2/execution` | 外审控制和激活均关闭，规则关闭，L1-A 关闭，版本号和降级计数均为零 |
+
+**停在这里完成独立验收。** 以上检查读取当前模板状态和已保存的 AC 配置，无法证明正式词表已获批准、目标 Key 范围正确或真实请求命中。按[候选版说明](../../docs/GUARD_V2_RELEASE.md)核对制品、重启后配置、合成命中及正常请求、HTTP、WS 后续轮次、图片入口和旧版回滚依赖。不要把测试词、测试指纹或临时配置写入生产。验收期间冻结策略变更。
+
+获准切流后单独执行以下命令。
+
+```bash
+sudo python3 "$R" promote
+```
+
+`promote` 复查容器健康、镜像、容器 ID、启动时间、私网 IP、以上三项检查及 AC 配置摘要。容器重建、重启或词表变化后必须重新 `stage` 并复验。复查通过才进行 HAProxy 切换，排空超时返回 `2` 时新请求已切换，后续用 `drain --no-force-stop` 等待旧连接。切换途中故障按下文的 `recover` 流程处理。
+
+若决定暂不上线，`discard` 仅在活动槽为 UP、已验收的候选槽不接流量且连接和排队均为零时停止候选。已切流后如需恢复上一个成功版本，使用 `rollback --no-force-stop`。回滚到经本脚本标记为本地 Guard 的版本也会检查审核状态。原有旧镜像可能依赖独立模板服务，须另行确认其依赖和策略。首次 `bootstrap` 使用不同于源容器的镜像时也会在启动入口前检查本地 Guard。
+
+### 一步发版
+
+原 `deploy` 在健康检查后同样会核验本地 Guard，通过即自动切流，没有独立验收窗口。存在已验收的 `staged` 槽时拒绝一步发版。
 
 ```bash
 sudo python3 /opt/codex2api/deploy/rolling/release.py deploy \
   muze/codex2api:YOUR_NEXT_VERSION --pull
 ```
 
-步骤是：确认备用槽没有旧连接 → 准备新版镜像 → 只启动备用应用 → 等应用健康和代理健康检查通过 → 切换新请求 → 让旧应用进入排空模式 → 等旧连接排空（超时则强制停止）→ 只停止旧应用。默认启动等待 `180` 秒、排空等待 `180` 秒，可用 `--ready-timeout` / `--drain-timeout` 调整。
+默认启动等待 `180` 秒、排空等待 `180` 秒，可用 `--ready-timeout` / `--drain-timeout` 调整。
 
 HTTP keep-alive 的后续请求可去新版；正在传输的响应留在旧版。已升级的 WS 作为一条长连接保留在旧版，包括该连接上的后续 turn。长时间不关闭的 WS 不再让旧版无限期保留：排空等待到期后默认强制停止。
 
@@ -127,7 +164,7 @@ sudo python3 /opt/codex2api/deploy/rolling/release.py recover --abort
 
 两种恢复都保留已有连接；之后运行 `drain`。不要手动删除操作日志或独立操作 HAProxy 的后端状态。运行中的发版命令持有宿主机文件锁，避免并行发版；进程退出后锁自动释放。
 
-退出码：`0` 完成（包括排空超时后强制停止旧应用）；`2` 仅在 `--no-force-stop` 时出现，表示已切流但旧连接尚未排空，旧应用保留；`1` 检查或操作失败；`130` 被中断。自动化流水线应把 `2` 识别为“等待排空”，不要据此执行 `down` 或强制删容器。
+退出码 `0` 表示该命令完成，`stage` 完成时尚未切流。`promote` 或带 `--no-force-stop` 的命令返回 `2` 表示已切流但旧连接尚未排空，旧应用保留。`1` 表示检查或操作失败，`130` 表示被中断。自动化流水线应把 `2` 识别为“等待排空”，不要据此执行 `down` 或强制删容器。
 
 ## 部署边界
 
