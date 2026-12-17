@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -787,14 +788,16 @@ func TestUpsertOAuthIdentityAccountClearsBanOnReimport(t *testing.T) {
 	if acc == nil {
 		t.Fatalf("runtime account %d not found", id)
 	}
-	// 模拟上游 401 封禁
+	// A timeout from another in-flight request must survive the grant replacement.
+	store.ReportRequestFailure(acc, "server", time.Second)
+	store.MarkCooldown(acc, time.Hour, "rate_limited")
+	atomic.StoreInt32(&acc.Disabled, 1)
 	store.MarkCooldownWithError(acc, time.Hour, "unauthorized", "401 unauthorized")
-	acc.Mu().RLock()
-	bannedTier := acc.HealthTier
-	acc.Mu().RUnlock()
-	if bannedTier != auth.HealthTierBanned {
-		t.Fatalf("precondition: HealthTier = %q, want banned", bannedTier)
+	if acc.GetSchedulerDebugSnapshot(2).HealthTier != string(auth.HealthTierBanned) {
+		t.Fatal("expected a 401 ban before reimport")
 	}
+	store.ReportRequestFailure(acc, "timeout", time.Second)
+	before := acc.GetSchedulerDebugSnapshot(2)
 
 	// 重新导入同一身份的有效凭证（新的 access token）
 	seed := tokenCredentialSeed{
@@ -826,16 +829,19 @@ func TestUpsertOAuthIdentityAccountClearsBanOnReimport(t *testing.T) {
 		t.Fatalf("DB cooldown_reason = %q, want cleared", row.CooldownReason)
 	}
 
-	// 运行时账号应脱离 banned
-	acc = store.FindByID(id)
-	if acc == nil {
-		t.Fatalf("runtime account %d missing after reimport", id)
+	if store.FindByID(id) != acc {
+		t.Fatal("reimport replaced the runtime account")
+	}
+	after := acc.GetSchedulerDebugSnapshot(2)
+	if !acc.IsAvailable() || !after.LastUnauthorizedAt.IsZero() || after.HealthTier == string(auth.HealthTierBanned) {
+		t.Fatal("old authorization failure survived reimport")
 	}
 	acc.Mu().RLock()
-	tier := acc.HealthTier
+	lastFailure := acc.LastFailureAt
 	acc.Mu().RUnlock()
-	if tier == auth.HealthTierBanned {
-		t.Fatalf("runtime HealthTier = %q, want not banned after reimport", tier)
+	if !lastFailure.Equal(before.LastTimeoutAt) || !after.LastTimeoutAt.Equal(before.LastTimeoutAt) || !after.LastServerErrorAt.Equal(before.LastServerErrorAt) ||
+		!after.LastRateLimitedAt.Equal(before.LastRateLimitedAt) || after.HealthTier == string(auth.HealthTierHealthy) {
+		t.Fatal("credential replacement erased unrelated scheduling penalties")
 	}
 }
 

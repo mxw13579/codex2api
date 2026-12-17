@@ -100,8 +100,8 @@ func TestMergeRefreshedDuplicateClearsStaleUnauthorizedState(t *testing.T) {
 	survivor.Mu().RLock()
 	tier := survivor.HealthTier
 	survivor.Mu().RUnlock()
-	if tier == auth.HealthTierBanned {
-		t.Fatalf("survivor HealthTier = %q, want not banned", tier)
+	if tier != auth.HealthTierHealthy {
+		t.Fatalf("survivor HealthTier = %q, want healthy after credential replacement", tier)
 	}
 	if store.FindByID(newID) != nil {
 		t.Fatal("merged duplicate should have left the runtime store")
@@ -303,6 +303,9 @@ func TestImportAccountsCommonRevivesUnauthorizedOAuthIdentityDuplicate(t *testin
 	acc.Mu().RUnlock()
 	if tier == auth.HealthTierBanned {
 		t.Fatalf("HealthTier = %q, want not banned", tier)
+	}
+	if acc.GetSchedulerDebugSnapshot(2).Breakdown.UnauthorizedPenalty <= 0 {
+		t.Fatal("reimporting the same credentials erased the 401 penalty")
 	}
 }
 

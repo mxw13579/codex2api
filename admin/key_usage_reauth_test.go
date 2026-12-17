@@ -209,10 +209,11 @@ func TestScopedReauthPaths(t *testing.T) {
 		t.Fatal("lost cached rate limit", err)
 	}
 	during = nil
-	must(db.SetCooldown(ctx, id, "unauthorized", deadline))
+	refreshToken = "replacement-grant"
+	account := h.store.FindByID(id)
+	h.store.MarkCooldownWithError(account, time.Hour, "unauthorized", "401 unauthorized")
 	setCached("unauthorized")
-	h.store.FindByID(id).SetCooldownUntil(deadline, "unauthorized")
-	atomic.StoreInt32(&h.store.FindByID(id).Disabled, 1)
+	atomic.StoreInt32(&account.Disabled, 1)
 	call("POST", complete, key, begin(), 200)
 	row, err = db.GetAccountByID(ctx, id)
 	must(err)
@@ -221,6 +222,9 @@ func TestScopedReauthPaths(t *testing.T) {
 	}
 	if _, ok, err := h.cache.GetRuntime(ctx, "account-cooldown", cacheKey); err != nil || ok {
 		t.Fatal("cached unauthorized cooldown remains", err)
+	}
+	if !account.GetSchedulerDebugSnapshot(2).LastUnauthorizedAt.IsZero() {
+		t.Fatal("scoped reauthorization retained the previous grant's 401 penalty")
 	}
 
 	// Even a purely local throttle must survive a credential reload.

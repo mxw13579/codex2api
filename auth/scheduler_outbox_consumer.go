@@ -345,10 +345,19 @@ func (s *Store) applySchedulerOutboxEvent(ctx context.Context, event database.Sc
 	}
 }
 
-// ReloadTokenAccount preserves leases and reservations during reimport. An
-// explicit reauthorization also clears the old local authorization failure
-// when the persisted account has already recovered, even for the same token.
+// ReloadTokenAccount preserves leases during reimport. A ready account may retry
+// the same grant, but only a replacement grant retires the old 401 penalty.
 func (s *Store) ReloadTokenAccount(ctx context.Context, id int64) error {
+	// Reload updates the same object. Snapshot the failed grant before it is overwritten.
+	previous := s.FindByID(id)
+	var access, refresh, session string
+	var unauthorizedAt time.Time
+	if previous != nil {
+		previous.mu.RLock()
+		access, refresh, session = previous.AccessToken, previous.RefreshToken, previous.SessionToken
+		unauthorizedAt = previous.LastUnauthorizedAt
+		previous.mu.RUnlock()
+	}
 	if err := s.reloadDispatchAccountByID(ctx, id); err != nil {
 		return err
 	}
@@ -357,20 +366,38 @@ func (s *Store) ReloadTokenAccount(ctx context.Context, id int64) error {
 		return fmt.Errorf("账号 %d 缺少可用凭据", id)
 	}
 	a.mu.Lock()
-	// In-place reload can restore the tier while the 401 dispatch fence is still set.
-	recovered := a.Status == StatusReady && (a.HealthTier == HealthTierBanned || atomic.LoadInt32(&a.Disabled) != 0)
+	// Never acknowledge a different account or a newer rejection during the reload.
+	if a != previous || a.Status != StatusReady || !a.LastUnauthorizedAt.Equal(unauthorizedAt) {
+		a.mu.Unlock()
+		return nil
+	}
+	// The snapshot can restore the tier while the immediate dispatch fence is still set.
+	recovered := a.HealthTier == HealthTierBanned || atomic.LoadInt32(&a.Disabled) != 0
+	replaced := !unauthorizedAt.IsZero() && (a.AccessToken != access || a.RefreshToken != refresh || a.SessionToken != session)
+	if !recovered && !replaced {
+		a.mu.Unlock()
+		return nil
+	}
 	if recovered {
 		atomic.StoreInt32(&a.Disabled, 0)
 		a.HealthTier = HealthTierWarm
 		a.PermanentRefreshFailures = 0
+	}
+	// A later timeout or server error belongs to the account, not the old grant.
+	if unauthorizedAt.IsZero() || a.LastFailureAt.Equal(unauthorizedAt) {
 		a.FailureStreak = 0
 		a.LastFailureKind = ""
-		a.recomputeSchedulerLocked(s.maxConcurrency.Load())
+		if replaced {
+			// The last failure itself also caps the tier at Warm until the next success.
+			a.LastFailureAt = time.Time{}
+		}
 	}
+	if replaced {
+		a.LastUnauthorizedAt = time.Time{}
+	}
+	a.recomputeSchedulerLocked(s.maxConcurrency.Load())
 	a.mu.Unlock()
-	if recovered {
-		s.fastSchedulerUpdate(a)
-	}
+	s.fastSchedulerUpdate(a)
 	return nil
 }
 

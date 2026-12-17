@@ -348,7 +348,7 @@ func (h *Handler) reloadScopedReauth(ctx context.Context, id int64) error {
 	// Publish via the store's outbox snapshot path. It reads the row, groups
 	// and model cooldowns before touching dispatch, and updates a live account
 	// in place so a read failure cannot strand it or its in-flight requests.
-	if err := h.store.RefreshIntelligenceAccount(ctx, id); err != nil {
+	if err := h.store.ReloadTokenAccount(ctx, id); err != nil {
 		return err
 	}
 	fresh := h.store.FindByID(id)
@@ -362,9 +362,9 @@ func (h *Handler) reloadScopedReauth(ctx context.Context, id int64) error {
 		if fresh.Status == auth.StatusReady && reason != "unauthorized" && until.After(time.Now()) {
 			fresh.Status, fresh.CooldownReason, fresh.CooldownUtil = auth.StatusCooldown, reason, until
 		}
-		// The snapshot refresh restores the status and credentials, but not the
-		// immediate 401 dispatch latch. Never clear the separate pause flags.
-		if disabled && fresh.Status != auth.StatusError && fresh.CooldownReason != "unauthorized" {
+		// ReloadTokenAccount handles ready accounts. A scoped reauthorization
+		// can also replace the grant while an unrelated cooldown remains active.
+		if disabled && fresh.Status == auth.StatusCooldown && fresh.CooldownReason != "unauthorized" {
 			atomic.StoreInt32(&fresh.Disabled, 0)
 		}
 		fresh.Mu().Unlock()

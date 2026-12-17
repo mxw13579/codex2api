@@ -169,6 +169,10 @@ func TestMultiProxyDispatchAfterUnauthorizedReimport(t *testing.T) {
 		t.Fatal("reimport did not restore dispatch on the original account with the new credential")
 	}
 	defer store.Release(selected)
+	debug := selected.GetSchedulerDebugSnapshot(2)
+	if !debug.LastUnauthorizedAt.IsZero() || debug.Breakdown.UnauthorizedPenalty != 0 || debug.HealthTier != string(auth.HealthTierHealthy) {
+		t.Fatalf("fresh credential still penalized for the old 401: tier=%s penalty=%.2f", debug.HealthTier, debug.Breakdown.UnauthorizedPenalty)
+	}
 	fresh := selected.AcquireMultiProxy(ctx, "new", "", 0, false, nil)
 	if fresh == nil || fresh.ProxyID == busy.ProxyID {
 		t.Fatal("expected new request on the free route while the original lease is held")
