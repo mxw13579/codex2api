@@ -71,6 +71,8 @@ type Handler struct {
 	scopeDeltaInit  sync.Once
 	scopeDeltaSlots chan struct{}
 	liveStore       *liveCallStore
+	videoFiles      videoFileStore
+	videoSlots      chan struct{}
 	// Responses WebSocket 同作用域会话的本机抢占注册表；跨实例所有权由 runtime cache 协调。
 	responsesWSSessionPreemptions responsesWSSessionPreemptRegistry
 	// 会话锁 / 指纹冷却的内存索引与共享缓存协调（见 prompt_conversation_lock.go），首次使用时创建。
@@ -1473,6 +1475,9 @@ func NewHandler(store *auth.Store, db *database.DB, cfg *config.Config, deviceCf
 		cfg:        cfg,
 		deviceCfg:  deviceCfg,
 		apiKeyGate: newAPIKeyConcurrencyLimiter(),
+	}
+	if cfg != nil && cfg.CodexServerVideo {
+		handler.videoSlots = make(chan struct{}, 2)
 	}
 	handler.liveStore = newLiveCallStore(handler)
 	return handler
@@ -3445,6 +3450,12 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	// /v1 前缀路由（标准路径）
 	v1 := r.Group("/v1")
 	v1.Use(auth)
+	if h.videoSlots != nil {
+		v1.POST("/files", h.uploadVideoFile)
+		v1.DELETE("/files/:file_id", h.deleteVideoFile)
+		r.POST("/files", auth, h.uploadVideoFile)
+		r.DELETE("/files/:file_id", auth, h.deleteVideoFile)
+	}
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
 	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
 	v1.POST("/chat/completions", h.RecordModelRequest, h.ChatCompletions)
@@ -4475,6 +4486,23 @@ func (h *Handler) Responses(c *gin.Context) {
 	// A pinned request keeps only capability checks; cooldowns and pool
 	// routing belong to the external scheduler.
 	rateLimitGate := modelRateLimitGateFor(pin)
+	var hosted *serverVideo
+	if requestFields.Get(rawBody, "tools").Get(`#(type=="video_read")`).Exists() {
+		if id := localVideoID(rawBody); id != "" {
+			var videoErr *Error
+			hosted, videoErr = h.openServerVideo(c, rawBody, id)
+			if videoErr != nil {
+				ErrorToGinResponse(c, videoErr)
+				return
+			}
+			defer func() { hosted.decoder.close(); <-h.videoSlots }()
+			codexBody, videoErr = hosted.prepare(codexBody)
+			if videoErr != nil {
+				ErrorToGinResponse(c, videoErr)
+				return
+			}
+		}
+	}
 	var accountFilter auth.AccountFilter
 	if nativeRemoteCompactionV2 {
 		accountFilter = accountFilterForInlineCompactionModelWithGate(logModel, effectiveModel, allowCodexAccounts, rateLimitGate)
@@ -4490,6 +4518,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 	accountFilter = nativeWSReplayAccountFilter(accountFilter, searchReplay)
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
+	if hosted != nil {
+		accountFilter = excludeRelayAccountsFilter(accountFilter)
+	}
 	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	if pin != nil {
 		accountFilter = daybreakAccountFilter(c, accountFilter)
@@ -4533,7 +4564,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	antigravityRefreshRetried := map[int64]bool{}
 	relayContinuationAttempted := false
 	overflowCompactRetried := false
-	overflowCompactEnabled := autoCompactOverflowEnabled(c)
+	overflowCompactEnabled := hosted == nil && autoCompactOverflowEnabled(c)
 	overflowRoute, _ := c.Request.Context().Value(overflowProxyKey{}).(overflowProxyRoute)
 	compactOnRoute := func(account *auth.Account, proxyURL string) ([]byte, bool) {
 		var route overflowProxyRoute
@@ -4820,7 +4851,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		attemptBody := codexBody
 		var video *codexClientVideo
 		compatibilityErr := selectedCodexResponsesCompatibilityError(c, account, rawBody)
-		if compatibilityErr == nil {
+		if compatibilityErr == nil && hosted == nil {
 			attemptBody, video, compatibilityErr = prepareCodexClientVideo(account, rawBody, codexBody)
 		}
 		if compatibilityErr != nil {
@@ -4886,7 +4917,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		attemptLogEffectiveModel := logEffectiveModel
 		// relay/Grok 账号默认走 HTTP，这里排除全局强制 WS，避免日志把它们错标成 via_websocket。
 		// 打开了上游 WebSocket 的 OpenAI Responses 中转账号在体积判断之后单独改回 WS。
-		useWebsocket := h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !badRequestRetry.ForceHTTP() && !account.IsRelayStyle()
+		useWebsocket := hosted == nil && h.shouldUseWebsocketForHTTP() && !wsHTTPFallback.ForceHTTP() && !badRequestRetry.ForceHTTP() && !account.IsRelayStyle()
 		// 生图请求强制走 HTTP：WebSocket 传输大体积图片数据会卡死（issue #220）；
 		// 自然语言生图意图也需保留 image_generation 工具（issue #288）。
 		if useWebsocket && (responsesBodyRequestsImageGenerationWith(requestFields, rawBody) || naturalImageIntentMemo.get(rawBody)) {
@@ -4919,7 +4950,7 @@ func (h *Handler) Responses(c *gin.Context) {
 
 		// 透传下游请求头用于指纹学习
 		downstreamHeaders := c.Request.Header.Clone()
-		if attempt == 0 && safePreflightPrepared && !overflowCompactEnabled && maxRetries >= 0 && attemptMaxRateLimitRetries >= 0 && !wsHTTPFallback.ForceHTTP() &&
+		if attempt == 0 && hosted == nil && safePreflightPrepared && !overflowCompactEnabled && maxRetries >= 0 && attemptMaxRateLimitRetries >= 0 && !wsHTTPFallback.ForceHTTP() &&
 			safePreflightAttemptEligible(c.Request.Context(), account, codexBody, proxyURL, useWebsocket) {
 			safePreflight = &safePreflightState{started: handlerStart, downstream: c.Request.Context(), dispatchPolicy: dispatchPolicy,
 				sessionID: resolveUpstreamSessionID(apiKeyID, sessionIdentity.upstreamSeed, sessionIdentity.explicitUpstreamID, false),
@@ -5841,9 +5872,10 @@ func (h *Handler) Responses(c *gin.Context) {
 			safePreflight.begin()
 			upstreamCtx = context.WithValue(upstreamCtx, safePreflightContextKey{}, safePreflight)
 		}
-		resp, reqErr := safePreflight.execute(upstreamCtx, upstreamCancel, func() (*http.Response, error) {
+		openRound := func() (*http.Response, error) {
 			return executeCodexResponsesRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
-		})
+		}
+		resp, reqErr := safePreflight.execute(upstreamCtx, upstreamCancel, openRound)
 		durationMs := int(time.Since(start).Milliseconds())
 
 		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
@@ -6225,6 +6257,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// 的失败抑制/真实错误码/事件缓冲决策改用本标志。
 		contentTokenSeen := false
 		var responseJSON []byte
+		var videoFailure *Error
 		var imageLogInfo imageUsageLogInfo
 		var terminalFailurePayload []byte
 		var preContentErrorCandidate []byte
@@ -6762,7 +6795,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			imageOutputs := make([]json.RawMessage, 0, 1)
 			seenImageOutputs := make(map[string]struct{})
 			emptyIncomplete := &emptyIncompleteTracker{}
-			readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, func(sseEvent string, data []byte) bool {
+			readEvent := func(sseEvent string, data []byte) bool {
 				if multiAgentV2State.isOptimizedFor(account.ID()) {
 					data = restoreCodexMultiAgentV2Response(data, multiAgentV2State)
 				}
@@ -6833,7 +6866,41 @@ func (h *Handler) Responses(c *gin.Context) {
 					return false
 				}
 				return true
-			})
+			}
+			for {
+				readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, readEvent)
+				if hosted == nil || readErr != nil || lastResponseData == nil || len(terminalFailurePayload) != 0 {
+					break
+				}
+				// Each round keeps the same guarded account, proxy lease and output budget.
+				event := restoreMissingResponseOutputsInEvent(lastResponseData, outputCollector.Items())
+				upstreamBody, lastResponseData, videoFailure = hosted.advance(c.Request.Context(), upstreamBody, event)
+				if videoFailure != nil || lastResponseData != nil {
+					break
+				}
+				resp.Body.Close()
+				completedResponseData, completedResponseOutputItems, preContentErrorCandidate = nil, nil, nil
+				gotTerminal = false
+				outputCollector = newResponseOutputCollector()
+				emptyIncomplete = &emptyIncompleteTracker{}
+				if readErr = c.Request.Context().Err(); readErr != nil {
+					break
+				}
+				follow, err := openRound()
+				if err != nil {
+					readErr = err
+					break
+				}
+				resp = follow
+				SyncCodexUsageState(h.store, account, resp)
+				if resp.StatusCode != http.StatusOK {
+					terminalFailurePayload = videoHTTPFailure(readCtx, resp)
+					gotTerminal = true
+					break
+				}
+				guardCoord = NewGuardTerminationCoordinator(reqGuard, upstreamCancel, resp.Body)
+				responsesProjector = NewResponsesProjector()
+			}
 
 			if lastResponseData != nil {
 				responseObj := gjson.GetBytes(lastResponseData, "response")
@@ -6873,6 +6940,18 @@ func (h *Handler) Responses(c *gin.Context) {
 			outcome = firstTokenTimeoutOutcome(currentFirstTokenTimeout())
 		}
 		outcome = annotateStreamBreakDiagnostics(outcome, streamDiag)
+		if hosted != nil {
+			if len(hosted.usage) != 0 {
+				total := hosted.usage
+				if u := gjson.GetBytes(terminalFailurePayload, "response.usage"); u.IsObject() {
+					total = mergeAnthropicSearchUsage(total, json.RawMessage(u.Raw))
+				}
+				usage = extractUsageFromResult(gjson.ParseBytes(total))
+			}
+			if videoFailure != nil {
+				outcome = streamOutcome{terminalLocal: true, logStatusCode: videoFailure.StatusCode(), failureKind: "video_read", failureMessage: videoFailure.Message}
+			}
+		}
 		if safePreflight != nil && len(terminalFailurePayload) > 0 && !outcome.terminalLocal {
 			// gotTerminal alone is only provisional 200. Resolve failure BEFORE
 			// forward-delivery arbitration, including failures with exact usage.
@@ -6953,7 +7032,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
 			continue
 		}
-		if safePreflight.canStart(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote || safePreflight.retryUnsafe(), c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+		if (hosted == nil || len(hosted.calls) == 0) && safePreflight.canStart(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote || safePreflight.retryUnsafe(), c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 			if safePreflight != nil {
 				lastStatusCode = outcome.logStatusCode
 				lastBody = responseFailedErrorBody(terminalFailurePayload)
@@ -7118,6 +7197,8 @@ func (h *Handler) Responses(c *gin.Context) {
 		} else if !isStream {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 				// The deadline owns the terminal response.
+			} else if videoFailure != nil {
+				ErrorToGinResponse(c, videoFailure)
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
 					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},
@@ -7132,7 +7213,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					if outcome.logStatusCode == http.StatusOK && c.Request.Context().Err() == nil {
 						h.recordCompactionProvenanceDigests(context.Background(), account, compactionDigests)
 					}
-					if len(completedResponseData) > 0 {
+					if hosted == nil && len(completedResponseData) > 0 {
 						cacheCommittedCodexHTTPResponse(resp, respCacheOwner, expandedInputRaw, completedResponseData, completedResponseOutputItems, account)
 					}
 					finishSearchContextCommit()

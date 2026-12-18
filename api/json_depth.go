@@ -125,6 +125,8 @@ func JSONDepthGuardMiddleware() gin.HandlerFunc {
 //
 // 二进制文件里随机出现的 '['/'{' 可能超过 1 万个，不能对这些上传做深度检查。
 var jsonDepthExemptUploads = map[string]bool{
+	"/v1/files":                             true, // MP4 multipart only, never JSON
+	"/files":                                true,
 	"/v1/images/edits":                      true,
 	"/images/edits":                         true,
 	"/v1/live":                              true,

@@ -390,6 +390,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, apiErr)
 	}
+	if turnFields.Get(rawBody, "tools").Get(`#(type=="video_read")`).Exists() && localVideoID(rawBody) != "" {
+		return writeResponsesWSErrorForContext(c, conn, videoRequestError("local files require non-streaming HTTP Responses"))
+	}
 	// 标准化只处理首尾空白和信封 type，识别可与分层共用本轮字段快照。
 	attachAgentProfile(c, AgentResponses, rawBody)
 	var tierErr *Error

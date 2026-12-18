@@ -304,6 +304,73 @@ OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设�
 }
 ```
 
+#### Astra 音频输入与客户端视频读取
+
+`gpt-6.3-astra` 的 Chat Completions 用户消息可混合文本、图片与 `{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`。`format` 支持 `wav` / `mp3`，`data` 不带 URL 前缀。网关将其转换为 Responses 的 `input_audio.audio_url`。直接调用 Responses 时使用原生 `audio_url` 或上游可访问的 `file_id`。模型能力清单按当前 API Key 可用账号的能力取交集。
+
+**Codex OAuth 支持客户端读取和可选的本地服务端读取**，通过工具调用桥接，不是 ChatGPT 的 Video Understanding 插件。两种方式都不接受 Chat `video_url`。非本地 `file_id` 的原生 OpenAI Responses 中转保留原协议，服务端读取能力由该上游决定。
+
+**客户端模式**：原始文件保留在客户端，由客户端按需解码。
+
+首轮请求发到 `/v1/responses`（JSON、SSE 或 WebSocket）：
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "store": false,
+  "tools": [{"type": "video_read", "execution": "client"}],
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "对照画面和原声，说明发生了什么。"},
+    {"type": "input_video_reference", "execution": "client", "video_id": "clip"}
+  ]}]
+}
+```
+
+1. 客户端保留原始 `input`。每轮将完整 `response.output`（包括加密推理项和调用项）追加到 `input`，再追加同 `call_id` 的结果，重新提交完整历史。只使用一个视频、一个 `video_read` 工具，省略 `previous_response_id`，`tool_choice` 省略或设为 `auto`。
+2. 收到 `video_metadata_call` 后，返回 `video_metadata_call_output`，`execution` 为 `client`，`output` 包含 `duration_seconds`、`width`、`height`、`source_fps` 和布尔值 `has_audio`。
+3. 收到已完成的 `video_read_call` 后，按 `modalities` 和 `[start_seconds, end_seconds)` 解码指定片段。请求 `frames` 时按 `frames.fps` 采样，最多 12 帧，时间戳严格递增；请求 `audio` 时返回从 `start_seconds` 开始的 WAV 或 M4A 原声。请求两者时放在同一结果中，如下所示（替换示例数据和调用 ID）：
+
+```json
+{
+  "type": "video_read_call_output", "execution": "client", "status": "completed", "call_id": "call_r",
+  "output": {
+    "frames": [{"timestamp_seconds": 1, "image_url": "data:image/jpeg;base64,<base64>"}],
+    "audio": {"start_seconds": 1, "audio_url": "data:audio/wav;base64,<base64>"}
+  }
+}
+```
+
+只返回请求的媒体。画面支持内联 JPEG / PNG；音轨支持 `audio/wav` / `audio/mp4`，请求区间 12.5 毫秒到 20 分钟，单条音频数据 URL 不超过 50 MiB。完整历史仍受网关请求体限制（默认 48 MiB）。无法读取时将 `output` 设为简短原因，不要回传本地路径。循环到模型不再请求读取为止。参见 [官方客户端读取示例](https://github.com/openai/openai-python/tree/main/examples/responses/client_side_video_understanding)。
+
+#### 可选：服务端读取 MP4（`execution=server`）
+
+管理员设置 `CODEX_SERVER_VIDEO=true` 并重启后生效，默认关闭。Docker 镜像包含 `ffmpeg` 和 `ffprobe`；直接运行二进制时需自行安装。使用已鉴权的 API Key，不支持匿名上传。仅针对本实例生成的 `file-c2av-` 文件 ID 路由到 Codex OAuth，不把整个 MP4 上传给上游；请求的 JPEG 画面和原声 WAV 会作为模型输入发送给所选账号。
+
+```python
+from pathlib import Path
+from openai import OpenAI
+
+client = OpenAI()  # OPENAI_BASE_URL 指向本服务 /v1，OPENAI_API_KEY 使用同一把 Key
+clip = client.files.create(file=Path("clip.mp4"), purpose="user_data")
+try:
+    result = client.responses.create(
+        model="gpt-6.3-astra",
+        tools=[{"type": "video_read", "execution": "server"}],
+        input=[{"role": "user", "content": [
+            {"type": "input_video_reference", "execution": "server", "file_id": clip.id},
+            {"type": "input_text", "text": "结合画面与原声描述前 10 秒。"},
+        ]}],
+    )
+    print(result.output_text)
+finally:
+    client.files.delete(clip.id)
+```
+
+- `POST /v1/files`：multipart，单个 `.mp4`，`purpose=user_data`，最大 32 MiB。文件在进程内暂存 15 分钟，单 Key 最多 64 个，实例合计最多 1024 个、128 MiB。`DELETE /v1/files/{file_id}` 释放暂存，不撤回已发出的媒体或中断在途读取。
+- 上传、读取、删除必须使用同一 API Key 并命中同一实例，重启、蓝绿切换或过期后需重新上传。解析时使用私有临时文件，请求结束清理。不是通用 Files API，不接受外部下载地址。
+- `POST /v1/responses`：非流式 HTTP，一条用户消息、一段视频、一个工具；不带 `previous_response_id` 或 `tool_choice`。每实例同时处理 2 个视频请求，每请求最多 4 次读取，每次最多 12 帧，单次音轨最长 120 秒，全部内联媒体总计不超过 16 MiB。模型可按需选择只听、只看或音画联合。
+- 结果包含 `video_read_call` 回执和最终回答，`usage` 汇总各次推理。首次读取后不再自动换号重放。模型需能接受所请求的媒体；原有审核策略仍然适用，不支持视频输入的审核策略可能拒绝请求。
+
 ### 3. Images
 
 #### 公开工作台额度查询
