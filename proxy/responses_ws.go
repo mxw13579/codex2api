@@ -103,6 +103,7 @@ type responsesWSForwardOptions struct {
 	transformClientEvent func([]byte) []byte
 	onResponseCompleted  func([]byte)
 	lineage              *responsesWSLineage
+	video                *codexClientVideo
 }
 
 // responsesWSInboundMessage is produced by the connection's only reader. A
@@ -811,6 +812,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			_ = writeResponsesWSErrorForContext(c, conn, compatibilityErr)
 			return newResponsesWSCloseError(websocket.ClosePolicyViolation, compatibilityErr.Message, compatibilityErr)
 		}
+		attemptBody, video, videoErr := prepareCodexClientVideo(account, rawBody, codexBody)
+		if videoErr != nil {
+			h.store.Release(account)
+			_ = writeResponsesWSErrorForContext(c, conn, videoErr)
+			return newResponsesWSCloseError(websocket.ClosePolicyViolation, videoErr.Message, videoErr)
+		}
 		h.AcquireAPIKeyScopeConcurrency(c, account)
 		turnReplay.setAccount(account)
 		if isCodexSearchResponseID(gjson.GetBytes(codexBody, "previous_response_id").String()) {
@@ -821,6 +828,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return writeResponsesWSRecoveryErrorForContext(c, conn, contextErr)
 			}
 			turnReplay.setAccount(account)
+			attemptBody = codexBody
 		}
 		if continuationDegraded && turnReplay.Input() == "" && turnReplay.err != nil {
 			h.store.Release(account)
@@ -902,7 +910,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			useWebsocket = true
 		}
 		// WebSocket 上游下剥离自动注入的图片工具，防止模型自主生图卡死。
-		upstreamBody := codexBody
+		upstreamBody := attemptBody
 		attemptReplay := turnReplay
 		completeHTTPHistory := !hasPreviousResponse || continuationDegraded
 		if account.IsOpenAIResponsesAPI() {
@@ -917,7 +925,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				upstreamBody, _ = sjson.DeleteBytes(upstreamBody, "previous_response_id")
 			}
 		} else if useWebsocket {
-			upstreamBody = stripResponsesImageGenerationTool(codexBody)
+			upstreamBody = stripResponsesImageGenerationTool(attemptBody)
 		} else if prevID := strings.TrimSpace(gjson.GetBytes(codexBody, "previous_response_id").String()); prevID != "" {
 			var contextErr *api.APIError
 			var lost bool
@@ -1249,7 +1257,16 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 		}
 		preserveAffinity := preserveContinuationBinding()
 		allowContinuationDegrade := canDegradeContinuation()
-		err := h.streamResponsesWSUpstream(readCtx, c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, lineageScope, attemptReplay, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, options, continuousRetryPolicy, reqGuard, upstreamCancel)
+		attemptOptions := options
+		if video != nil {
+			// Projection state belongs to this attempt, not the connection or a retry.
+			attemptOptions = &responsesWSForwardOptions{}
+			if options != nil {
+				*attemptOptions = *options
+			}
+			attemptOptions.video = video
+		}
+		err := h.streamResponsesWSUpstream(readCtx, c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, lineageScope, attemptReplay, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, attemptOptions, continuousRetryPolicy, reqGuard, upstreamCancel)
 		proxyAttempt.release()
 		if err != nil {
 			var retryErr *responsesWSRetryableStreamError
@@ -1428,6 +1445,10 @@ func (h *Handler) streamResponsesWSUpstream(
 	var completedResponsePayload []byte
 	responseModelObserver := &upstreamResponseModelObserver{}
 	outputCollector := newResponseOutputCollector()
+	var video *codexClientVideo
+	if options != nil {
+		video = options.video
+	}
 	emptyIncomplete := &emptyIncompleteTracker{}
 	terminalFailureEventType := ""
 	committedBeforeFailure := false
@@ -1510,12 +1531,18 @@ func (h *Handler) streamResponsesWSUpstream(
 			clientGone = true
 			return false
 		}
+		if data = video.project(sseEvent, data); data == nil {
+			return true
+		}
 		if wsReplay == nil {
 			h.recordCompactionProvenanceFromPayload(context.Background(), account, data)
 		}
 		outputCollector.Add(data)
-		parsed := gjson.ParseBytes(data)
 		eventType := normalizedUpstreamSSEEventType(sseEvent, data)
+		if video != nil && isResponsesSuccessTerminalEvent(eventType) {
+			data = restoreMissingResponseOutputsInEvent(data, outputCollector.Items())
+		}
+		parsed := gjson.ParseBytes(data)
 		ApplyCodexUsageEventFrame(h.store, account, eventType, parsed, time.Now())
 		eventType, data, parsed = rewriteEmptyIncompleteTerminal(emptyIncomplete, eventType, data, parsed)
 		clientData := data
