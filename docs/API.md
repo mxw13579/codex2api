@@ -2460,6 +2460,7 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "max_rate_limit_retries": 1,
   "retry_interval_ms": 0,
   "transport_retry_policy": "rotate",
+  "rejected_replay_mode": "observe",
   "continuous_retry_enabled": false,
   "continuous_retry_catch_all": false,
   "continuous_retry_categories": ["transport", "http_429", "http_5xx", "stream_error"],
@@ -2518,7 +2519,9 @@ Codex 维护请求默认与对话请求共用客户端身份解析和账号自�
 
 `max_retries`、`max_rate_limit_retries` 与 `codex_ws_silent_max_retries` 是有限重试预算：管理界面和 API 中，`max_rate_limit_retries` 的范围为 `0` 到 `100`，`max_retries` 与 `codex_ws_silent_max_retries` 仍为 `0` 到 `10`（`0` 禁用对应预算）。429 预算为 `100` 时，纯 429 错误链最多进行初次请求加 100 次重试；较大预算会增加等待时间和上游请求量，客户端取消、已输出内容等停止条件仍然生效。需要持续重试时使用独立的 `continuous_retry_enabled` 开关；它不会改变这些有限预算的含义。开关打开后，可在 `continuous_retry_categories` 选择 `transport`、`http_429`、`http_4xx`、`http_5xx`、`stream_error`、`response_failed`、`context_error`，并用 `continuous_retry_status_codes`（例如 `[403,404,501]`）或 `continuous_retry_error_codes`（例如 `["rate_limited","context_length_exceeded"]`）精确追加匹配。类别、状态码、错误代码任一命中即可进入持续重试；403、404、上下文错误及“全部 `response.failed`”默认不选中（501 已由默认的 `http_5xx` 类别覆盖）。普通自选模式不会把结构化安全策略拒绝升级为无限重试。永久额度/余额错误（如 `insufficient_quota`、`quota_exceeded`、`billing_hard_limit`、`billing_limit_reached`、`spend_limit`、`credit_balance`、`insufficient_balance`、`usage_limited`）不会因为通用类别进入无限循环；只有管理员明确选择对应额度错误代码，或明确启用下述超级开关时，才会进入持续重试。
 
-`continuous_retry_catch_all` 是默认关闭的超级开关。请求同时提交 `continuous_retry_enabled=true` 与 `continuous_retry_catch_all=true` 后，除明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，所有被代理识别为真实上游失败的 HTTP 状态、传输/读取失败、`error` 帧、`response.failed` 以及以后出现的未知失败都会进入持续重试，不依赖当前已知错误码清单；永久额度、余额、鉴权、无效请求和其他结构化安全策略错误也包含在内。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理请求只把上游 HTTP `200` 及协议正常终态视为可提交结果；201、202、204、重定向、`response.failed`、独立 `error` 帧及无终态 EOF 都会丢弃整次尝试并继续重试。无状态请求会轮换可用账号；持有账号绑定加密状态的请求只有在能够安全展开为自包含请求时才换号，否则沿用相应协议的绑定语义。`continuous_retry_enabled=false` 会规范化为 `continuous_retry_catch_all=false`。
+`rejected_replay_mode` 独立控制重复被拒请求的处理。`PUT /api/admin/settings` 可单独提交 `{"rejected_replay_mode":"observe"}`，允许 `off`（关闭）、`observe`（默认，仅统计）、`block`（冷却期内本地拒绝）。保存后对新请求及 WebSocket 新轮次生效，不改变内部重试开关。
+
+`continuous_retry_catch_all` 是默认关闭的超级开关。请求同时提交 `continuous_retry_enabled=true` 与 `continuous_retry_catch_all=true` 后，除明确的上游 `cyber_policy`、`invalid_prompt`、`content_policy_violation`、精确匹配 `invalid_response` / `invalid_request_error` / `Request blocked.` 的 400 及已识别的无效输入图片终态外，所有被代理识别为真实上游失败的 HTTP 状态、传输/读取失败、`error` 帧、`response.failed` 以及以后出现的未知失败都会进入持续重试，不依赖当前已知错误码清单；永久额度、余额、鉴权、无效请求和其他结构化安全策略错误也包含在内。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理请求只把上游 HTTP `200` 及协议正常终态视为可提交结果；201、202、204、重定向、`response.failed`、独立 `error` 帧及无终态 EOF 都会丢弃整次尝试并继续重试。无状态请求会轮换可用账号；持有账号绑定加密状态的请求只有在能够安全展开为自包含请求时才换号，否则沿用相应协议的绑定语义。`continuous_retry_enabled=false` 会规范化为 `continuous_retry_catch_all=false`。
 
 无效输入图片终态：结构化 `invalid_request_error`、`invalid_value`、`param=input` 及明确的 `The image data you provided does not represent a valid image.` 消息同时匹配时，优先于400状态码、错误码和超级模式选择器，立即返回错误，不轮换账号。其他400及其他 `invalid_value` 不受该规则影响。
 
@@ -2693,7 +2696,7 @@ data: {"type":"progress","proxy_id":1,"current":1,"total":3,"success":1,"result"
 
 #### GET /api/admin/ops/overview
 
-获取系统运维概览。
+获取系统运维概览。`rejected_replay` 为当前实例启动以来的上游拒绝重放统计，不含指纹或请求正文：`mode` 对应后台设置 `rejected_replay_mode`；`policy_refusals` 和 `blocked_refusals` 分别为明确策略拒绝和通用拒绝次数，其中 `unscoped_refusals` 无隔离身份，`repeated_refusals` 为有效窗口内再次被上游拒绝的次数。观察模式的 `would_block` 是预计拦截次数，`would_block_success` 是其中实际成功的次数；`local_blocks` 为拦截模式实际拦截次数，`capacity_skips` 为缓存已满跳过新增的次数。详见 [配置说明](CONFIGURATION.md)。
 
 **响应:**
 

@@ -463,11 +463,21 @@ Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search
 
 启用后，类别、精确 HTTP 状态码或精确上游错误代码任一命中即可持续重试；`http_4xx`、403、404、上下文错误以及“全部 `response.failed`”等宽泛或确定性故障需要管理员显式选择，501 则已由默认的 `http_5xx` 类别覆盖。普通自选模式不会把未选中的 `invalid_request` 或结构化安全策略拒绝自动升级为无限重试。
 
-`catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
+`catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除下述请求级拒绝、明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
+
+**请求级拒绝与精确重放冷却**：结构化 `invalid_prompt`、`content_policy_violation`，以及 HTTP 400（含流内等效状态）且 code/type/message 为 `invalid_response` / `invalid_request_error` / `Request blocked.` 的错误，不再触发网关内部换号重试，`catch_all` 也不能覆盖。普通 400、单独的拒绝文案、上下文超长、加密历史修复、限流与网络错误沿用原策略。`Request blocked.` 不作为违规判定。
+
+在管理后台「通用设置 → 流量与调度 → 流量保护 → 重复被拒请求处理」切换**跨请求**处理模式（`rejected_replay_mode`）。选择后自动保存，对当前实例后续请求及 WebSocket 新轮次生效，无需重启，也不依赖持续重试开关：
+
+- `observe`（默认）：只统计，不拦截。先看 `/api/admin/ops/overview` 的 `rejected_replay`，特别是无法隔离身份的拒绝数、预计拦截数及其中实际成功的数量。
+- `block`：同一指纹遇明确策略拒绝后冷却 10 分钟；通用拒绝需在 60 秒内出现两次才冷却 3 分钟，期间复核成功会清除首次命中。命中冷却不续期，在借用上游账号前返回 HTTP 400 `repeated_request_rejected` 或等价 WebSocket 错误帧，不新增 CYB 处罚或上游用量。
+- `off`：关闭跨请求统计与冷却。
+
+适用于 Responses（HTTP / WebSocket）、Responses Compact 与 Chat Completions 的请求入口。已绑定 New API 使用验签后的平台和用户；未绑定时只使用下游 Key ID 与客户端会话标识的组合，身份不足不拦截。指纹含入口、映射模型、轮次状态及原始请求字段（忽略顶层 `request_id`、`event_id`、`stream_id`、`trace_id`、`timestamp`），保留指令、历史、工具、媒体；字段顺序或值的序列化变化可能不命中。只在实例内保存摘要及过期状态，最多 16,384 条；满时跳过新增。重启或蓝绿切换不继承，已并发发出的请求不撤回。
 
 无效输入图片终态只匹配结构化 `invalid_request_error` / `invalid_value` / `param=input`，且消息为 `The image data you provided does not represent a valid image.`（可带 `Please check your input and try again.`）。HTTP、流内错误和 Images 均停止重试，即使显式选择400、该错误码或超级模式也不例外。其他 `invalid_value`、通用400和瞬态错误沿用既有策略；网关不会删除或修复请求里的图片。
 
-持续重试会把每次流式上游尝试完整暂存；失败整次丢弃，正常终态才一次性回放。目标端点等待上游响应头、读取响应体或流数据时保持下游连接：Responses、Chat Completions 和 Images 在首个保活周期到达时建立 SSE 200 并发送 `: keepalive` 注释，Messages 发送 Anthropic 原生 `event: ping`；Responses、Realtime 与 Live Sideband WebSocket 使用 Ping 控制帧。原生 Grok SSE 仍保留上游帧格式并允许插入保活帧。心跳提交 SSE 后，随后的上游错误会使用协议错误事件，不再改变 HTTP 200。非流式 JSON（包括 relay/native Responses、compact、Grok 图片和 Alpha Search，但不包括 Codex/GPT Images）使用标准 HTTP `102 Processing` 信息响应，不提交最终状态或 JSON；Cloudflare 收到 102 后仍要求在 125 秒内收到最终响应，因此它只能延长等待，不是无限期保活。`max_duration_seconds` 设置无限预算的墙钟时间上限（默认 600 秒，范围 1 到 900 秒），从请求第一次进入无限重试时开始，后续尝试不会重置。期限到达会立即取消上游并返回最近一次真实上游失败；仅在尚无失败可返回时使用 `504 upstream_timeout`。普通自选模式不会无限重试未选中的结构化安全策略拒绝；`catch_all` 可覆盖其他拒绝，但不能覆盖明确的上游 `cyber_policy` 或本地重试期限。
+持续重试会把每次流式上游尝试完整暂存；失败整次丢弃，正常终态才一次性回放。目标端点等待上游响应头、读取响应体或流数据时保持下游连接：Responses、Chat Completions 和 Images 在首个保活周期到达时建立 SSE 200 并发送 `: keepalive` 注释，Messages 发送 Anthropic 原生 `event: ping`；Responses、Realtime 与 Live Sideband WebSocket 使用 Ping 控制帧。原生 Grok SSE 仍保留上游帧格式并允许插入保活帧。心跳提交 SSE 后，随后的上游错误会使用协议错误事件，不再改变 HTTP 200。非流式 JSON（包括 relay/native Responses、compact、Grok 图片和 Alpha Search，但不包括 Codex/GPT Images）使用标准 HTTP `102 Processing` 信息响应，不提交最终状态或 JSON；Cloudflare 收到 102 后仍要求在 125 秒内收到最终响应，因此它只能延长等待，不是无限期保活。`max_duration_seconds` 设置无限预算的墙钟时间上限（默认 600 秒，范围 1 到 900 秒），从请求第一次进入无限重试时开始，后续尝试不会重置。期限到达会立即取消上游并返回最近一次真实上游失败；仅在尚无失败可返回时使用 `504 upstream_timeout`。普通自选模式不会无限重试未选中的结构化安全策略拒绝；`catch_all` 可覆盖其他拒绝，但不能覆盖上述请求级拒绝、明确的上游 `cyber_policy` 或本地重试期限。
 
 Codex/GPT Images 在 `stream=false` 或省略 `stream` 时不发送 HTTP 102、不提前提交 200，直接等待最终 JSON，避免部分反向代理错误转发信息响应；调用方仍需为完整生成时长设置足够的等待/空闲超时。其 `stream=true` 请求继续使用 SSE 心跳。此例外不改变 Grok 图片或其他非流式端点的 102 行为，也不改变重试和截止时间。
 

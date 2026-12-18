@@ -2911,6 +2911,7 @@ export default function Settings() {
     retry_interval_ms: 0,
     transport_retry_policy: 'rotate',
     ...DEFAULT_BAD_REQUEST_RETRY_SETTINGS,
+    rejected_replay_mode: 'observe',
     continuous_retry_enabled: false,
     continuous_retry_catch_all: false,
     continuous_retry_categories: ['transport', 'http_429', 'http_5xx', 'stream_error'],
@@ -3447,6 +3448,8 @@ export default function Settings() {
     try {
       const adminSecretChanged = settingsForm.admin_auth_source !== 'env' && settingsForm.admin_secret !== loadedAdminSecret
       const payload: Partial<SystemSettings> = omitBadRequestRetrySettings(omitOutputGuardFields(buildWritableSettingsPayload(normalized)))
+      // Replay mode is autosaved independently; do not reapply a stale selection.
+      delete payload.rejected_replay_mode
       // Prompt edits are saved by their own editor or the explicit master switch autosave.
       for (const key of Object.keys(payload) as (keyof SystemSettings)[]) {
         if (key.startsWith('prompt_filter_')) delete payload[key]
@@ -6205,6 +6208,26 @@ export default function Settings() {
                         onChange={(value) => autoSaveStringField('transport_retry_policy', value)}
                         options={transportRetryPolicyOptions}
                       />
+                    </SettingField>
+                    <SettingField
+                      className="sm:col-span-2"
+                      label={t('settings.rejectedReplayMode')}
+                      description={t('settings.rejectedReplayHelp')}
+                    >
+                      <div className="grid items-center gap-2 sm:grid-cols-2 sm:gap-4">
+                        <SegmentedPillGroup<SystemSettings['rejected_replay_mode']>
+                          value={settingsForm.rejected_replay_mode}
+                          onChange={(value) => void autoSaveContinuousRetryPatch({ rejected_replay_mode: value })}
+                          options={[
+                            { label: t('settings.rejectedReplay.off'), value: 'off' },
+                            { label: t('settings.rejectedReplay.observe'), value: 'observe' },
+                            { label: t('settings.rejectedReplay.block'), value: 'block' },
+                          ]}
+                        />
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {t(`settings.rejectedReplayHint.${settingsForm.rejected_replay_mode}`)}
+                        </p>
+                      </div>
                     </SettingField>
                   </div>
                 </SettingsCard>

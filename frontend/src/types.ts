@@ -2529,6 +2529,7 @@ export interface SystemSettings {
   bad_request_retry_enabled: boolean
   bad_request_retry_max_retries: number
   bad_request_retry_switch_account: boolean
+  rejected_replay_mode: 'off' | 'observe' | 'block'
   continuous_retry_enabled: boolean
   continuous_retry_catch_all: boolean
   continuous_retry_categories: string[]
