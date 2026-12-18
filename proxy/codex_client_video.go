@@ -90,7 +90,7 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 		map[string]any{"type": "function", "name": videoMetadataFunction, "strict": true,
 			"description": "Get the attached video's duration, frame dimensions, frame rate and audio availability.",
 			"parameters":  map[string]any{"type": "object", "properties": map[string]any{}, "required": []string{}, "additionalProperties": false}},
-		videoReadTool(v.hasAudio, 1200),
+		videoReadTool(v.hasAudio),
 	}
 	if next != "" {
 		body["tool_choice"] = map[string]string{"type": "function", "name": next}
@@ -104,12 +104,12 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 	return out, v, nil
 }
 
-func videoReadTool(audio bool, maxAudioSeconds int) map[string]any {
+func videoReadTool(audio bool) map[string]any {
 	modes := []string{"frames"}
 	description := "Read [start_seconds,end_seconds) within the video duration. For frames choose 0.01 <= fps <= 60 and at most 12 frames."
 	if audio {
 		modes = append(modes, "audio")
-		description += fmt.Sprintf(" Request frames, audio, or both together for audiovisual questions. For audio only set fps to null. Audio intervals must be 0.0125 to %d seconds.", maxAudioSeconds)
+		description += " Request frames, audio, or both together for audiovisual questions. For audio only set fps to null. Audio intervals must be 0.0125 to 1200 seconds."
 	}
 	return map[string]any{"type": "function", "name": videoReadFunction, "strict": true,
 		"description": description,
@@ -131,6 +131,10 @@ type videoInterval struct {
 	audio      bool
 }
 
+func validVideoFrameRate(start, end, fps float64) bool {
+	return fps >= 0.01 && fps <= 60 && math.Ceil((end-start)*fps-1e-9) <= videoFrameLimit
+}
+
 // Apply the same limits before asking the client to read and when replaying its result.
 func (v *codexClientVideo) interval(item map[string]any, fps any) (videoInterval, bool) {
 	a, aOK := item["start_seconds"].(float64)
@@ -145,7 +149,7 @@ func (v *codexClientVideo) interval(item map[string]any, fps any) (videoInterval
 		switch name {
 		case "frames":
 			f, ok := fps.(float64)
-			if w.FPS != nil || !ok || f < 0.01 || f > 60 || math.Ceil((b-a)*f-1e-9) > videoFrameLimit {
+			if w.FPS != nil || !ok || !validVideoFrameRate(a, b, f) {
 				return videoInterval{}, false
 			}
 			w.FPS = &f
@@ -365,36 +369,27 @@ func (v *codexClientVideo) clientCall(item gjson.Result, added bool) map[string]
 		call["type"] = "video_metadata_call"
 		call["id"] = "vmc_" + id
 	case videoReadFunction:
+		call["type"] = "video_read_call"
+		call["id"] = "vrc_" + id
 		if added {
-			call["type"] = "video_read_call"
-			call["id"] = "vrc_" + id
 			call["status"] = "in_progress"
 			return call
 		}
-		_, call = v.readCall(item, "client")
+		var args map[string]any
+		if (item.Get("status").Exists() && item.Get("status").Str != "completed") || json.Unmarshal([]byte(item.Get("arguments").Str), &args) != nil {
+			return nil
+		}
+		w, ok := v.interval(args, args["fps"])
+		if !ok {
+			return nil
+		}
+		call["status"] = "completed"
+		call["start_seconds"], call["end_seconds"], call["modalities"] = w.Start, w.End, w.Modalities
+		if w.FPS != nil {
+			call["frames"] = map[string]float64{"fps": *w.FPS}
+		}
 	default:
 		return nil
 	}
 	return call
-}
-
-func (v *codexClientVideo) readCall(item gjson.Result, execution string) (videoInterval, map[string]any) {
-	id := item.Get("call_id").Str
-	var args map[string]any
-	if strings.TrimSpace(id) == "" || (item.Get("status").Exists() && item.Get("status").Str != "completed") || json.Unmarshal([]byte(item.Get("arguments").Str), &args) != nil {
-		return videoInterval{}, nil
-	}
-	w, ok := v.interval(args, args["fps"])
-	if !ok {
-		return videoInterval{}, nil
-	}
-	call := map[string]any{"type": "video_read_call", "id": "vrc_" + id, "call_id": id, "execution": execution,
-		"status": "completed", "start_seconds": w.Start, "end_seconds": w.End, "modalities": w.Modalities}
-	if execution == "client" {
-		call["video_id"] = v.id
-	}
-	if w.FPS != nil {
-		call["frames"] = map[string]float64{"fps": *w.FPS}
-	}
-	return w, call
 }

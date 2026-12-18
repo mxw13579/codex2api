@@ -4495,7 +4495,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				ErrorToGinResponse(c, videoErr)
 				return
 			}
-			defer func() { hosted.decoder.close(); <-h.videoSlots }()
+			defer func() { <-h.videoSlots }()
 			codexBody, videoErr = hosted.prepare(codexBody)
 			if videoErr != nil {
 				ErrorToGinResponse(c, videoErr)
@@ -4519,7 +4519,8 @@ func (h *Handler) Responses(c *gin.Context) {
 	accountFilter = nativeWSReplayAccountFilter(accountFilter, searchReplay)
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
 	if hosted != nil {
-		accountFilter = excludeRelayAccountsFilter(accountFilter)
+		base := excludeRelayAccountsFilter(accountFilter)
+		accountFilter = func(a *auth.Account) bool { return base(a) && !a.IsCodexAgentIdentity() }
 	}
 	accountFilter = excludeClaudeAccountsFilter(accountFilter)
 	if pin != nil {
@@ -5844,7 +5845,14 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 		attemptCtx := proxyAttempt.withLease(c.Request.Context())
 		markProxyRetry(attemptCtx, attempt > 0)
-		upstreamCtx, upstreamCancel := newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
+		var upstreamCtx context.Context
+		var upstreamCancel context.CancelFunc
+		if hosted != nil {
+			// Cancel uploads and tool calls immediately on downstream disconnect.
+			upstreamCtx, upstreamCancel = context.WithCancel(context.WithValue(attemptCtx, serverVideoKey{}, hosted))
+		} else {
+			upstreamCtx, upstreamCancel = newDrainableUpstreamContext(attemptCtx, upstreamDrainTimeout)
+		}
 		readCtx := upstreamResponseReadContext(attemptCtx, upstreamCtx, continuousRetryPolicy)
 		upstreamCtx = context.WithValue(upstreamCtx, encryptedContentSessionKey{}, sessionIdentity.affinityID)
 		// 身份按 attempt 附加实际选中账号维度：account_* 门随重试换号重新匹配（issue #410）。
@@ -5875,7 +5883,17 @@ func (h *Handler) Responses(c *gin.Context) {
 		openRound := func() (*http.Response, error) {
 			return executeCodexResponsesRequest(upstreamCtx, account, upstreamBody, upstreamSessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
 		}
-		resp, reqErr := safePreflight.execute(upstreamCtx, upstreamCancel, openRound)
+		var resp *http.Response
+		var reqErr error
+		if hosted != nil {
+			// Do not detach an in-flight video upload into a keepalive worker.
+			resp, reqErr = openRound()
+			if e, ok := reqErr.(*Error); ok && e.HTTPStatus == 0 {
+				reqErr = ErrUpstream(http.StatusBadGateway, "Video inference transport failed", nil)
+			}
+		} else {
+			resp, reqErr = safePreflight.execute(upstreamCtx, upstreamCancel, openRound)
+		}
 		durationMs := int(time.Since(start).Milliseconds())
 
 		recordMultiProxyDispatch(attemptCtx, resp, reqErr, ttftGuard)
@@ -5966,7 +5984,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			retryable := isRetryableRequestErrorForContext(c.Request.Context(), reqErr, continuousRetryPolicy)
 			shouldRetry := false
-			if retryable && safePreflight.canStart(c.Request.Context()) {
+			if hosted == nil && retryable && safePreflight.canStart(c.Request.Context()) {
 				shouldRetry = shouldRetryRequestError(reqErr, &generalRetries, maxRetries, continuousRetryPolicy)
 			}
 			if !shouldRetry && safePreflight == nil {
@@ -6074,7 +6092,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 			accountReleasedForOverflow := false
 
-			if !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
+			if hosted == nil && !invalidEncryptedContentRetried && isInvalidEncryptedContentError(resp.StatusCode, errBody) {
 				strippedRawBody, rawChanged := stripInvalidEncryptedContentFromResponsesBody(rawBody)
 				strippedCodexBody, codexChanged := stripInvalidEncryptedContentFromResponsesBody(codexBody)
 				if rawChanged || codexChanged {
@@ -6145,6 +6163,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !badRequestDecision.matched {
 				decision = h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, effectiveModel)
 				shouldRetry = safePreflight.canStart(c.Request.Context()) && shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
+			}
+			if hosted != nil && hosted.remote != nil {
+				shouldRetry = false // A PUT may already have sent video bytes. Never upload them twice.
 			}
 			httpOutcome := streamOutcome{
 				logStatusCode: resp.StatusCode, failureKind: upstreamErrorKind(resp.StatusCode, errBody, decision),
@@ -6874,7 +6895,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				// Each round keeps the same guarded account, proxy lease and output budget.
 				event := restoreMissingResponseOutputsInEvent(lastResponseData, outputCollector.Items())
-				upstreamBody, lastResponseData, videoFailure = hosted.advance(c.Request.Context(), upstreamBody, event)
+				upstreamBody, lastResponseData, videoFailure = hosted.advance(upstreamCtx, upstreamBody, event)
 				if videoFailure != nil || lastResponseData != nil {
 					break
 				}
@@ -7032,7 +7053,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			log.Printf("上游 WebSocket 1009，首包前保留账号租约并降级 HTTP (fallback_id=%s, source=%s, attempt=%d, account=%d, endpoint=/v1/responses, ws_elapsed_ms=%d): %s", wsHTTPFallback.ID(), wsHTTPFallback.Source(), attempt+1, account.ID(), wsElapsed.Milliseconds(), outcome.failureMessage)
 			continue
 		}
-		if (hosted == nil || len(hosted.calls) == 0) && safePreflight.canStart(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote || safePreflight.retryUnsafe(), c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
+		if hosted == nil && safePreflight.canStart(c.Request.Context()) && shouldTransparentRetryStreamWithBudgets(outcome, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, downstreamWrote || safePreflight.retryUnsafe(), c.Request.Context().Err(), writeErr, continuousRetryPolicy) {
 			if safePreflight != nil {
 				lastStatusCode = outcome.logStatusCode
 				lastBody = responseFailedErrorBody(terminalFailurePayload)
@@ -7198,7 +7219,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 				// The deadline owns the terminal response.
 			} else if videoFailure != nil {
-				ErrorToGinResponse(c, videoFailure)
+				c.JSON(videoFailure.StatusCode(), videoFailure.ToGinH())
 			} else if len(terminalFailurePayload) > 0 {
 				c.JSON(logStatusCode, gin.H{
 					"error": gin.H{"message": outcome.failureMessage, "type": "upstream_error"},

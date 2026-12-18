@@ -308,7 +308,7 @@ OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设�
 
 `gpt-6.3-astra` 的 Chat Completions 用户消息可混合文本、图片与 `{"type":"input_audio","input_audio":{"format":"wav","data":"<base64>"}}`。`format` 支持 `wav` / `mp3`，`data` 不带 URL 前缀。网关将其转换为 Responses 的 `input_audio.audio_url`。直接调用 Responses 时使用原生 `audio_url` 或上游可访问的 `file_id`。模型能力清单按当前 API Key 可用账号的能力取交集。
 
-**Codex OAuth 支持客户端读取和可选的本地服务端读取**，通过工具调用桥接，不是 ChatGPT 的 Video Understanding 插件。两种方式都不接受 Chat `video_url`。非本地 `file_id` 的原生 OpenAI Responses 中转保留原协议，服务端读取能力由该上游决定。
+**Codex OAuth 支持客户端读取和可选的服务端远程读取**。客户端模式由调用方解码，支持音画联合输入；服务端模式调用 OpenAI 的 `video_understanding.video_view`，仅请求画面。两种方式都不接受 Chat `video_url`。非本地 `file_id` 的原生 OpenAI Responses 中转保留原协议，服务端读取能力由该上游决定。
 
 **客户端模式**：原始文件保留在客户端，由客户端按需解码。
 
@@ -344,7 +344,7 @@ OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设�
 
 #### 可选：服务端读取 MP4（`execution=server`）
 
-管理员设置 `CODEX_SERVER_VIDEO=true` 并重启后生效，默认关闭。Docker 镜像包含 `ffmpeg` 和 `ffprobe`；直接运行二进制时需自行安装。使用已鉴权的 API Key，不支持匿名上传。仅针对本实例生成的 `file-c2av-` 文件 ID 路由到 Codex OAuth，不把整个 MP4 上传给上游；请求的 JPEG 画面和原声 WAV 会作为模型输入发送给所选账号。
+管理员设置 `CODEX_SERVER_VIDEO=true` 并重启后生效，默认关闭。仅在允许将视频交给所选 OpenAI 账号处理时开启，使用已鉴权的 API Key，不支持匿名上传。使用本实例生成的 `file-c2av-` 文件 ID 发起读取时，网关会把**完整 MP4（包括其中的音轨）**上传至所选 Codex OAuth 账号，由 `video_understanding.video_view` 按模型指定的时间段和帧率返回画面。网关不在本地解码；当前服务端桥接不向模型提供原声，需听取原声时请使用客户端模式。账号必须具备对应的文件和视频工具权限。
 
 ```python
 from pathlib import Path
@@ -358,7 +358,7 @@ try:
         tools=[{"type": "video_read", "execution": "server"}],
         input=[{"role": "user", "content": [
             {"type": "input_video_reference", "execution": "server", "file_id": clip.id},
-            {"type": "input_text", "text": "结合画面与原声描述前 10 秒。"},
+            {"type": "input_text", "text": "按时间顺序描述前 10 秒的画面变化。"},
         ]}],
     )
     print(result.output_text)
@@ -366,10 +366,10 @@ finally:
     client.files.delete(clip.id)
 ```
 
-- `POST /v1/files`：multipart，单个 `.mp4`，`purpose=user_data`，最大 32 MiB。文件在进程内暂存 15 分钟，单 Key 最多 64 个，实例合计最多 1024 个、128 MiB。`DELETE /v1/files/{file_id}` 释放暂存，不撤回已发出的媒体或中断在途读取。
-- 上传、读取、删除必须使用同一 API Key 并命中同一实例，重启、蓝绿切换或过期后需重新上传。解析时使用私有临时文件，请求结束清理。不是通用 Files API，不接受外部下载地址。
-- `POST /v1/responses`：非流式 HTTP，一条用户消息、一段视频、一个工具；不带 `previous_response_id` 或 `tool_choice`。每实例同时处理 2 个视频请求，每请求最多 4 次读取，每次最多 12 帧，单次音轨最长 120 秒，全部内联媒体总计不超过 16 MiB。模型可按需选择只听、只看或音画联合。
-- 结果包含 `video_read_call` 回执和最终回答，`usage` 汇总各次推理。首次读取后不再自动换号重放。模型需能接受所请求的媒体；原有审核策略仍然适用，不支持视频输入的审核策略可能拒绝请求。
+- `POST /v1/files`：multipart，单个 `.mp4`，`purpose=user_data`，最大 32 MiB。文件在进程内暂存 15 分钟，单 Key 最多 64 个，实例合计最多 1024 个、128 MiB。`DELETE /v1/files/{file_id}` 仅释放本地暂存，不会删除已上传至 OpenAI 的视频或中断在途读取。
+- 上传、读取、删除必须使用同一 API Key 并命中同一实例，重启、蓝绿切换或过期后需重新上传。同一个暂存 ID 发起新的读取请求时将重新上传。不是通用 Files API，不接受外部下载地址。
+- `POST /v1/responses`：非流式 HTTP，一条用户消息、一段视频、一个工具；不带 `previous_response_id` 或 `tool_choice`。每实例同时处理 2 个视频请求，每请求最多 4 次远程读取，每次最多 12 帧，返回的内联图片总计不超过 16 MiB。
+- 结果包含 `video_read_call` 回执和最终回答，`usage` 汇总各次推理。申请上传时的 401 / 429 可按原有策略重试；视频字节开始发送后不再自动换号重放。视频工具无权限、调用失败或未返回画面时返回错误，不降级为纯文本回答。原有审核策略仍然适用。
 
 ### 3. Images
 

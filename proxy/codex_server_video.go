@@ -7,23 +7,68 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-const (
-	serverVideoReads        = 4
-	serverVideoAudioSeconds = 120
-)
+const serverVideoReads = 4
 
-// The staged file and the decoder belong to a single HTTP request. Only the
-// server-generated file namespace is local; native Responses IDs stay opaque.
+type serverVideoKey struct{}
+
+// The upload and all frame reads are bound to a single selected account.
+// Native Responses file IDs remain opaque and never enter this bridge.
 type serverVideo struct {
-	decoder *videoDecoder
-	calls   []map[string]any
-	usage   json.RawMessage
+	data      []byte
+	remote    *videoRemote
+	frames    []string
+	remaining int
+	calls     []map[string]any
+	usage     json.RawMessage
+}
+
+// Validate the final payload, not only the inbound request: payload rules and
+// account headers are applied before the first upload and on every replay.
+func (s *serverVideo) beforeInference(ctx context.Context, account *auth.Account, proxyURL string, headers http.Header, body []byte) (*http.Response, error) {
+	model := gjson.GetBytes(body, "model").Str
+	generation := account.GetCredentialGeneration()
+	workspace, token := account.EffectiveAccountID(), account.GetAccessToken()
+	if account.IsRelayStyle() || account.IsCodexAgentIdentity() || token == "" || headers.Get("Authorization") != "Bearer "+token || headers.Get("ChatGPT-Account-ID") != workspace {
+		return nil, ErrBadRequest("Video reads require the selected Codex OAuth account.")
+	}
+	tools := gjson.GetBytes(body, "tools").Array()
+	if model == "" || len(tools) != 1 || tools[0].Get("type").Str != "function" || tools[0].Get("name").Str != "video_read" {
+		return nil, ErrBadRequest("Video tool changed before inference.")
+	}
+	if s.remote == nil {
+		if gjson.GetBytes(body, "tool_choice.name").Str != "video_read" {
+			return nil, ErrBadRequest("First inference requires video_read.")
+		}
+		v := &videoRemote{account: account, generation: generation, workspace: workspace, proxyURL: proxyURL, model: model}
+		return s.upload(ctx, v)
+	}
+	v := s.remote
+	if !v.current() || account != v.account || proxyURL != v.proxyURL || model != v.model || v.ref == "" {
+		return nil, ErrBadRequest("Video inference account or route changed.")
+	}
+	seen := 0
+	for _, item := range gjson.GetBytes(body, "input").Array() {
+		for _, p := range item.Get("content").Array() {
+			if p.Get("type").Str != "input_image" {
+				continue
+			}
+			if seen >= len(s.frames) || p.Get("image_url").Str != s.frames[seen] {
+				return nil, ErrBadRequest("Video frames changed before inference.")
+			}
+			seen++
+		}
+	}
+	if seen != len(s.frames) {
+		return nil, ErrBadRequest("Video frames missing before inference.")
+	}
+	return nil, nil
 }
 
 func videoHTTPFailure(ctx context.Context, resp *http.Response) []byte {
@@ -99,12 +144,7 @@ func (h *Handler) openServerVideo(c *gin.Context, raw []byte, id string) (*serve
 		err.HTTPStatus = http.StatusNotFound
 		return nil, err
 	}
-	d, err := openVideoDecoder(c.Request.Context(), data)
-	if err != nil {
-		<-h.videoSlots
-		return nil, ErrBadRequest("Cannot open MP4: " + err.Error())
-	}
-	return &serverVideo{decoder: d}, nil
+	return &serverVideo{data: data, remaining: videoFrameBudget}, nil
 }
 
 func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
@@ -112,7 +152,6 @@ func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
 	if json.Unmarshal(body, &doc) != nil {
 		return nil, ErrBadRequest("Invalid video request.")
 	}
-	d := s.decoder
 	input, _ := doc["input"].([]any)
 	found := false
 	for _, it := range input {
@@ -125,7 +164,7 @@ func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
 			}
 			clear(part)
 			part["type"] = "input_text"
-			part["text"] = fmt.Sprintf("[Attached video: duration %g seconds, %dx%d, %g fps, has_audio=%t. Inspect relevant intervals before answering. Up to %d reads, 12 frames each. For audiovisual questions request both frames and audio when available.]", d.duration, d.width, d.height, d.fps, d.hasAudio, serverVideoReads)
+			part["text"] = "[Attached video. Inspect it with video_read before answering. Only visual frames are available.]"
 			found = true
 		}
 	}
@@ -134,8 +173,14 @@ func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
 	}
 	doc["store"] = false
 	doc["parallel_tool_calls"] = false
-	doc["tools"] = []any{videoReadTool(d.hasAudio, serverVideoAudioSeconds)}
-	doc["tool_choice"] = map[string]string{"type": "function", "name": videoReadFunction}
+	doc["tools"] = []any{map[string]any{
+		"type": "function", "name": "video_read", "strict": true,
+		"description": "Inspect frames only in [start,end) seconds, starting at zero. Choose fps for at most 12 frames per call and 4 calls total. A short result may indicate end of video.",
+		"parameters": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"start", "end", "fps"}, "properties": map[string]any{
+			"start": map[string]string{"type": "number"}, "end": map[string]string{"type": "number"}, "fps": map[string]string{"type": "number"},
+		}},
+	}}
+	doc["tool_choice"] = map[string]string{"type": "function", "name": "video_read"}
 	ensureEncryptedReasoningInclude(doc)
 	b, err := json.Marshal(doc)
 	if err != nil {
@@ -157,7 +202,7 @@ func (s *serverVideo) advance(ctx context.Context, body, event []byte) (next, fi
 	for _, item := range r.Get("output").Array() {
 		switch item.Get("type").Str {
 		case "function_call":
-			if call.Exists() || item.Get("name").Str != videoReadFunction {
+			if call.Exists() || item.Get("name").Str != "video_read" {
 				return nil, nil, invalid
 			}
 			call = item
@@ -193,25 +238,36 @@ func (s *serverVideo) advance(ctx context.Context, body, event []byte) (next, fi
 	if len(s.calls) >= serverVideoReads || gjson.GetBytes(event, "type").Str != "response.completed" || (r.Get("status").Exists() && r.Get("status").Str != "completed") {
 		return nil, nil, invalid
 	}
-	v := codexClientVideo{duration: s.decoder.duration, hasAudio: s.decoder.hasAudio}
-	w, receipt := v.readCall(call, "server")
-	if receipt == nil || (w.audio && w.End-w.Start > serverVideoAudioSeconds) {
+	id := call.Get("call_id").Str
+	var args map[string]any
+	if strings.TrimSpace(id) == "" || (call.Get("status").Exists() && call.Get("status").Str != "completed") || json.Unmarshal([]byte(call.Get("arguments").Str), &args) != nil || len(args) != 3 {
 		return nil, nil, invalid
 	}
 	for _, prev := range s.calls {
-		if prev["call_id"] == receipt["call_id"] {
+		if prev["call_id"] == id {
 			return nil, nil, invalid
 		}
 	}
-	data, err := s.decoder.read(ctx, w)
+	start, startOK := args["start"].(float64)
+	end, endOK := args["end"].(float64)
+	fps, fpsOK := args["fps"].(float64)
+	if !startOK || !endOK || !fpsOK || start < 0 || end <= start || end > 36000 || !validVideoFrameRate(start, end, fps) || s.remote == nil || s.remote.ref == "" {
+		return nil, nil, invalid
+	}
+	frames, err := s.remote.view(ctx, start, end, fps, s.remaining)
 	if err != nil {
-		return nil, nil, ErrBadRequest("Cannot read requested video interval: " + err.Error())
+		return nil, nil, ErrUpstream(http.StatusBadGateway, "Video Understanding: "+err.Error(), nil)
 	}
-	parts, mediaErr := w.mediaParts(data)
-	if mediaErr != nil {
-		return nil, nil, ErrBadRequest(mediaErr.Message)
+	parts := make([]map[string]string, 0, len(frames))
+	for _, image := range frames {
+		s.remaining -= len(image)
+		parts = append(parts, map[string]string{"type": "input_image", "image_url": image})
 	}
-	s.calls = append(s.calls, receipt)
+	s.frames = append(s.frames, frames...)
+	s.calls = append(s.calls, map[string]any{
+		"type": "video_read_call", "id": "vrc_" + id, "call_id": id, "status": "completed", "execution": "server",
+		"start_seconds": start, "end_seconds": end, "modalities": []string{"frames"}, "frames": map[string]float64{"fps": fps},
+	})
 	// Keep store=false history self-contained; Codex does not accept the
 	// server-assigned IDs or display-only reasoning fields in a replay.
 	for i, item := range replay {
@@ -222,13 +278,14 @@ func (s *serverVideo) advance(ctx context.Context, body, event []byte) (next, fi
 		}
 		replay[i] = item
 	}
-	result, _ := json.Marshal(map[string]any{"type": "function_call_output", "call_id": receipt["call_id"], "output": w.summary()})
+	summary := fmt.Sprintf("%d frames in order for [%g, %g) seconds at %g fps. %d further reads available.", len(frames), start, end, fps, serverVideoReads-len(s.calls))
+	result, _ := json.Marshal(map[string]any{"type": "function_call_output", "call_id": id, "output": summary})
 	media, _ := json.Marshal(map[string]any{"role": "user", "content": parts})
 	// Append to the existing JSON array without decoding all prior media again.
 	tail, _ := json.Marshal(append(replay, result, media))
 	input := gjson.GetBytes(body, "input").Raw
 	body, _ = sjson.SetRawBytes(body, "input", []byte(input[:len(input)-1]+","+string(tail[1:])))
-	body, _ = sjson.DeleteBytes(body, "tool_choice")
+	body, _ = sjson.SetBytes(body, "tool_choice", "auto")
 	if len(s.calls) == serverVideoReads {
 		body, _ = sjson.SetBytes(body, "tool_choice", "none")
 	}

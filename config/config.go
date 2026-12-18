@@ -104,7 +104,7 @@ type Config struct {
 	BindAddress               string // 监听地址，默认 0.0.0.0（兼容 Docker / 反代 / 公网）；如需仅本机访问可设为 127.0.0.1
 	AdminSecret               string
 	AllowAnonymousV1          bool // 显式允许 /v1/* 在未配置 API Key 时无鉴权放行（默认禁止）
-	CodexServerVideo          bool // 本地暂存与按需解码 MP4，仅限已鉴权的 API Key
+	CodexServerVideo          bool // 暂存 MP4，读取时上传至所选 Codex 账号并调用 video_view
 	APIKeyAuthCacheEnabled    bool
 	MaxRequestBodySize        int
 	RequestMemoryBudgetBytes  int64 // Process-local retained HTTP/WS request body budget.

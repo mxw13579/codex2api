@@ -1011,6 +1011,11 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 			}
 			return nil, err
 		}
+		if video, _ := ctx.Value(serverVideoKey{}).(*serverVideo); video != nil {
+			if rejected, err := video.beforeInference(ctx, account, proxyURL, req.Header, requestBody); err != nil || rejected != nil {
+				return rejected, err
+			}
+		}
 		resp, err := doTracedUpstreamRequest(sendClient, req, account, proxyURL, requestBody)
 		if closeIdle != nil {
 			if resp != nil && resp.Body != nil {
