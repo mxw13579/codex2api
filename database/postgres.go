@@ -3137,6 +3137,9 @@ func (db *DB) UpdateContinuousRetryPolicy(ctx context.Context, update Continuous
 		if update.CatchAll != nil {
 			next.CatchAll = *update.CatchAll
 		}
+		if update.RejectedReplayMode != nil {
+			next.RejectedReplayMode = *update.RejectedReplayMode
+		}
 		if update.Categories != nil {
 			next.Categories = append([]string(nil), (*update.Categories)...)
 		}

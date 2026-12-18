@@ -447,6 +447,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			return newResponsesWSCloseError(websocket.ClosePolicyViolation, "prompt blocked", nil)
 		}
 	}
+	if h.checkRejectedReplay(c, auditEndpoint, model, true) {
+		return writeResponsesWSErrorForContext(c, conn, rejectedReplayError())
+	}
 	if c.GetString(promptRequestAction) == "" {
 		markPromptRequestAction(c, "allow")
 	}
@@ -1245,11 +1248,14 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 				return nil
 			}
 
-			apiErr = responsesWSUpstreamAPIError(resp.StatusCode, errBody)
-			clientErr := responsesWSClientUpstreamAPIError(apiErr, hideUpstreamErrors)
 			if !claimContinuousRetrySuccessContext(c.Request.Context()) {
 				return errResponsesWSClientGone
 			}
+			if refusal := responsesWSRequestRejection(resp.StatusCode, errBody, hideUpstreamErrors); refusal != nil {
+				return writeResponsesWSErrorForContext(c, conn, refusal)
+			}
+			apiErr = responsesWSUpstreamAPIError(resp.StatusCode, errBody)
+			clientErr := responsesWSClientUpstreamAPIError(apiErr, hideUpstreamErrors)
 			_ = writeResponsesWSErrorForContext(c, conn, clientErr)
 			return newResponsesWSCloseError(websocket.CloseTryAgainLater, clientErr.Message, apiErr)
 		}
@@ -1622,6 +1628,13 @@ func (h *Handler) streamResponsesWSUpstream(
 			}
 			return !isResponsesSuccessTerminalEvent(eventType)
 		}
+		if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+			terminalFailurePayload = terminalUpstreamErrorPayload(data)
+			terminalFailureEventType = eventType
+			gotTerminal, abortedForErrorClose = true, true
+			pendingFirstTokenMessages = nil
+			return false
+		}
 		standaloneErrorAfterOutput := eventType == "error" && wroteAnyBody
 		if !contentTokenSeen && !wroteAnyBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 			preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
@@ -1989,6 +2002,14 @@ func (h *Handler) streamResponsesWSUpstream(
 	if writeErr != nil {
 		return errResponsesWSClientGone
 	}
+	if !downstreamWrote && len(terminalFailurePayload) > 0 && (abortedForErrorClose || hideUpstreamErrors) {
+		if refusal := responsesWSRequestRejection(outcome.logStatusCode, responseFailedErrorBody(terminalFailurePayload), hideUpstreamErrors); refusal != nil {
+			if !claimContinuousRetrySuccessContext(c.Request.Context()) {
+				return errResponsesWSClientGone
+			}
+			return writeResponsesWSErrorForContext(c, conn, refusal)
+		}
+	}
 	if abortedForErrorClose && !downstreamWrote {
 		// 首 token 前上游失败且未向客户端写过任何帧:发结构化 error 帧后按错误类别
 		// 关闭连接,避免下游把"正常收尾的会话"当成功并按预估 input token 计费。
@@ -2214,6 +2235,18 @@ func writeResponsesWSRecordedError(c *gin.Context, conn *websocket.Conn, apiErr 
 		observePromptResponseWS(c, payload, err)
 	}
 	return err
+}
+
+// A rejected turn is not a transport outage. Hiding provider diagnostics must
+// not turn a deterministic 400 into a retryable server error/disconnect.
+func responsesWSRequestRejection(status int, body []byte, hide bool) *api.APIError {
+	if classifyRejectedReplay(status, body) == "" || upstreamCyberPolicyCode(body) != "" {
+		return nil
+	}
+	if hide {
+		return api.NewAPIError(api.ErrCodeInvalidRequest, "Request rejected by the upstream provider. Please review the request before retrying.", api.ErrorTypeInvalidRequest)
+	}
+	return responsesWSUpstreamAPIError(http.StatusBadRequest, body)
 }
 
 func responsesWSClientUpstreamAPIError(apiErr *api.APIError, hideUpstreamErrors bool) *api.APIError {

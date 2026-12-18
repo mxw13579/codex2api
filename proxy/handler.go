@@ -77,6 +77,7 @@ type Handler struct {
 	responsesWSSessionPreemptions responsesWSSessionPreemptRegistry
 	// 会话锁 / 指纹冷却的内存索引与共享缓存协调（见 prompt_conversation_lock.go），首次使用时创建。
 	promptLockRuntime atomic.Pointer[promptConversationLockRuntime]
+	rejectedReplays   *rejectedReplayCache
 	// continuousRetryReplayFactory injects bounded replay failures in tests
 	// without changing process-wide limits or TMPDIR.
 	// continuousRetryReplayFactory 在测试中注入有界回放失败，不修改进程级限制或 TMPDIR。
@@ -1479,6 +1480,7 @@ func NewHandler(store *auth.Store, db *database.DB, cfg *config.Config, deviceCf
 	if cfg != nil && cfg.CodexServerVideo {
 		handler.videoSlots = make(chan struct{}, 2)
 	}
+	handler.rejectedReplays = newRejectedReplayCache()
 	handler.liveStore = newLiveCallStore(handler)
 	return handler
 }
@@ -1772,6 +1774,9 @@ func populateInternalUsageMetaFromContext(c *gin.Context, input *database.UsageL
 }
 
 func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInput) {
+	if h.rejectedReplays != nil && input.StatusCode == http.StatusOK && !input.IsRetryAttempt && input.AttemptIndex > 0 {
+		h.rejectedReplays.success(c)
+	}
 	applyDaybreakUsageModel(c, input)
 	populateAPIKeyMetaFromContext(c, input)
 	populateInternalUsageMetaFromContext(c, input)
@@ -2432,6 +2437,8 @@ func classifyTransportFailure(err error) string {
 
 func classifyHTTPFailure(statusCode int, body []byte) string {
 	switch {
+	case classifyRejectedReplay(statusCode, body) != "":
+		return "" // 请求被明确拒绝，不是账号故障
 	case statusCode == http.StatusBadRequest && isCodexModelUnsupportedError(body):
 		return "" // 套餐不支持该模型，只做 (账号, 模型) 冷却，不计入账号健康度
 	case statusCode == http.StatusUnauthorized:
@@ -3782,7 +3789,7 @@ func isRetryableStatus(code int) bool {
 
 func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rateLimitRetries *int, maxGeneralRetries, maxRateLimitRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
+	if upstreamRequestRejected(statusCode, body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -3812,7 +3819,7 @@ func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rat
 
 func shouldRetryRequestError(err error, generalRetries *int, maxGeneralRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicyError(err) {
+	if upstreamRequestRejectedError(err) {
 		return false
 	}
 	if _, body, ok := continuousRetryHTTPErrorDetails(err); ok && isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -3859,7 +3866,7 @@ func isRetryableRequestErrorForContext(ctx context.Context, err error, policies 
 		return false
 	}
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicyError(err) {
+	if upstreamRequestRejectedError(err) {
 		return false
 	}
 	if _, body, ok := continuousRetryHTTPErrorDetails(err); ok && isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -4361,7 +4368,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		api.SendMissingFieldError(c, "model")
 		return
 	}
-	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses", model) {
+	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses", model) || h.rejectReplayHTTP(c, "/v1/responses", model) {
 		return
 	}
 
@@ -5499,6 +5506,12 @@ func (h *Handler) Responses(c *gin.Context) {
 						gotTerminal = true
 						preContentErrorCandidate = nil
 					}
+					if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+						terminalFailurePayload = terminalUpstreamErrorPayload(data)
+						gotTerminal, abortedForHTTPError = true, true
+						pendingFirstTokenEvents.Reset()
+						return false
+					}
 					// In continuous-retry mode `wroteAnyBody` refers to the private
 					// attempt replay, not bytes visible to the client. Keep standalone
 					// error frames private as well; writing them to c.Writer would leak
@@ -6531,6 +6544,12 @@ func (h *Handler) Responses(c *gin.Context) {
 					gotTerminal = true
 					preContentErrorCandidate = nil
 				}
+				if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+					terminalFailurePayload = terminalUpstreamErrorPayload(data)
+					gotTerminal, abortedForHTTPError = true, true
+					pendingFirstTokenEvents.Reset()
+					return false
+				}
 				// `wroteAnyBody` counts bytes in the private attempt replay while
 				// continuous retry is enabled. A standalone event:error must never
 				// bypass that replay and reach the client directly.
@@ -7382,7 +7401,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		sendImageOnlyModelError(c, model)
 		return
 	}
-	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses/compact", model) {
+	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/responses/compact", model) || h.rejectReplayHTTP(c, "/v1/responses/compact", model) {
 		return
 	}
 
@@ -8412,7 +8431,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		})
 		return
 	}
-	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/chat/completions", model) {
+	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/chat/completions", model) || h.rejectReplayHTTP(c, "/v1/chat/completions", model) {
 		return
 	}
 
@@ -9215,6 +9234,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					committedBeforeFailure = streamAttempt.downstreamWrote(wroteAnyBody)
 				}
 				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
+				if !visibleBody && preContentRequestRejection(eventType, data) {
+					terminalFailurePayload = terminalUpstreamErrorPayload(data)
+					gotTerminal, abortedForHTTPError = true, true
+					pendingFirstTokenChunks.Reset()
+					return false
+				}
 				if eventType == "error" && continuousRetryBuffersAttempts(continuousRetryPolicy) {
 					// Keep stream errors inside the private attempt replay. The outer
 					// loop decides whether to discard and rotate accounts.

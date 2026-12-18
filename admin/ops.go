@@ -430,6 +430,7 @@ func (h *Handler) GetOpsOverview(c *gin.Context) {
 		ResponseCacheWriter: proxy.GetResponseCacheWriterSnapshot(),
 		RequestMemory:       security.GetRequestMemorySnapshot(),
 		APIKeyAuthCache:     h.authCacheProxy.APIKeyAuthCacheStats(),
+		RejectedReplay:      h.authCacheProxy.RejectedReplayStats(),
 		UpdatedAt:           time.Now().Format(time.RFC3339),
 		UptimeSeconds:       int64(time.Since(h.startedAt).Seconds()),
 		DatabaseDriver:      h.databaseDriver,

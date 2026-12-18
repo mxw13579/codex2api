@@ -144,6 +144,7 @@ type opsOverviewResponse struct {
 	ResponseCacheWriter proxy.ResponseCacheWriterSnapshot `json:"response_cache_writer"`
 	RequestMemory       security.RequestMemorySnapshot    `json:"request_memory"`
 	APIKeyAuthCache     proxy.APIKeyAuthCacheStats        `json:"api_key_auth_cache"`
+	RejectedReplay      proxy.RejectedReplayStats         `json:"rejected_replay"`
 	UpdatedAt           string                            `json:"updated_at"`
 	UptimeSeconds       int64                             `json:"uptime_seconds"`
 	DatabaseDriver      string                            `json:"database_driver"`

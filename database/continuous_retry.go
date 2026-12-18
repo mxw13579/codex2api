@@ -14,6 +14,7 @@ import (
 type ContinuousRetryPolicy struct {
 	Enabled            bool     `json:"enabled"`
 	CatchAll           bool     `json:"catch_all"`
+	RejectedReplayMode string   `json:"rejected_replay_mode"` // Independent of the internal retry switch.
 	Categories         []string `json:"categories"`
 	StatusCodes        []int    `json:"status_codes"`
 	ErrorCodes         []string `json:"error_codes"`
@@ -25,6 +26,7 @@ type ContinuousRetryPolicy struct {
 type ContinuousRetryPolicyUpdate struct {
 	Enabled            *bool
 	CatchAll           *bool
+	RejectedReplayMode *string
 	Categories         *[]string
 	StatusCodes        *[]int
 	ErrorCodes         *[]string
@@ -61,8 +63,9 @@ var continuousRetryCategories = map[string]struct{}{
 // selection in the admin UI.
 func DefaultContinuousRetryPolicy() ContinuousRetryPolicy {
 	return ContinuousRetryPolicy{
-		Enabled:  false,
-		CatchAll: false,
+		Enabled:            false,
+		CatchAll:           false,
+		RejectedReplayMode: "observe",
 		Categories: []string{
 			ContinuousRetryCategoryTransport,
 			ContinuousRetryCategoryHTTP429,
@@ -88,6 +91,10 @@ func NormalizeContinuousRetryPolicy(policy ContinuousRetryPolicy) ContinuousRetr
 	}
 	if !policy.Enabled {
 		policy.CatchAll = false
+	}
+	// Existing installations have no replay field. Never enable blocking implicitly.
+	if policy.RejectedReplayMode != "off" && policy.RejectedReplayMode != "block" {
+		policy.RejectedReplayMode = "observe"
 	}
 	categorySet := make(map[string]struct{}, len(policy.Categories))
 	for _, raw := range policy.Categories {

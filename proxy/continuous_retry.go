@@ -56,10 +56,8 @@ func continuousRetryHTTPSelected(policy database.ContinuousRetryPolicy, status i
 	if !policy.Enabled {
 		return false
 	}
-	// 明确的上游 CYB 是请求级安全终态；即使开启 catch-all 也不能换号重放。
-	// An explicit upstream CYB is a request-level safety terminal and must not
-	// rotate accounts even when catch-all is enabled.
-	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
+	// 请求级拒绝即使在 catch-all 下也不能换号重放。
+	if upstreamRequestRejected(status, body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -100,7 +98,7 @@ func continuousRetryLimitForRequestError(err error, generalLimit int, policies .
 	if isContinuousRetryLocalFailure(err) {
 		return generalLimit
 	}
-	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
+	if upstreamRequestRejectedError(err) || isInvalidInputImageRequestError(err) {
 		return generalLimit
 	}
 	if status, body, ok := continuousRetryHTTPErrorDetails(err); ok {
@@ -139,12 +137,24 @@ func continuousRetryHTTPErrorDetails(err error) (int, []byte, bool) {
 	return status, upstreamErr.UpstreamErrorBody(), true
 }
 
-// isExplicitUpstreamCyberPolicyError also inspects statusless structured
-// upstream errors. Their status cannot participate in HTTP selection, but the
-// machine-readable CYB body must still retain hard-stop precedence.
-func isExplicitUpstreamCyberPolicyError(err error) bool {
+// Also inspect structured handshake errors without an HTTP status.
+func upstreamRequestRejectedError(err error) bool {
 	var upstreamErr continuousRetryHTTPError
-	return errors.As(err, &upstreamErr) && isExplicitUpstreamCyberPolicy(upstreamErr.UpstreamErrorBody())
+	return errors.As(err, &upstreamErr) && upstreamRequestRejected(upstreamErr.UpstreamStatusCode(), upstreamErr.UpstreamErrorBody())
+}
+
+func upstreamRequestRejected(status int, payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	body := responseFailedErrorBody(payload)
+	return upstreamCyberPolicyCode(body) != "" || classifyRejectedReplay(status, body) != ""
+}
+
+func streamRequestRejected(outcome streamOutcome, payload []byte) bool {
+	return strings.EqualFold(strings.TrimSpace(outcome.failureKind), "cyber_policy") ||
+		upstreamRequestRejected(outcome.logStatusCode, payload) ||
+		(!sameRequestBodyBuffer(payload, outcome.failurePayload) && upstreamRequestRejected(outcome.logStatusCode, outcome.failurePayload))
 }
 
 func continuousRetryRequestErrorSelected(policy database.ContinuousRetryPolicy, err error) bool {
@@ -154,7 +164,7 @@ func continuousRetryRequestErrorSelected(policy database.ContinuousRetryPolicy, 
 	if errors.Is(err, errContinuousRetryDeadlineExceeded) || isContinuousRetryLocalFailure(err) {
 		return false
 	}
-	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
+	if upstreamRequestRejectedError(err) || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	status, body, ok := continuousRetryHTTPErrorDetails(err)
@@ -181,7 +191,7 @@ func continuousRetryStreamSelected(outcome streamOutcome, payload []byte, eventT
 	if isInvalidInputImagePayload(payload) || isInvalidInputImagePayload(outcome.failurePayload) {
 		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(outcome.failureKind), "cyber_policy") || isExplicitUpstreamCyberPolicy(payload) || isExplicitUpstreamCyberPolicy(outcome.failurePayload) {
+	if streamRequestRejected(outcome, payload) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(payload) && !policy.CatchesAllUpstreamFailures() {
@@ -283,7 +293,7 @@ func continuousRetryStreamFailureSelected(outcome streamOutcome, payload []byte,
 	if isInvalidInputImagePayload(payload) || isInvalidInputImagePayload(outcome.failurePayload) {
 		return false
 	}
-	if isExplicitUpstreamCyberPolicy(payload) || isExplicitUpstreamCyberPolicy(outcome.failurePayload) || strings.EqualFold(strings.TrimSpace(outcome.failureKind), "cyber_policy") {
+	if streamRequestRejected(outcome, payload) {
 		return false
 	}
 	return outcome.penalize || continuousRetryStreamSelected(outcome, payload, eventType, policies...)
@@ -307,8 +317,8 @@ func isContextRetryError(payload []byte) bool {
 
 // isExplicitUpstreamSafetyPolicy identifies deterministic provider safety
 // refusals so selective policies do not accidentally turn a broad 4xx/5xx
-// category into an endless loop. Catch-all may still select non-CYB refusals,
-// while explicit cyber_policy always remains a hard stop. Match structured
+// category into an endless loop. Catch-all can select only refusals that
+// are not already terminal under upstreamRequestRejected. Match structured
 // machine codes only so a harmless mention of "content policy" in an error
 // message cannot disable a genuinely recoverable selective retry.
 // 这里只匹配结构化机器码，不扫描自由文本 message，避免误伤可恢复故障。

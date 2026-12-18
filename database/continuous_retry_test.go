@@ -117,6 +117,7 @@ func TestContinuousRetryPolicyEncodeParseRoundTrip(t *testing.T) {
 		StatusCodes:        []int{403, 404},
 		ErrorCodes:         []string{"forbidden"},
 		MaxDurationSeconds: 75,
+		RejectedReplayMode: "block",
 	}
 	raw := EncodeContinuousRetryPolicy(want)
 	got := ParseContinuousRetryPolicy(raw)
@@ -126,10 +127,16 @@ func TestContinuousRetryPolicyEncodeParseRoundTrip(t *testing.T) {
 	if strings.Join(intsToStrings(got.StatusCodes), ",") != "403,404" || strings.Join(got.ErrorCodes, ",") != "forbidden" {
 		t.Fatalf("round-trip selectors = %#v", got)
 	}
+	if got.RejectedReplayMode != want.RejectedReplayMode {
+		t.Fatalf("round-trip replay mode = %q", got.RejectedReplayMode)
+	}
 	if got.MaxDurationSeconds != want.MaxDurationSeconds {
 		t.Fatalf("round-trip max duration = %d, want %d", got.MaxDurationSeconds, want.MaxDurationSeconds)
 	}
 	legacy := ParseContinuousRetryPolicy(`{"enabled":true,"categories":["transport"]}`)
+	if legacy.RejectedReplayMode != "observe" || DefaultContinuousRetryPolicy().RejectedReplayMode != "observe" {
+		t.Fatal("legacy and new settings must default to observation only")
+	}
 	if legacy.MaxDurationSeconds != DefaultContinuousRetryMaxDurationSeconds {
 		t.Fatalf("legacy max duration = %d, want default", legacy.MaxDurationSeconds)
 	}

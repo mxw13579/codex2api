@@ -492,7 +492,7 @@ func TestResponsesContinuousRetryCatchAllRotatesAndRepeatsPool(t *testing.T) {
 		if attempt == 2 {
 			_, _ = io.WriteString(w, `data: {"type":"codex.rate_limits","plan_type":"plus"}`+"\n\n")
 			_, _ = io.WriteString(w, `data: {"type":"response.output_text.delta","delta":"failed-attempt-partial"}`+"\n\n")
-			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","status_code":400,"error":{"code":"content_policy_violation","message":"must stay upstream"}}}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"type":"response.failed","response":{"status":"failed","status_code":400,"error":{"code":"future_unknown_stream_failure","message":"must stay upstream"}}}`+"\n\n")
 			return
 		}
 		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_catch_all_recovered","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`+"\n\n")

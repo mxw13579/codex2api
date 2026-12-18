@@ -58,6 +58,7 @@ type promptRequestSecurityContext struct {
 	// audit session_hash all read this same value.
 	sessionSignal      string
 	sessionSignalReady bool
+	replay             *rejectedReplayRequest
 }
 
 func normalizePromptCompactionHistory(c *gin.Context, body []byte) []byte {

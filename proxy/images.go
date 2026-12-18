@@ -2478,7 +2478,7 @@ func shouldRetryImageStreamError(err error, generalRetries *int, maxGeneralRetri
 	if isImageStreamTerminalLocalError(err) {
 		return false
 	}
-	if isExplicitUpstreamCyberPolicyError(err) || isInvalidInputImageRequestError(err) {
+	if upstreamRequestRejectedError(err) || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if payload := imageResponseFailedPayload(err); len(payload) > 0 &&
@@ -2525,7 +2525,7 @@ func shouldRetryImageStreamError(err error, generalRetries *int, maxGeneralRetri
 	// Continuous selection is opt-in. Only this branch may apply the new
 	// structured refusal/quota guards and bypass the ordinary image cap.
 	if payload := imageResponseFailedPayload(err); len(payload) > 0 {
-		if isExplicitUpstreamCyberPolicy(payload) {
+		if upstreamRequestRejected(responseFailedStatusCode(payload), payload) {
 			return false
 		}
 		if isExplicitUpstreamSafetyPolicy(payload) && !policy.CatchesAllUpstreamFailures() {

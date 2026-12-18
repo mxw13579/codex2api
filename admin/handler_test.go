@@ -1710,6 +1710,46 @@ func TestUpdateSettingsPersistsAutoActivate5hWindow(t *testing.T) {
 	}
 }
 
+func TestRejectedReplaySettingsHotUpdate(t *testing.T) {
+	h, db, _ := newTransient429SettingsAdminHandler(t)
+	gateway := proxy.NewHandler(h.store, db, nil, nil)
+	check := func(w *httptest.ResponseRecorder, mode string, retry bool) {
+		t.Helper()
+		var got settingsResponse
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("invalid settings response, status %d", w.Code)
+		}
+		if got.RejectedReplayMode != mode || got.ContinuousRetryEnabled != retry || gateway.RejectedReplayStats().Mode != mode {
+			t.Fatalf("response mode=%q retry=%t runtime=%q; want %q retry=%t", got.RejectedReplayMode, got.ContinuousRetryEnabled, gateway.RejectedReplayStats().Mode, mode, retry)
+		}
+	}
+	check(invokeTransient429SettingsAdmin(h, http.MethodGet, ""), "observe", false)
+	for _, step := range []struct {
+		body, mode string
+		retry      bool
+	}{
+		{`{"rejected_replay_mode":"block"}`, "block", false},
+		{`{"continuous_retry_enabled":true}`, "block", true},
+		{`{"rejected_replay_mode":"off"}`, "off", true},
+		{`{"rejected_replay_mode":"observe"}`, "observe", true},
+	} {
+		check(invokeTransient429SettingsAdmin(h, http.MethodPut, step.body), step.mode, step.retry)
+		check(invokeTransient429SettingsAdmin(h, http.MethodGet, ""), step.mode, step.retry)
+		stored, err := db.GetSystemSettings(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := database.ParseContinuousRetryPolicy(stored.ContinuousRetryPolicy); p.RejectedReplayMode != step.mode || p.Enabled != step.retry {
+			t.Fatalf("unexpected persisted policy: %+v", p)
+		}
+	}
+	bad := invokeTransient429SettingsAdmin(h, http.MethodPut, `{"rejected_replay_mode":"invalid","continuous_retry_enabled":false}`)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid mode accepted: %d", bad.Code)
+	}
+	check(invokeTransient429SettingsAdmin(h, http.MethodGet, ""), "observe", true)
+}
+
 func TestUpdateSettingsResponseIncludesRetrySettings(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

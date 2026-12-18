@@ -197,20 +197,20 @@ func TestContinuousRetrySelectivePolicyNeverSelectsStructuredSafetyRefusals(t *t
 	}
 }
 
-func TestContinuousRetryCatchAllSelectsStructuredUpstreamSafetyRefusals(t *testing.T) {
+func TestContinuousRetryCatchAllStopsAtContentPolicyViolation(t *testing.T) {
 	policy := database.ContinuousRetryPolicy{Enabled: true, CatchAll: true}
 	body := []byte(`{"error":{"code":"content_policy_violation","message":"blocked"}}`)
-	if !continuousRetryHTTPSelected(policy, http.StatusForbidden, body) {
-		t.Fatal("catch-all did not select a structured upstream safety HTTP failure")
+	if continuousRetryHTTPSelected(policy, http.StatusForbidden, body) {
+		t.Fatal("catch-all selected a content policy HTTP rejection")
 	}
 	outcome := classifyResponseFailedOutcome([]byte(`{"type":"response.failed","response":{"status_code":400,"error":{"code":"content_policy_violation"}}}`))
-	if !continuousRetryStreamSelected(outcome, outcome.failurePayload, "response.failed", policy) {
-		t.Fatal("catch-all did not select a structured upstream safety stream failure")
+	if continuousRetryStreamSelected(outcome, outcome.failurePayload, "response.failed", policy) {
+		t.Fatal("catch-all selected a content policy stream rejection")
 	}
 	err := continuousRetryTestHTTPError{status: http.StatusForbidden, body: body}
 	general := 0
-	if !shouldRetryRequestError(err, &general, 0, policy) {
-		t.Fatal("catch-all did not select a structured upstream safety handshake failure")
+	if shouldRetryRequestError(err, &general, -1, policy) {
+		t.Fatal("catch-all selected a content policy handshake rejection")
 	}
 }
 

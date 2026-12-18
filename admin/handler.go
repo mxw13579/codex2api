@@ -9726,6 +9726,7 @@ type settingsResponse struct {
 	BadRequestRetryEnabled            bool     `json:"bad_request_retry_enabled"`
 	BadRequestRetryMaxRetries         int      `json:"bad_request_retry_max_retries"`
 	BadRequestRetrySwitchAccount      bool     `json:"bad_request_retry_switch_account"`
+	RejectedReplayMode                string   `json:"rejected_replay_mode"`
 	ContinuousRetryEnabled            bool     `json:"continuous_retry_enabled"`
 	ContinuousRetryCatchAll           bool     `json:"continuous_retry_catch_all"`
 	ContinuousRetryCategories         []string `json:"continuous_retry_categories"`
@@ -9910,6 +9911,7 @@ type updateSettingsReq struct {
 	BadRequestRetryEnabled              *bool                            `json:"bad_request_retry_enabled"`
 	BadRequestRetryMaxRetries           *int                             `json:"bad_request_retry_max_retries"`
 	BadRequestRetrySwitchAccount        *bool                            `json:"bad_request_retry_switch_account"`
+	RejectedReplayMode                  *string                          `json:"rejected_replay_mode"`
 	ContinuousRetryEnabled              *bool                            `json:"continuous_retry_enabled"`
 	ContinuousRetryCatchAll             *bool                            `json:"continuous_retry_catch_all"`
 	ContinuousRetryCategories           *[]string                        `json:"continuous_retry_categories"`
@@ -10640,6 +10642,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	badRequestRetryPolicy := h.store.GetBadRequestRetryPolicy()
 	c.JSON(http.StatusOK, settingsResponse{
+		RejectedReplayMode:                  continuousRetryPolicy.RejectedReplayMode,
 		BadRequestRetryEnabled:              badRequestRetryPolicy.Enabled,
 		BadRequestRetryMaxRetries:           badRequestRetryPolicy.MaxRetries,
 		BadRequestRetrySwitchAccount:        badRequestRetryPolicy.SwitchAccount,
@@ -10852,6 +10855,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if mode := req.RejectedReplayMode; mode != nil && *mode != "off" && *mode != "observe" && *mode != "block" {
+		writeError(c, http.StatusBadRequest, "rejected_replay_mode 必须是 off、observe 或 block")
 		return
 	}
 	if value := req.BadRequestRetryMaxRetries; value != nil && (*value < 0 || *value > database.MaxBadRequestRetryMaxRetries) {
@@ -11203,6 +11210,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	badRequestRetryChanged := req.BadRequestRetryEnabled != nil || req.BadRequestRetryMaxRetries != nil || req.BadRequestRetrySwitchAccount != nil
 	continuousRetryUpdate := database.ContinuousRetryPolicyUpdate{
+		RejectedReplayMode: req.RejectedReplayMode,
 		Enabled:            req.ContinuousRetryEnabled,
 		CatchAll:           req.ContinuousRetryCatchAll,
 		Categories:         req.ContinuousRetryCategories,
@@ -11210,7 +11218,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ErrorCodes:         req.ContinuousRetryErrorCodes,
 		MaxDurationSeconds: req.ContinuousRetryMaxDurationSeconds,
 	}
-	continuousRetryChanged := req.ContinuousRetryEnabled != nil || req.ContinuousRetryCatchAll != nil || req.ContinuousRetryCategories != nil || req.ContinuousRetryStatusCodes != nil || req.ContinuousRetryErrorCodes != nil || req.ContinuousRetryMaxDurationSeconds != nil
+	continuousRetryChanged := req.RejectedReplayMode != nil || req.ContinuousRetryEnabled != nil || req.ContinuousRetryCatchAll != nil || req.ContinuousRetryCategories != nil || req.ContinuousRetryStatusCodes != nil || req.ContinuousRetryErrorCodes != nil || req.ContinuousRetryMaxDurationSeconds != nil
 	utlsShutdownTimeoutMinutes := persistedUTLSShutdownTimeoutMinutes
 	autoResetCreditsChanged := (req.AutoResetCreditsOnExhaustionEnabled != nil && *req.AutoResetCreditsOnExhaustionEnabled != persistedAutoResetCreditsOnExhaustionEnabled) ||
 		(req.AutoResetCreditsEnabled != nil && *req.AutoResetCreditsEnabled != persistedAutoResetCreditsEnabled) ||
@@ -12400,7 +12408,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 				current.ContinuousRetryPolicy = continuousRetryPolicy
 				return current
 			})
-			log.Printf("设置已更新: continuous_retry enabled=%t catch_all=%t categories=%d status_codes=%d error_codes=%d", continuousRetryPolicy.Enabled, continuousRetryPolicy.CatchAll, len(continuousRetryPolicy.Categories), len(continuousRetryPolicy.StatusCodes), len(continuousRetryPolicy.ErrorCodes))
+			log.Printf("设置已更新: continuous_retry enabled=%t catch_all=%t rejected_replay_mode=%s categories=%d status_codes=%d error_codes=%d", continuousRetryPolicy.Enabled, continuousRetryPolicy.CatchAll, continuousRetryPolicy.RejectedReplayMode, len(continuousRetryPolicy.Categories), len(continuousRetryPolicy.StatusCodes), len(continuousRetryPolicy.ErrorCodes))
 		}
 		if promptFilterChanged {
 			if err := h.store.SetPromptFilterConfigWithAdvancedRaw(promptFilterCfg, promptFilterAdvancedRaw); err != nil {
@@ -12549,6 +12557,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 
 	c.JSON(http.StatusOK, settingsResponse{
+		RejectedReplayMode:                  continuousRetryPolicy.RejectedReplayMode,
 		BadRequestRetryEnabled:              badRequestRetryPolicy.Enabled,
 		BadRequestRetryMaxRetries:           badRequestRetryPolicy.MaxRetries,
 		BadRequestRetrySwitchAccount:        badRequestRetryPolicy.SwitchAccount,

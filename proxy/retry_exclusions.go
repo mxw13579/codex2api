@@ -165,7 +165,7 @@ func (r *retryAccountExclusions) MarkTransportFailure(accountID int64, retryLimi
 // been promoted to unlimited by the policy even though the legacy transport
 // classifier only sees a generic dial error.
 func (r *retryAccountExclusions) MarkRequestFailure(accountID int64, err error, retryLimit int, policies ...database.ContinuousRetryPolicy) {
-	if isExplicitUpstreamCyberPolicyError(err) {
+	if upstreamRequestRejectedError(err) {
 		r.MarkHard(accountID)
 		return
 	}
@@ -193,7 +193,7 @@ func (r *retryAccountExclusions) MarkRequestFailure(accountID int64, err error, 
 // the lifetime of the request, while allowing genuinely recoverable failures
 // to participate in another pool cycle when continuous retry is enabled.
 func (r *retryAccountExclusions) MarkHTTPFailure(accountID int64, statusCode int, body []byte, generalLimit, rateLimit int, policies ...database.ContinuousRetryPolicy) {
-	if isExplicitUpstreamCyberPolicy(body) {
+	if upstreamRequestRejected(statusCode, body) {
 		r.MarkHard(accountID)
 		return
 	}
@@ -219,7 +219,7 @@ func (r *retryAccountExclusions) MarkStreamFailure(accountID int64, outcome stre
 
 func (r *retryAccountExclusions) MarkStreamFailureForEvent(accountID int64, outcome streamOutcome, eventType string, generalLimit, rateLimit int, policies ...database.ContinuousRetryPolicy) {
 	failureKind := strings.ToLower(strings.TrimSpace(outcome.failureKind))
-	if failureKind == "cyber_policy" || isExplicitUpstreamCyberPolicy(outcome.failurePayload) {
+	if streamRequestRejected(outcome, outcome.failurePayload) {
 		r.MarkHard(accountID)
 		return
 	}

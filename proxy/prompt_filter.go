@@ -479,6 +479,13 @@ func applyVerifiedNewAPIAuditMeta(policyContext verifiedNewAPIPolicyContext, inp
 func (h *Handler) logUpstreamCyberPolicy(c *gin.Context, endpoint string, model string, body []byte, attempts ...upstreamCyberPolicyAttempt) (string, bool) {
 	errorCode := upstreamCyberPolicyCode(body)
 	if errorCode == "" {
+		// The same terminal hook sees HTTP errors and unwrapped SSE/WS failures.
+		// Exact replay suppression is not a CYB incident or a user strike.
+		if h.rejectedReplays != nil && len(attempts) > 0 {
+			if kind := classifyRejectedReplay(attempts[0].StatusCode, body); kind != "" {
+				h.rejectedReplays.record(c, kind)
+			}
+		}
 		return "", false
 	}
 	attempt := upstreamCyberPolicyAttempt{}
