@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"container/list"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"reflect"
@@ -79,6 +81,10 @@ type openAIToolFunc struct {
 
 // openAIContentPart 表示多部分内容中的一项
 type openAIContentPart struct {
+	InputAudio *struct {
+		Format string `json:"format"`
+		Data   string `json:"data"`
+	} `json:"input_audio,omitempty"`
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL *struct {
@@ -1880,7 +1886,10 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req, normalizeReasoningEffortForModel(req.ReasoningEffort, req.Model))
+	out, err := buildChatResponsesRequest(req, normalizeReasoningEffortForModel(req.ReasoningEffort, req.Model))
+	if err != nil {
+		return nil, err
+	}
 	if access := gjson.GetBytes(rawJSON, "access_programs"); access.Exists() {
 		out["access_programs"] = json.RawMessage(access.Raw)
 	}
@@ -1901,7 +1910,10 @@ func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
 	if err := validateChatCompletionFunctionNames(req); err != nil {
 		return nil, err
 	}
-	out := buildChatResponsesRequest(req, normalizeLegacyReasoningEffort(req.ReasoningEffort, req.Model))
+	out, err := buildChatResponsesRequest(req, normalizeLegacyReasoningEffort(req.ReasoningEffort, req.Model))
+	if err != nil {
+		return nil, err
+	}
 	// Rebuild tools and structured output without Codex-only schema cleanup.
 	if len(req.Tools) > 0 {
 		if tools := convertChatToolsToResponsesForGrok(req.Tools); len(tools) > 0 {
@@ -1999,7 +2011,7 @@ func sanitizeChatCompletionToolHistory(req openAIRequest) openAIRequest {
 	return req
 }
 
-func buildChatResponsesRequest(req openAIRequest, effort string) map[string]any {
+func buildChatResponsesRequest(req openAIRequest, effort string) (map[string]any, error) {
 	// 构建输出 map（只包含 Codex 需要的字段）
 	out := map[string]any{
 		"model":   req.Model,
@@ -2009,7 +2021,11 @@ func buildChatResponsesRequest(req openAIRequest, effort string) map[string]any 
 	}
 
 	// 1. messages → input
-	out["input"] = convertMessagesToInputSlice(req.Messages)
+	input, err := convertMessagesToInputSlice(req.Messages)
+	if err != nil {
+		return nil, err
+	}
+	out["input"] = input
 	normalizeResponsesContentPartTypes(out)
 	normalizeResponsesInputMessageContent(out)
 	normalizeResponsesInputItemIDs(out)
@@ -2064,7 +2080,7 @@ func buildChatResponsesRequest(req openAIRequest, effort string) map[string]any 
 		}
 	}
 
-	return out
+	return out, nil
 }
 
 func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
@@ -2948,7 +2964,7 @@ func upstreamServiceTier(tier string) (string, bool) {
 }
 
 // convertMessagesToInputSlice 将 OpenAI messages 转换为 Codex input 数组（纯内存操作，零中间序列化）
-func convertMessagesToInputSlice(messages []openAIMessage) []any {
+func convertMessagesToInputSlice(messages []openAIMessage) ([]any, error) {
 	input := make([]any, 0, len(messages))
 	customCalls := make(map[string]bool)
 	for _, message := range messages {
@@ -2958,7 +2974,20 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 			}
 		}
 	}
-	for _, m := range messages {
+	for i, m := range messages {
+		var parts []any
+		if m.Role == "tool" || (m.Role == "assistant" && len(m.ToolCalls) > 0) {
+			// These history paths bypass content conversion; never flatten audio into text.
+			if chatContentHasInputAudio(m.Content) {
+				return nil, fmt.Errorf("messages[%d]: input_audio requires a user message", i)
+			}
+		} else {
+			var err error
+			parts, err = buildContentPartsSlice(m.Role, m.Content)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+		}
 		switch m.Role {
 		case "tool":
 			output, images := toolMessageOutputAndImages(m.Content)
@@ -3020,7 +3049,7 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 				input = append(input, map[string]any{
 					"type":    "message",
 					"role":    "assistant",
-					"content": buildContentPartsSlice("assistant", m.Content),
+					"content": parts,
 				})
 			}
 
@@ -3028,26 +3057,44 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "developer",
-				"content": buildContentPartsSlice("system", m.Content),
+				"content": parts,
 			})
 
 		default:
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "user",
-				"content": buildContentPartsSlice("user", m.Content),
+				"content": parts,
 			})
 		}
 	}
-	return input
+	return input, nil
+}
+
+func chatContentHasInputAudio(raw json.RawMessage) bool {
+	switch firstNonSpace(raw) {
+	case '[':
+		return gjson.GetBytes(raw, `#(type=="input_audio").type`).Exists()
+	case '{':
+		return gjson.GetBytes(raw, "type").String() == "input_audio"
+	}
+	return false
+}
+
+const maxInlineAudioURLBytes = 50 << 20
+
+// Validate media without allocating a second recording-sized buffer.
+func validInlineMediaBase64(data string) bool {
+	if data == "" || len(data)%4 != 0 || strings.ContainsAny(data, "\r\n") {
+		return false
+	}
+	n, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, strings.NewReader(data)))
+	return err == nil && n > 0
 }
 
 // buildContentPartsSlice 将 content（string 或 []contentPart）转为 []any
-func buildContentPartsSlice(role string, raw json.RawMessage) []any {
+func buildContentPartsSlice(role string, raw json.RawMessage) ([]any, error) {
 	parts := make([]any, 0)
-	if len(raw) == 0 {
-		return parts
-	}
 
 	contentType := "input_text"
 	if role == "assistant" {
@@ -3059,18 +3106,43 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 	case '"':
 		var s string
 		if json.Unmarshal(raw, &s) != nil || s == "" {
-			return parts
+			return parts, nil
 		}
-		return append(parts, map[string]any{"type": contentType, "text": s})
+		return append(parts, map[string]any{"type": contentType, "text": s}), nil
 	case '[':
 		var arr []openAIContentPart
 		if json.Unmarshal(raw, &arr) != nil {
-			return parts
+			if chatContentHasInputAudio(raw) {
+				return nil, fmt.Errorf("invalid input_audio content parts")
+			}
+			return parts, nil
 		}
 		for _, item := range arr {
 			switch item.Type {
 			case "text":
 				parts = append(parts, map[string]any{"type": contentType, "text": item.Text})
+			case "input_audio":
+				if role != "user" || item.InputAudio == nil || item.InputAudio.Data == "" {
+					return nil, fmt.Errorf("input_audio requires a user message with non-empty data")
+				}
+				var mime string
+				switch strings.ToLower(strings.TrimSpace(item.InputAudio.Format)) {
+				case "wav":
+					mime = "audio/wav"
+				case "mp3":
+					mime = "audio/mpeg"
+				default:
+					return nil, fmt.Errorf("input_audio format must be wav or mp3")
+				}
+				prefix := "data:" + mime + ";base64,"
+				data := item.InputAudio.Data
+				if len(prefix)+len(data) > maxInlineAudioURLBytes {
+					return nil, fmt.Errorf("input_audio data URL exceeds 50 MiB")
+				}
+				if !validInlineMediaBase64(data) {
+					return nil, fmt.Errorf("invalid input_audio base64 data")
+				}
+				parts = append(parts, map[string]any{"type": "input_audio", "audio_url": prefix + data})
 			case "image_url":
 				if item.ImageURL != nil && item.ImageURL.URL != "" {
 					parts = append(parts, map[string]any{"type": "input_image", "image_url": item.ImageURL.URL})
@@ -3091,10 +3163,12 @@ func buildContentPartsSlice(role string, raw json.RawMessage) []any {
 				}
 			}
 		}
-		return parts
-	default:
-		return parts
+	case '{':
+		if chatContentHasInputAudio(raw) {
+			return nil, fmt.Errorf("input_audio requires a content array")
+		}
 	}
+	return parts, nil
 }
 
 // toolMessageOutputAndImages 计算 tool 消息的 function_call_output 文本，并抽出

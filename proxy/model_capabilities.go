@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -334,6 +336,41 @@ func (h *Handler) applyUpstreamModelCapabilities(ctx context.Context, row *datab
 	return h.applyModelCapabilities(ctx, row, body, true)
 }
 
+// Match the base model and dated snapshots, not similarly named relay variants.
+func isAstraAudioModel(model string) bool {
+	const base = "gpt-6.3-astra"
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(model)), compactOpenAIModelSuffix)
+	if id == base {
+		return true
+	}
+	date, ok := strings.CutPrefix(id, base+"-")
+	if !ok || len(date) != len(time.DateOnly) {
+		return false
+	}
+	_, err := time.Parse(time.DateOnly, date)
+	return err == nil
+}
+
+// Only Codex and official Responses endpoints have a known Astra audio default.
+func astraDefaultAudio(account *auth.Account, target string) bool {
+	if account == nil || !isAstraAudioModel(target) {
+		return false
+	}
+	if !account.IsRelayStyle() {
+		return true
+	}
+	if !account.IsOpenAIResponsesAPI() {
+		return false
+	}
+	base, _ := account.OpenAIResponsesCredentials()
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	return host == "api.openai.com" || strings.HasSuffix(host, ".api.openai.com")
+}
+
 func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIKeyRow, body []byte, upstream bool) []byte {
 	var root map[string]json.RawMessage
 	var models []map[string]json.RawMessage
@@ -387,6 +424,8 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 		eligible := 0
 		websocketEligible := accountFilterForResponsesWebSocket(slug)
 		allWebsocketEligible := true
+		astra := isAstraAudioModel(slug)
+		allAudioEligible := true
 		for _, account := range accounts {
 			if !filter(account) {
 				continue
@@ -404,6 +443,14 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 			var fields map[string]json.RawMessage
 			if observed {
 				fields, observed = snapshot.Models[strings.ToLower(strings.TrimSpace(target))]
+			}
+			// Unknown relays cannot inherit audio from another account's live descriptor.
+			defaultAudio := astra && astraDefaultAudio(account, target)
+			if astra && !defaultAudio {
+				raw := fields["input_modalities"]
+				if !validCodexCapability("modalities", raw) || !gjson.GetBytes(raw, `#(=="audio")`).Exists() {
+					allAudioEligible = false
+				}
 			}
 			// Against a live descriptor, an account without a current observation
 			// of this model (relay-style upstreams never learn; new or rotated
@@ -427,6 +474,9 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 					}
 				}
 			}
+			if defaultAudio && !upstream && snapshotsLoaded && !observed {
+				validated["input_modalities"] = json.RawMessage(`["text","image","audio"]`)
+			}
 			// Kiro advertises image input and parallel calls without per-model capability selection.
 			if account.IsKiro() {
 				validated["supports_parallel_tool_calls"] = json.RawMessage("true")
@@ -442,6 +492,16 @@ func (h *Handler) applyModelCapabilities(ctx context.Context, row *database.APIK
 			candidates = append(candidates, live)
 		}
 		effective := intersectCodexCapabilities(candidates)
+		if !allAudioEligible {
+			var inputs []string
+			if json.Unmarshal(effective["input_modalities"], &inputs) == nil && len(inputs) > 0 {
+				inputs = slices.DeleteFunc(inputs, func(v string) bool { return v == "audio" })
+				if len(inputs) == 0 {
+					inputs = []string{"text"}
+				}
+				effective["input_modalities"], _ = json.Marshal(inputs)
+			}
+		}
 		// Unknown observations cannot widen the transports actually available
 		// to this key. HTTP-only relays never learn a capability snapshot.
 		if !allWebsocketEligible {
