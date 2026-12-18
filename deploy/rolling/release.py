@@ -72,8 +72,8 @@ def validate_local_guard(settings, status, execution):
         return isinstance(items, list) and all(isinstance(s, str) and s.strip() for s in items)
 
     ac = advanced.get("keyword_preblock")
-    if not isinstance(ac, dict) or ac.get("mode") != "block":
-        raise ReleaseError("AC keyword blocking is not enabled.")
+    if not isinstance(ac, dict) or ac.get("mode") not in ("shadow", "block"):
+        raise ReleaseError("AC keyword mode must be shadow or block.")
     phrases, groups = ac.get("phrases"), ac.get("groups")
     if not words(phrases) or not isinstance(groups, list) or not (phrases or groups):
         raise ReleaseError("AC keyword rules are empty or malformed.")
@@ -562,7 +562,7 @@ class Release:
             staged = self.state.get("staged")
             if not rollback and staged is not None and staged != verified:
                 raise ReleaseError("Candidate or AC rules changed since stage. Repeat stage and verification.")
-            print(f"{target} passed local Guard checks (38 groups, 55 fingerprints, AC block, external review off).")
+            print(f"{target} passed local Guard checks (38 groups, 55 fingerprints, AC mode and rules verified, external review off).")
         self.state["pending"] = {"target": target, "previous": previous}
         if rollback:
             self.state["pending"]["rollback"] = True

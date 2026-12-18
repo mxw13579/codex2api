@@ -83,7 +83,7 @@ sudo python3 "$R" status
 
 | 只读接口（前缀 `/api/admin/`） | 通过条件 |
 |---|---|
-| `settings` | 审核总开关和模板开关均开启，AC 模式为 `block`，短语或组合至少有一项 |
+| `settings` | 审核总开关和模板开关均开启，AC 模式为 `shadow`（仅观察）或 `block`（拦截），短语或组合至少有一项；`off` 不通过 |
 | `prompt-filter/sidecar/status` | `source=local`，`enabled=true`，`healthy=true`，38 组、55 个指纹 |
 | `prompt-filter/guard-v2/execution` | 外审控制和激活均关闭，规则关闭，L1-A 关闭，版本号和降级计数均为零 |
 
@@ -95,7 +95,7 @@ sudo python3 "$R" status
 sudo python3 "$R" promote
 ```
 
-`promote` 复查容器健康、镜像、容器 ID、启动时间、私网 IP、以上三项检查及 AC 配置摘要。容器重建、重启或词表变化后必须重新 `stage` 并复验。复查通过才进行 HAProxy 切换，排空超时返回 `2` 时新请求已切换，后续用 `drain --no-force-stop` 等待旧连接。切换途中故障按下文的 `recover` 流程处理。
+`promote` 复查容器健康、镜像、容器 ID、启动时间、私网 IP、以上三项检查及 AC 配置摘要。容器重建、重启、AC 模式或词表变化后必须重新 `stage` 并复验。复查通过才进行 HAProxy 切换，排空超时返回 `2` 时新请求已切换，后续用 `drain --no-force-stop` 等待旧连接。切换途中故障按下文的 `recover` 流程处理。
 
 若决定暂不上线，`discard` 仅在活动槽为 UP、已验收的候选槽不接流量且连接和排队均为零时停止候选。已切流后如需恢复上一个成功版本，使用 `rollback --no-force-stop`。回滚到经本脚本标记为本地 Guard 的版本也会检查审核状态。原有旧镜像可能依赖独立模板服务，须另行确认其依赖和策略。首次 `bootstrap` 使用不同于源容器的镜像时也会在启动入口前检查本地 Guard。
 

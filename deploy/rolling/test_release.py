@@ -826,12 +826,23 @@ class GuardReleaseTests(IsolatedReleaseTest):
         self.assertEqual(self.disk_state()["active"], "blue")
         self.assertEqual(self.stops(), [("stop", "--timeout", "120", "green")])
 
+    def test_shadow_accepts_promotion_but_mode_change_requires_restage(self):
+        self.ac["mode"] = "shadow"
+        self.app.stage(CANDIDATE_REFERENCE, False, 0)
+        with mock.patch.dict(self.ac, mode="block"):
+            with self.assertRaisesRegex(release.ReleaseError, "AC rules changed"):
+                self.app.promote(0, 0)
+            self.assert_unswitched()
+        self.assertTrue(self.app.promote(0, 0))
+        self.assertEqual(self.disk_state()["active"], "green")
+
     def test_unsafe_profiles_block_one_step_deploy_before_any_routing_change(self):
         cases = [
             (self.settings, "prompt_filter_enabled", False), (self.advanced, "template_block_enabled", False),
             (self.local, "enabled", False), (self.local, "source", "remote"), (self.local, "healthy", 1),
             (self.local["sidecar"], "template_groups", 37), (self.local["sidecar"], "template_fingerprints", 54),
-            (self.ac, "mode", "shadow"), (self.ac, "phrases", []), (self.ac, "phrases", [" "]),
+            (self.ac, "mode", "off"), (self.ac, "mode", "observe"), (self.ac, "mode", None),
+            (self.ac, "phrases", []), (self.ac, "phrases", [" "]),
             (self.ac, "groups", [{"id": "group", "all": ["a"]}]),
             (self.execution, "enabled", True), (self.execution, "active", True),
             (self.execution, "degraded", 1), (self.execution, "revision", False),
