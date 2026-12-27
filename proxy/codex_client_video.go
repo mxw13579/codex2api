@@ -83,14 +83,22 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 	}
 	body["input"] = converted
 	body["store"] = false
-	body["parallel_tool_calls"] = false
+	parallel, _ := body["parallel_tool_calls"].(bool)
+	read := videoReadTool(v.hasAudio, parallel)
 	body["tools"] = []any{
 		map[string]any{"type": "function", "name": videoMetadataFunction, "strict": true,
 			"description": "Get the attached video's duration, frame dimensions, frame rate and audio availability.",
 			"parameters":  map[string]any{"type": "object", "properties": map[string]any{}, "required": []string{}, "additionalProperties": false}},
-		videoReadTool(v.hasAudio),
+		read,
 	}
-	if next != "" {
+	if parallel && v.duration > 0 {
+		// Once metadata is known, a batch can only contain independent reads.
+		body["tools"] = []any{read}
+		if next == videoReadFunction {
+			// Require at least one read without forcing a single named call.
+			body["tool_choice"] = "required"
+		}
+	} else if next != "" {
 		body["tool_choice"] = map[string]string{"type": "function", "name": next}
 	}
 	// An explicitly empty include still needs encrypted reasoning for replay.
@@ -102,9 +110,12 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 	return out, v, nil
 }
 
-func videoReadTool(audio bool) map[string]any {
+func videoReadTool(audio, parallel bool) map[string]any {
 	modes := []string{"frames"}
 	description := "Read [start_seconds,end_seconds) within the video duration. For frames use 0.01 <= fps <= 60. Follow the user's requested sampling rate when specified; otherwise choose a rate suited to the temporal detail needed."
+	if parallel {
+		description += " Request independent time windows in parallel in the same turn, one call per window."
+	}
 	if audio {
 		modes = append(modes, "audio")
 		description += " Request frames, audio, or both together for audiovisual questions. For audio only set fps to null. Audio intervals must be 0.0125 to 1200 seconds."
@@ -180,8 +191,10 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 	out := make([]any, 0, len(input))
 	next := videoMetadataFunction
 	seen := make(map[string]bool)
-	var pendingID, pendingType string
-	var window videoInterval
+	var metadataID string
+	// The parallel flag controls the next turn, not calls already in history.
+	reads := make(map[string]videoInterval)
+	var media []any
 	for _, it := range input {
 		item, _ := it.(map[string]any)
 		kind, _ := item["type"].(string)
@@ -199,29 +212,37 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 			return nil, "", videoRequestError("client video history requires execution=client and call_id")
 		}
 		if !strings.HasSuffix(kind, "_output") {
-			if pendingID != "" || seen[id] || item["video_id"] != v.id {
+			if seen[id] || item["video_id"] != v.id {
 				return nil, "", videoRequestError("expected a unique call_id and the original video_id")
 			}
+			if metadataID != "" || (kind == "video_metadata_call" && len(reads) != 0) {
+				return nil, "", videoRequestError("video metadata must be requested separately")
+			}
 			seen[id] = true
-			pendingID, pendingType = id, kind+"_output"
 			name, args := videoMetadataFunction, "{}"
-			if kind == "video_read_call" {
+			if kind == "video_metadata_call" {
+				metadataID = id
+			} else {
 				frames, _ := item["frames"].(map[string]any)
-				var ok bool
-				window, ok = v.interval(item, frames["fps"])
+				window, ok := v.interval(item, frames["fps"])
 				if !ok || (window.FPS == nil && item["frames"] != nil) {
 					return nil, "", videoRequestError("invalid read interval, modalities or frame rate")
 				}
+				reads[id] = window
 				b, _ := json.Marshal(window)
 				name, args = videoReadFunction, string(b)
 			}
 			out = append(out, map[string]any{"type": "function_call", "name": name, "call_id": id, "arguments": args})
 			continue
 		}
-		if id != pendingID || kind != pendingType {
+		window, isRead := reads[id]
+		if kind == "video_read_call_output" && isRead {
+			delete(reads, id)
+		} else if kind == "video_metadata_call_output" && id == metadataID {
+			metadataID = ""
+		} else {
 			return nil, "", videoRequestError("video output does not match the preceding call type and call_id")
 		}
-		pendingID, pendingType = "", ""
 		var text string
 		var parts []any
 		next = ""
@@ -248,10 +269,15 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 		}
 		out = append(out, map[string]any{"type": "function_call_output", "call_id": id, "output": text})
 		if len(parts) > 0 {
-			out = append(out, map[string]any{"role": "user", "content": parts})
+			media = append(media, map[string]any{"role": "user", "content": parts})
+		}
+		// Finish the entire tool batch before inserting any user media messages.
+		if len(reads) == 0 && len(media) != 0 {
+			out = append(out, media...)
+			media = nil
 		}
 	}
-	if pendingID != "" {
+	if metadataID != "" || len(reads) != 0 {
 		return nil, "", videoRequestError("missing video call output")
 	}
 	return out, next, nil
