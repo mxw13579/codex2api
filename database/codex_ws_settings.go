@@ -1,6 +1,9 @@
 package database
 
 const (
+	DefaultDownstreamWSMaxConnections = 4096
+	MaxDownstreamWSConnections        = 65535
+
 	DefaultCodexWSDownstreamKeepaliveSlots = 8
 	MaxCodexWSDownstreamKeepaliveSlots     = 512
 
@@ -9,6 +12,13 @@ const (
 	DefaultCodexWSBusyOverflowSlots = 4
 	MaxCodexWSBusyOverflowSlots     = 16
 )
+
+func NormalizeDownstreamWSMaxConnections(limit int) int {
+	if limit <= 0 {
+		return DefaultDownstreamWSMaxConnections
+	}
+	return min(limit, MaxDownstreamWSConnections)
+}
 
 // NormalizeCodexWSDownstreamKeepaliveSlots 归一化空闲聊天连接保留上限，0 表示不保留。
 func NormalizeCodexWSDownstreamKeepaliveSlots(slots int) int {

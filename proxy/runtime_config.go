@@ -114,6 +114,7 @@ type RuntimeSettings struct {
 	CodexWSStatelessSlots int
 	// CodexWSDownstreamKeepaliveSlots 独立限制每账号输出收尾后保留的空闲聊天连接。
 	CodexWSDownstreamKeepaliveSlots int
+	DownstreamWSMaxConnections      int
 	// GithubToken 用于 api.github.com 请求的 Personal Access Token（提升 API 限流配额；
 	// 只发给 api.github.com，绝不发给镜像或其他主机；空表示未配置，issue #522）。
 	GithubToken string
@@ -222,6 +223,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		CodexWSBusyOverflowSlots:         database.DefaultCodexWSBusyOverflowSlots,
 		CodexWSStatelessSlots:            defaultCodexWSStatelessSlots,
 		CodexWSDownstreamKeepaliveSlots:  database.DefaultCodexWSDownstreamKeepaliveSlots,
+		DownstreamWSMaxConnections:       database.DefaultDownstreamWSMaxConnections,
 		CodexOverloadThresholdPercent:    database.NormalizeCodexOverloadThresholdPercent(0),
 		CodexOverloadPauseMinutes:        database.NormalizeCodexOverloadPauseMinutes(0),
 		CodexOverloadWindowMinutes:       database.NormalizeCodexOverloadWindowMinutes(0),
@@ -358,6 +360,7 @@ func NormalizeRuntimeSettings(settings RuntimeSettings) RuntimeSettings {
 		settings.CodexWSStatelessSlots = maxCodexWSStatelessSlots
 	}
 	settings.CodexWSDownstreamKeepaliveSlots = database.NormalizeCodexWSDownstreamKeepaliveSlots(settings.CodexWSDownstreamKeepaliveSlots)
+	settings.DownstreamWSMaxConnections = database.NormalizeDownstreamWSMaxConnections(settings.DownstreamWSMaxConnections)
 	settings.CodexOverloadThresholdPercent = database.NormalizeCodexOverloadThresholdPercent(settings.CodexOverloadThresholdPercent)
 	settings.CodexOverloadPauseMinutes = database.NormalizeCodexOverloadPauseMinutes(settings.CodexOverloadPauseMinutes)
 	settings.CodexOverloadWindowMinutes = database.NormalizeCodexOverloadWindowMinutes(settings.CodexOverloadWindowMinutes)
@@ -412,6 +415,7 @@ func ApplyRuntimeSettingsFromSystem(settings *database.SystemSettings) RuntimeSe
 		next.CodexWSBusyOverflowSlots = settings.CodexWSBusyOverflowSlots
 		next.CodexWSStatelessSlots = settings.CodexWSStatelessSlots
 		next.CodexWSDownstreamKeepaliveSlots = settings.CodexWSDownstreamKeepaliveSlots
+		next.DownstreamWSMaxConnections = settings.DownstreamWSMaxConnections
 		next.GithubToken = strings.TrimSpace(settings.GithubToken)
 		next.GithubProxyURL = strings.TrimSpace(settings.GithubProxyURL)
 		next.CodexOverloadPauseEnabled = settings.CodexOverloadPauseEnabled

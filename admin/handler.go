@@ -9624,6 +9624,7 @@ type settingsResponse struct {
 	BackgroundGlassBlur                 int    `json:"background_glass_blur"`
 	MaxConcurrency                      int    `json:"max_concurrency"`
 	GlobalRPM                           int    `json:"global_rpm"`
+	DownstreamWSMaxConnections          int    `json:"downstream_ws_max_connections"`
 	TestModel                           string `json:"test_model"`
 	CodexImagesMainModel                string `json:"codex_images_main_model"`
 	CodexImagesDefaultMainModel         string `json:"codex_images_default_main_model"`
@@ -9825,6 +9826,7 @@ type updateSettingsReq struct {
 	BackgroundGlassBlur                 *int                             `json:"background_glass_blur"`
 	MaxConcurrency                      *int                             `json:"max_concurrency"`
 	GlobalRPM                           *int                             `json:"global_rpm"`
+	DownstreamWSMaxConnections          *int                             `json:"downstream_ws_max_connections"`
 	TestModel                           *string                          `json:"test_model"`
 	CodexImagesMainModel                *string                          `json:"codex_images_main_model"`
 	TestContent                         *string                          `json:"test_content"`
@@ -10649,6 +10651,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            branding.SiteName,
 		SiteLogo:                            branding.SiteLogo,
+		DownstreamWSMaxConnections:          runtimeCfg.DownstreamWSMaxConnections,
 		CodexTransient429CooldownEnabled:    h.store.CodexTransient429CooldownEnabled(),
 		BackgroundImage:                     bgCfg.Image,
 		BackgroundOpacity:                   bgCfg.Opacity,
@@ -10855,6 +10858,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if v := req.DownstreamWSMaxConnections; v != nil && (*v < 1 || *v > database.MaxDownstreamWSConnections) {
+		writeError(c, http.StatusBadRequest, fmt.Sprintf("downstream_ws_max_connections 必须是 1 到 %d 之间的整数", database.MaxDownstreamWSConnections))
 		return
 	}
 	if mode := req.RejectedReplayMode; mode != nil && *mode != "off" && *mode != "observe" && *mode != "block" {
@@ -12133,6 +12140,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		SiteLogo:                            siteLogo,
 		MaxConcurrency:                      maxConcurrencyToApply,
 		GlobalRPM:                           globalRPMToApply,
+		DownstreamWSMaxConnections:          runtimeCfg.DownstreamWSMaxConnections,
 		TestModel:                           h.store.GetTestModel(),
 		CodexImagesMainModel:                codexImagesMainModel,
 		TestContent:                         h.store.GetTestContent(),
@@ -12255,6 +12263,11 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ModelPricingSyncURL:                 modelPricingSyncURL,
 	}
 
+	if req.DownstreamWSMaxConnections != nil {
+		systemSettings.DownstreamWSMaxConnections = *req.DownstreamWSMaxConnections
+	} else if existingSettings != nil {
+		systemSettings.DownstreamWSMaxConnections = existingSettings.DownstreamWSMaxConnections
+	}
 	// UpdateSystemSettings replaces the whole row. Carry forward opaque
 	// rollback columns only from storage; the two CAS guards above preserve
 	// keys and rules in SQL, without copying either into the request.
@@ -12388,7 +12401,9 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
+		runtimeCfg.DownstreamWSMaxConnections = systemSettings.DownstreamWSMaxConnections
 		proxy.UpdateRuntimeSettings(func(current proxy.RuntimeSettings) proxy.RuntimeSettings {
+			current.DownstreamWSMaxConnections = runtimeCfg.DownstreamWSMaxConnections
 			current.CodexImagesMainModel = codexImagesMainModel
 			return current
 		})
@@ -12564,6 +12579,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		antigravityOAuthSettingsView:        currentAntigravityOAuthSettingsView(),
 		SiteName:                            siteName,
 		SiteLogo:                            siteLogo,
+		DownstreamWSMaxConnections:          runtimeCfg.DownstreamWSMaxConnections,
 		CodexTransient429CooldownEnabled:    h.store.CodexTransient429CooldownEnabled(),
 		BackgroundImage:                     bgCfg.Image,
 		BackgroundOpacity:                   bgCfg.Opacity,

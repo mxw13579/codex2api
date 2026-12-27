@@ -221,6 +221,10 @@ func TestGetOpsOverviewIncludesResponseCacheAndMemoryShape(t *testing.T) {
 		t.Fatalf("effective generation = %d, want %d; body=%s", got, wantSnapshot.EffectiveConfig.Generation, body)
 	}
 	for _, path := range []string{
+		"downstream_ws.limit",
+		"downstream_ws.current",
+		"downstream_ws.peak",
+		"downstream_ws.rejections",
 		"request_memory.limit_bytes",
 		"request_memory.used_bytes",
 		"response_cache_writer.max_active_writes",

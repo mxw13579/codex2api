@@ -1642,6 +1642,7 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_ws_busy_overflow_slots INT DEFAULT 4;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_ws_stateless_slots INT DEFAULT 8;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_ws_downstream_keepalive_slots INT DEFAULT 8;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS downstream_ws_max_connections INT NOT NULL DEFAULT 4096;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS github_token TEXT DEFAULT '';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS github_proxy_url TEXT DEFAULT '';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS codex_overload_pause_enabled BOOLEAN DEFAULT FALSE;
@@ -2640,6 +2641,7 @@ type SystemSettings struct {
 	CodexWSBusyOverflowSlots        int  // 每个 busy 会话的 overflow 兄弟连接数，默认 4，范围 1-16
 	CodexWSStatelessSlots           int  // 每账号空白上游 WS 槽位预算，默认 8，范围 0-32
 	CodexWSDownstreamKeepaliveSlots int  // 每账号空闲聊天续链连接的独立保留上限，默认 8，范围 0-512
+	DownstreamWSMaxConnections      int  // 单实例 Responses / Realtime 入站 WebSocket 连接总上限
 	// GithubToken 用于 api.github.com 请求的 Personal Access Token（提升限流配额，
 	// 只发给 api.github.com，绝不发给镜像/其他主机；空表示未配置，issue #522）。
 	GithubToken string
@@ -2939,6 +2941,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		       COALESCE(NULLIF(TRIM(codex_turn_id_scope_mode), ''), 'off'),
 		       COALESCE(auto_reset_credits_on_exhaustion_enabled, false),
 		       COALESCE(codex_ws_downstream_keepalive_slots, 8),
+		       downstream_ws_max_connections,
 		       COALESCE(codex_ws_busy_overflow_slots, 4),
 		       COALESCE(background_quiet_hours, '[]'),
 		       COALESCE(claude_oauth_keepalive_enabled, false)
@@ -3036,6 +3039,7 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexTurnIDScopeMode,
 		&s.AutoResetCreditsOnExhaustionEnabled,
 		&s.CodexWSDownstreamKeepaliveSlots,
+		&s.DownstreamWSMaxConnections,
 		&s.CodexWSBusyOverflowSlots,
 		&s.BackgroundQuietHours, &s.ClaudeOAuthKeepaliveEnabled,
 	)
@@ -3343,9 +3347,10 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_turn_rate_limit_reroll_target,
 					background_quiet_hours,
 					claude_oauth_keepalive_enabled,
-					codex_turn_id_scope_mode
+					codex_turn_id_scope_mode,
+					downstream_ws_max_connections
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133, $134, $135, $136)
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133, $134, $135, $136, $137)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3477,7 +3482,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					codex_turn_rate_limit_reroll_target = EXCLUDED.codex_turn_rate_limit_reroll_target,
 					background_quiet_hours = EXCLUDED.background_quiet_hours,
 					claude_oauth_keepalive_enabled = EXCLUDED.claude_oauth_keepalive_enabled,
-					codex_turn_id_scope_mode = EXCLUDED.codex_turn_id_scope_mode
+					codex_turn_id_scope_mode = EXCLUDED.codex_turn_id_scope_mode,
+					downstream_ws_max_connections = EXCLUDED.downstream_ws_max_connections
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3540,7 +3546,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		s.CodexTurnRateLimitRerollEnabled,
 		NormalizeCodexTurnRateLimitRerollTarget(s.CodexTurnRateLimitRerollTarget),
 		quietHours, s.ClaudeOAuthKeepaliveEnabled,
-		NormalizeCodexTurnIDScopeMode(s.CodexTurnIDScopeMode))
+		NormalizeCodexTurnIDScopeMode(s.CodexTurnIDScopeMode),
+		NormalizeDownstreamWSMaxConnections(s.DownstreamWSMaxConnections))
 	return err
 }
 

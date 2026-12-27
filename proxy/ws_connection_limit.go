@@ -9,94 +9,72 @@ import (
 	"github.com/codex2api/api"
 )
 
-const (
-	defaultWSMaxConnectionsPerKey = 64
-	defaultWSMaxConnectionsPerIP  = 16
-	defaultWSMaxConnections       = 4096
-)
+const defaultWSMaxConnectionsPerIP = 16
 
-// wsConnectionLimiter bounds downstream WebSocket connections per API key,
-// per client IP for anonymous mode, and globally. Connections are cheap to
-// open but expensive to keep: each one holds a goroutine, file descriptor and
-// read buffer for as long as the client stays silent.
+// DownstreamWSStats counts inbound connection slots, not turns or upstream sockets.
+type DownstreamWSStats struct {
+	Limit      int    `json:"limit"`
+	Current    int    `json:"current"`
+	Peak       int    `json:"peak"`
+	Rejections uint64 `json:"rejections"`
+}
+
 type wsConnectionLimiter struct {
-	mu        sync.Mutex
-	maxTotal  int
-	maxPerKey int
-	maxPerIP  int
-	total     int
-	perKey    map[int64]int
-	perIP     map[string]int
+	mu         sync.Mutex
+	total      int
+	peak       int
+	rejections uint64
+	perIP      map[string]int
 }
 
-func newWSConnectionLimiter(maxTotal, maxPerKey int) *wsConnectionLimiter {
-	if maxTotal <= 0 {
-		maxTotal = defaultWSMaxConnections
-	}
-	if maxPerKey <= 0 {
-		maxPerKey = defaultWSMaxConnectionsPerKey
-	}
-	return &wsConnectionLimiter{
-		maxTotal:  maxTotal,
-		maxPerKey: maxPerKey,
-		maxPerIP:  defaultWSMaxConnectionsPerIP,
-		perKey:    make(map[int64]int),
-		perIP:     make(map[string]int),
-	}
+var globalWSConnectionLimiter = wsConnectionLimiter{perIP: make(map[string]int)}
+
+func downstreamWSLimit() int {
+	return runtimeSettings.Load().(RuntimeSettings).DownstreamWSMaxConnections
 }
 
-var globalWSConnectionLimiter = newWSConnectionLimiter(defaultWSMaxConnections, defaultWSMaxConnectionsPerKey)
-
-// acquire registers one connection. The returned release is idempotent.
-func (l *wsConnectionLimiter) acquire(keyID int64, clientIP string) (func(), bool) {
+func GetDownstreamWSStats() DownstreamWSStats {
+	l := &globalWSConnectionLimiter
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.total >= l.maxTotal {
-		return nil, false
-	}
-	useKey := keyID > 0
-	useIP := !useKey && clientIP != ""
-	if useKey && l.perKey[keyID] >= l.maxPerKey {
-		return nil, false
-	}
-	if useIP && l.perIP[clientIP] >= l.maxPerIP {
+	return DownstreamWSStats{Limit: downstreamWSLimit(), Current: l.total, Peak: l.peak, Rejections: l.rejections}
+}
+
+// A shared gateway key represents many users. Only anonymous clients have
+// an additional per-IP cap. Lowering the global limit never evicts a socket.
+func (l *wsConnectionLimiter) acquire(anonymousIP string) (func(), bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total >= downstreamWSLimit() || (anonymousIP != "" && l.perIP[anonymousIP] >= defaultWSMaxConnectionsPerIP) {
+		l.rejections++
 		return nil, false
 	}
 	l.total++
-	if useKey {
-		l.perKey[keyID]++
+	l.peak = max(l.peak, l.total)
+	if anonymousIP != "" {
+		l.perIP[anonymousIP]++
 	}
-	if useIP {
-		l.perIP[clientIP]++
-	}
-	released := false
-	return func() {
+	return sync.OnceFunc(func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if released {
-			return
-		}
-		released = true
 		l.total--
-		if useKey {
-			l.perKey[keyID]--
-			if l.perKey[keyID] <= 0 {
-				delete(l.perKey, keyID)
+		if anonymousIP != "" {
+			l.perIP[anonymousIP]--
+			if l.perIP[anonymousIP] == 0 {
+				delete(l.perIP, anonymousIP)
 			}
 		}
-		if useIP {
-			l.perIP[clientIP]--
-			if l.perIP[clientIP] <= 0 {
-				delete(l.perIP, clientIP)
-			}
-		}
-	}, true
+	}), true
 }
 
-// acquireDownstreamWebSocket reserves a slot before the HTTP connection is
-// hijacked. On rejection the caller must not upgrade.
+// Reserve before the HTTP connection is hijacked. On rejection do not upgrade.
 func (h *Handler) acquireDownstreamWebSocket(c *gin.Context) (func(), bool) {
-	release, ok := globalWSConnectionLimiter.acquire(requestAPIKeyID(c), c.ClientIP())
+	var anonymousIP string
+	// Configured keys also pass authentication but have ID 0.
+	if _, authenticated := c.Get(contextAPIKeyID); !authenticated {
+		anonymousIP = c.ClientIP()
+	}
+	release, ok := globalWSConnectionLimiter.acquire(anonymousIP)
 	if !ok {
 		c.Header("Retry-After", "5")
 		api.SendErrorWithStatus(c, api.NewAPIError(

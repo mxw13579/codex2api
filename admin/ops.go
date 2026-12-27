@@ -429,6 +429,7 @@ func (h *Handler) GetOpsOverview(c *gin.Context) {
 	c.JSON(200, opsOverviewResponse{
 		ResponseCacheWriter: proxy.GetResponseCacheWriterSnapshot(),
 		RequestMemory:       security.GetRequestMemorySnapshot(),
+		DownstreamWS:        proxy.GetDownstreamWSStats(),
 		APIKeyAuthCache:     h.authCacheProxy.APIKeyAuthCacheStats(),
 		RejectedReplay:      h.authCacheProxy.RejectedReplayStats(),
 		UpdatedAt:           time.Now().Format(time.RFC3339),

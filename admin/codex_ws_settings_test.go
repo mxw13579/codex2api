@@ -10,6 +10,50 @@ import (
 	"github.com/codex2api/proxy"
 )
 
+func TestDownstreamWSMaxConnectionsSettings(t *testing.T) {
+	handler, db, path := newTransient429SettingsAdminHandler(t)
+	check := func(method, body string, status, want int) {
+		t.Helper()
+		response := invokeTransient429SettingsAdmin(handler, method, body)
+		if response.Code != status {
+			t.Fatalf("%s %s: status=%d, want %d", method, body, response.Code, status)
+		}
+		if status == http.StatusOK {
+			var result struct {
+				Limit int `json:"downstream_ws_max_connections"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.Limit != want {
+				t.Fatalf("response limit=%d, want %d, err=%v", result.Limit, want, err)
+			}
+		}
+		stored, err := db.GetSystemSettings(context.Background())
+		if err != nil || stored.DownstreamWSMaxConnections != want || proxy.GetDownstreamWSStats().Limit != want {
+			t.Fatalf("expected persisted and live limit %d after %s %s: %v", want, method, body, err)
+		}
+	}
+	check(http.MethodGet, "", 200, 4096)
+	check(http.MethodPut, `{"downstream_ws_max_connections":1}`, 200, 1)
+	check(http.MethodPut, `{"downstream_ws_max_connections":65535}`, 200, 65535)
+	check(http.MethodPut, `{"codex_force_websocket":true}`, 200, 65535)
+	check(http.MethodPut, `{"downstream_ws_max_connections":512}`, 200, 512)
+	if !proxy.CurrentRuntimeSettings().CodexForceWebsocket {
+		t.Fatal("downstream limit changed forced upstream WS")
+	}
+	for _, v := range []string{"0", "-1", "65536", "1.5"} {
+		check(http.MethodPut, `{"downstream_ws_max_connections":`+v+`}`, 400, 512)
+	}
+	installTransient429SettingsTrigger(t, path, `CREATE TRIGGER reject_ws_limit BEFORE INSERT ON system_settings
+		BEGIN SELECT RAISE(ABORT, 'synthetic save failure'); END`)
+	check(http.MethodPut, `{"downstream_ws_max_connections":64}`, 500, 512)
+	stored, err := db.GetSystemSettings(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.ApplyRuntimeSettings(proxy.DefaultRuntimeSettings())
+	proxy.ApplyRuntimeSettingsFromSystem(stored)
+	check(http.MethodGet, "", 200, 512)
+}
+
 func TestCodexWSChatRetentionSettingsPersistence(t *testing.T) {
 	handler, db, _ := newTransient429SettingsAdminHandler(t)
 	for _, tt := range []struct {

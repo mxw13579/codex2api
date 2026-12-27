@@ -143,6 +143,7 @@ type createAPIKeyResponse struct {
 type opsOverviewResponse struct {
 	ResponseCacheWriter proxy.ResponseCacheWriterSnapshot `json:"response_cache_writer"`
 	RequestMemory       security.RequestMemorySnapshot    `json:"request_memory"`
+	DownstreamWS        proxy.DownstreamWSStats           `json:"downstream_ws"`
 	APIKeyAuthCache     proxy.APIKeyAuthCacheStats        `json:"api_key_auth_cache"`
 	RejectedReplay      proxy.RejectedReplayStats         `json:"rejected_replay"`
 	UpdatedAt           string                            `json:"updated_at"`
