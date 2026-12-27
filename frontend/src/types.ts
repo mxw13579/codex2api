@@ -2154,6 +2154,12 @@ export interface AccountEventTrendPoint {
 }
 
 export interface OpsOverviewResponse {
+  downstream_ws?: {
+    limit: number
+    current: number
+    peak: number
+    rejections: number
+  }
   updated_at: ISODateString
   uptime_seconds: number
   database_driver: string
@@ -2420,6 +2426,7 @@ export interface SystemSettings {
   background_glass_blur: number
   max_concurrency: number
   global_rpm: number
+  downstream_ws_max_connections: number
   test_model: string
   test_content: string
   test_concurrency: number

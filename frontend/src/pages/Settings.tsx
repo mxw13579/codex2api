@@ -2827,6 +2827,7 @@ export default function Settings() {
     background_glass_blur: 5,
     max_concurrency: 2,
     global_rpm: 0,
+    downstream_ws_max_connections: 4096,
     test_model: '',
     test_content: 'hi',
     test_concurrency: 50,
@@ -3450,6 +3451,7 @@ export default function Settings() {
       const payload: Partial<SystemSettings> = omitBadRequestRetrySettings(omitOutputGuardFields(buildWritableSettingsPayload(normalized)))
       // Replay mode is autosaved independently; do not reapply a stale selection.
       delete payload.rejected_replay_mode
+      delete payload.downstream_ws_max_connections
       // Prompt edits are saved by their own editor or the explicit master switch autosave.
       for (const key of Object.keys(payload) as (keyof SystemSettings)[]) {
         if (key.startsWith('prompt_filter_')) delete payload[key]
@@ -6172,6 +6174,20 @@ export default function Settings() {
                         value={settingsForm.global_rpm}
                         emptyValue={0}
                         onValueChange={(value) => setSettingsForm(f => ({ ...f, global_rpm: value }))}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.downstreamWSMaxConnections')} description={t('settings.downstreamWSMaxConnectionsDesc')}>
+                      <DraftNumberInput
+                        min={1}
+                        max={65535}
+                        value={settingsForm.downstream_ws_max_connections}
+                        emptyValue={4096}
+                        onValueChange={(value) => setSettingsForm(f => ({ ...f, downstream_ws_max_connections: value }))}
+                        onValueCommit={(value) => {
+                          if (value !== persistedSettings?.downstream_ws_max_connections) {
+                            void autoSaveSettingsPatch({ downstream_ws_max_connections: value })
+                          }
+                        }}
                       />
                     </SettingField>
                     <SettingField label={t('settings.maxRetries')} description={t('settings.maxRetriesRange')} suffix={t('settings.unit.times')}>

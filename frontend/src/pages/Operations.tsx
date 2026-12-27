@@ -268,7 +268,7 @@ export default function Operations() {
                   <Layers className="size-4 text-primary" />
                   <span>{t('ops.sections.concurrency')}</span>
                 </div>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div className={cn('grid grid-cols-1 gap-4 sm:grid-cols-2', overview.downstream_ws && 'lg:grid-cols-3')}>
                   <OpsMetricCard
                     label={t('ops.activeRequests')}
                     value={formatNumber(overview.requests.active)}
@@ -277,6 +277,19 @@ export default function Operations() {
                     tone={overview.requests.active >= Math.max(50, overview.runtime.total_accounts * 0.5) ? 'warning' : 'normal'}
                     t={t}
                   />
+                  {overview.downstream_ws && (
+                    <OpsMetricCard
+                      label={t('ops.downstreamWS')}
+                      value={`${formatNumber(overview.downstream_ws.current)} / ${formatNumber(overview.downstream_ws.limit)}`}
+                      sub={t('ops.downstreamWSStats', {
+                        peak: formatNumber(overview.downstream_ws.peak),
+                        rejections: formatNumber(overview.downstream_ws.rejections),
+                      })}
+                      icon={<Server className="size-5" />}
+                      tone={getPercentTone(overview.downstream_ws.current / overview.downstream_ws.limit, 0.8, 1)}
+                      t={t}
+                    />
+                  )}
                   <OpsMetricCard
                     label={t('ops.goroutines')}
                     value={formatNumber(overview.runtime.goroutines)}

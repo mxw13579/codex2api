@@ -41,6 +41,22 @@ test('retention payload keeps extended values, zero and partial updates', () => 
   }
 })
 
+test('downstream WS limit auto-saves independently of upstream WS and full form saves', () => {
+  const input = [...settings.matchAll(/<DraftNumberInput\b[\s\S]*?\/>/g)]
+    .map(([text]) => text)
+    .find(text => text.includes('value={settingsForm.downstream_ws_max_connections}'))
+  assert.ok(input)
+  assert.match(input, /min=\{1\}/)
+  assert.match(input, /max=\{65535\}/)
+  assert.match(input, /emptyValue=\{4096\}/)
+  assert.match(input, /autoSaveSettingsPatch\(\{ downstream_ws_max_connections: value \}\)/)
+  assert.match(settings, /delete payload\.downstream_ws_max_connections/)
+  const operations = readFileSync(new URL('../pages/Operations.tsx', import.meta.url), 'utf8')
+  for (const metric of ['limit', 'current', 'peak', 'rejections']) {
+    assert.ok(operations.includes(`overview.downstream_ws.${metric}`))
+  }
+})
+
 test('codex_ws_busy_overflow_slots input is bounded 1-16 with default 4', () => {
   const inputs = [...settings.matchAll(/<DraftNumberInput\b[\s\S]*?\/>/g)]
     .map(([input]) => input)
