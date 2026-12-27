@@ -369,6 +369,8 @@ Redis 原生 WS 快照将完整历史、账号 ID、凭证代际、兼容域和�
 
 共享后端写入的异步与同步路径统一限制为最多 16 个在途写、64 MiB 在途逻辑正文、64 个等待者；在复制/编码之前获取额度，最多等待 5 秒。超过 64 MiB 的既有合法单条上下文可独占写入器，因此其逻辑上限为普通预算与最大在途单条的较大值，不会静默丢弃大快照。普通写入 I/O deadline 为 2 秒，关停同步写为 500 毫秒。饱和时响应收尾及同 WS 后续轮次可能等待写入额度；写失败后 L1 仍可服务，必须依赖该快照但 L1/共享后端均缺失时返回 503。
 
+在「流量与调度 → 流量保护」修改下游 WebSocket 最大连接数（`PUT /api/admin/settings` 的 `downstream_ws_max_connections`），自动保存、立即生效。已鉴权连接不再按 Key 单独限额，匿名连接仍额外限制每 IP 16 条。达到上限时新握手返回 503 和 `Retry-After: 5`，调低不会断开存量连接。`GET /api/admin/ops/overview` 的 `downstream_ws` 返回本实例上限 `limit`、当前占用 `current`、启动以来峰值 `peak` 和累计拒绝 `rejections`（含匿名 IP 拒绝）。HTTP/SSE 转上游 WS 不占此名额，推理并发限制独立生效。
+
 运维 API `/api/admin/ops/overview` 的 `request_memory` 提供正文预算、当前值、高水位与拒绝数，`response_cache_writer` 提供在途/等待写数、逻辑字节、超时和拒绝数；`response_cache.backend_write_failures` 统计后端写入失败。L1 `current_bytes` 是各快照逻辑大小之和，`shared_payload_bytes` 是去重后的正文大小；两者均不包含 JSON 编码副本、Go 分配器和容器开销。
 
 这里的“字节”是保留 `json.RawMessage` 长度之和，不包含 map、切片、LRU、Go 堆或容器开销，因此不是 RSS 或进程内存硬上限。滚动升级时，新前端对旧后端缺失的设置使用 64/8/64 MiB 展示默认值、generation `0`；旧后端缺少 response-cache 运维对象时，前端显示兼容等待状态而不会崩溃。
@@ -419,6 +421,7 @@ Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search
 | `CodexForceWebsocket` | bool | false | - | 强制 Codex 上游走 WebSocket 长连接（复用连接池），更接近官方 CLI 体验；关闭时走原有 HTTP 请求 |
 | `CodexWSKeepaliveEnabled` | bool | false | - | 启用上游 WS 空闲连接保活（后台仅发 Ping，不发起新请求、不消耗账号额度） |
 | `CodexWSKeepaliveIntervalSec` | int | 60 | 10-600 | WS 保活 Ping 间隔（秒），仅在 `CodexWSKeepaliveEnabled` 开启时生效 |
+| `DownstreamWSMaxConnections` | int | 4096 | 1-65535 | 单实例下游 Responses 与 Realtime 共用的 WebSocket 连接上限；调整不影响已有连接或上游强制 WS |
 | `CodexWSDownstreamKeepaliveSlots` | int | 8 | 0-512 | 每账号在推理输出结束后保留的空闲聊天上游连接数，超额按 LRU 回收 |
 | `CodexWSStatelessSlots` | int | 8 | 0-32 | 每账号空白上游连接预算及无状态池扫描窗口 |
 | `CodexWSHideUpstreamErrors` | bool | true | - | WS 上游最终失败时向客户端隐藏原始错误，返回统一友好提示；原始错误仍记录在后台日志/用量记录 |
