@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/codex2api/api"
@@ -18,7 +17,6 @@ import (
 const (
 	videoMetadataFunction = "codex2api_video_metadata"
 	videoReadFunction     = "codex2api_video_read"
-	videoFrameLimit       = 12
 )
 
 type codexClientVideo struct {
@@ -106,7 +104,7 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 
 func videoReadTool(audio bool) map[string]any {
 	modes := []string{"frames"}
-	description := "Read [start_seconds,end_seconds) within the video duration. For frames choose 0.01 <= fps <= 60 and at most 12 frames."
+	description := "Read [start_seconds,end_seconds) within the video duration. For frames use 0.01 <= fps <= 60. Follow the user's requested sampling rate when specified; otherwise choose a rate suited to the temporal detail needed."
 	if audio {
 		modes = append(modes, "audio")
 		description += " Request frames, audio, or both together for audiovisual questions. For audio only set fps to null. Audio intervals must be 0.0125 to 1200 seconds."
@@ -131,8 +129,8 @@ type videoInterval struct {
 	audio      bool
 }
 
-func validVideoFrameRate(start, end, fps float64) bool {
-	return fps >= 0.01 && fps <= 60 && math.Ceil((end-start)*fps-1e-9) <= videoFrameLimit
+func validVideoFrameRate(fps float64) bool {
+	return fps >= 0.01 && fps <= 60
 }
 
 // Apply the same limits before asking the client to read and when replaying its result.
@@ -149,7 +147,7 @@ func (v *codexClientVideo) interval(item map[string]any, fps any) (videoInterval
 		switch name {
 		case "frames":
 			f, ok := fps.(float64)
-			if w.FPS != nil || !ok || !validVideoFrameRate(a, b, f) {
+			if w.FPS != nil || !ok || !validVideoFrameRate(f) {
 				return videoInterval{}, false
 			}
 			w.FPS = &f
@@ -212,7 +210,7 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 				var ok bool
 				window, ok = v.interval(item, frames["fps"])
 				if !ok || (window.FPS == nil && item["frames"] != nil) {
-					return nil, "", videoRequestError("invalid read interval, modalities or frame rate (maximum 12 frames)")
+					return nil, "", videoRequestError("invalid read interval, modalities or frame rate")
 				}
 				b, _ := json.Marshal(window)
 				name, args = videoReadFunction, string(b)
@@ -267,8 +265,8 @@ func (window videoInterval) mediaParts(result map[string]any) ([]any, *api.APIEr
 	var parts []any
 	frames, _ := result["frames"].([]any)
 	if window.FPS != nil {
-		if len(frames) == 0 || len(frames) > videoFrameLimit {
-			return nil, videoRequestError("expected 1 to 12 frames")
+		if len(frames) == 0 {
+			return nil, videoRequestError("expected at least one frame")
 		}
 	} else if result["frames"] != nil {
 		return nil, videoRequestError("unexpected frames for audio-only read")

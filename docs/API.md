@@ -328,7 +328,7 @@ OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设�
 
 1. 客户端保留原始 `input`。每轮将完整 `response.output`（包括加密推理项和调用项）追加到 `input`，再追加同 `call_id` 的结果，重新提交完整历史。只使用一个视频、一个 `video_read` 工具，省略 `previous_response_id`，`tool_choice` 省略或设为 `auto`。
 2. 收到 `video_metadata_call` 后，返回 `video_metadata_call_output`，`execution` 为 `client`，`output` 包含 `duration_seconds`、`width`、`height`、`source_fps` 和布尔值 `has_audio`。
-3. 收到已完成的 `video_read_call` 后，按 `modalities` 和 `[start_seconds, end_seconds)` 解码指定片段。请求 `frames` 时按 `frames.fps` 采样，最多 12 帧，时间戳严格递增；请求 `audio` 时返回从 `start_seconds` 开始的 WAV 或 M4A 原声。请求两者时放在同一结果中，如下所示（替换示例数据和调用 ID）：
+3. 收到已完成的 `video_read_call` 后，按 `modalities` 和 `[start_seconds, end_seconds)` 解码指定片段。请求 `frames` 时按 `frames.fps`（0.01–60 FPS）采样，至少返回 1 帧，时间戳严格递增。Codex 客户端模式不设单次帧数上限，完整历史仍受请求体大小和上游输入限制。请求 `audio` 时返回从 `start_seconds` 开始的 WAV 或 M4A 原声。请求两者时放在同一结果中，如下所示（替换示例数据和调用 ID）：
 
 ```json
 {

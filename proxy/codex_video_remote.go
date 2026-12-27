@@ -308,7 +308,7 @@ func (v *videoRemote) view(ctx context.Context, start, end, fps float64, remaini
 		mime, data := block.Get("mimeType").Str, block.Get("data").Str
 		prefix := "data:" + mime + ";base64,"
 		remaining -= len(prefix) + len(data)
-		if len(frames) >= videoFrameLimit || remaining < 0 || (mime != "image/jpeg" && mime != "image/png" && mime != "image/webp") || !validInlineMediaBase64(data) {
+		if len(frames) >= serverVideoFrameLimit || remaining < 0 || (mime != "image/jpeg" && mime != "image/png" && mime != "image/webp") || !validInlineMediaBase64(data) {
 			return nil, fmt.Errorf("invalid video frames or frame budget exceeded")
 		}
 		frames = append(frames, prefix+data)

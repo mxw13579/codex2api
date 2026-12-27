@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -14,7 +15,10 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-const serverVideoReads = 4
+const (
+	serverVideoReads      = 4
+	serverVideoFrameLimit = 12
+)
 
 type serverVideoKey struct{}
 
@@ -175,7 +179,7 @@ func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
 	doc["parallel_tool_calls"] = false
 	doc["tools"] = []any{map[string]any{
 		"type": "function", "name": "video_read", "strict": true,
-		"description": "Inspect frames only in [start,end) seconds, starting at zero. Choose fps for at most 12 frames per call and 4 calls total. A short result may indicate end of video.",
+		"description": fmt.Sprintf("Inspect frames only in [start,end) seconds, starting at zero. Choose fps for at most %d frames per call and %d calls total. A short result may indicate end of video.", serverVideoFrameLimit, serverVideoReads),
 		"parameters": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"start", "end", "fps"}, "properties": map[string]any{
 			"start": map[string]string{"type": "number"}, "end": map[string]string{"type": "number"}, "fps": map[string]string{"type": "number"},
 		}},
@@ -251,7 +255,8 @@ func (s *serverVideo) advance(ctx context.Context, body, event []byte) (next, fi
 	start, startOK := args["start"].(float64)
 	end, endOK := args["end"].(float64)
 	fps, fpsOK := args["fps"].(float64)
-	if !startOK || !endOK || !fpsOK || start < 0 || end <= start || end > 36000 || !validVideoFrameRate(start, end, fps) || s.remote == nil || s.remote.ref == "" {
+	if !startOK || !endOK || !fpsOK || start < 0 || end <= start || end > 36000 || !validVideoFrameRate(fps) ||
+		math.Ceil((end-start)*fps-1e-9) > serverVideoFrameLimit || s.remote == nil || s.remote.ref == "" {
 		return nil, nil, invalid
 	}
 	frames, err := s.remote.view(ctx, start, end, fps, s.remaining)

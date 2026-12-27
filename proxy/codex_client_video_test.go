@@ -345,7 +345,8 @@ func TestCodexClientVideoInvalidHistory(t *testing.T) {
 		"orphan":            appendVideoHistory(t, videoClientRequest, videoFrameResult),
 		"metadata":          appendVideoHistory(t, videoClientRequest, videoMetaCall, strings.Replace(videoMetaResult, "duration_seconds", "missing", 1)),
 		"no audio metadata": strings.Replace(valid, `["frames"]`, `["frames","audio"]`, 1),
-		"excess frames":     strings.Replace(valid, `"fps":2`, `"fps":13`, 1),
+		"invalid fps":       strings.Replace(valid, `"fps":2`, `"fps":61`, 1),
+		"empty frames":      strings.Replace(valid, gjson.Get(videoFrameResult, "output.frames").Raw, `[]`, 1),
 		"out of range":      strings.Replace(valid, `"timestamp_seconds":1.5`, `"timestamp_seconds":2`, 1),
 		"not inline":        strings.Replace(valid, "data:image/jpeg;base64,", "https://example.invalid/", 1),
 		"mixed tools":       strings.Replace(valid, `"tools":[`, `"tools":[{"type":"web_search"},`, 1),
@@ -362,9 +363,32 @@ func TestCodexClientVideoInvalidHistory(t *testing.T) {
 	}
 }
 
+func TestCodexClientVideoDenseRead(t *testing.T) {
+	v := &codexClientVideo{id: "clip", duration: 100}
+	event := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_r","name":"codex2api_video_read","arguments":"{\"start_seconds\":0,\"end_seconds\":100,\"fps\":2,\"modalities\":[\"frames\"]}"}]}}`)
+	call := gjson.GetBytes(v.project("", event), "response.output.0")
+	if call.Get("type").Str != "video_read_call" || call.Get("frames.fps").Float() != 2 {
+		t.Fatalf("missing dense read: %s", call.Raw)
+	}
+	frames := make([]string, 200)
+	for i := range frames {
+		frames[i] = fmt.Sprintf(`{"timestamp_seconds":%g,"image_url":"data:image/jpeg;base64,YQ=="}`, float64(i)/2)
+	}
+	result, _ := sjson.SetRaw(videoFrameResult, "output.frames", "["+strings.Join(frames, ",")+"]")
+	meta, _ := sjson.Set(videoMetaResult, "output.duration_seconds", 100)
+	body := []byte(appendVideoHistory(t, videoClientRequest, videoMetaCall, meta, call.Raw, result))
+	sent, _, err := prepareCodexClientVideo(&auth.Account{}, body, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gjson.GetBytes(sent, `input.5.content.#(type=="input_image")#`).Array(); len(got) != len(frames) {
+		t.Fatalf("forwarded %d of %d frames", len(got), len(frames))
+	}
+}
+
 func TestCodexClientVideoOutputGuardrails(t *testing.T) {
 	v := &codexClientVideo{id: "clip"}
-	bad := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"codex2api_video_read","arguments":"{\"start_seconds\":0,\"end_seconds\":100,\"fps\":2,\"modalities\":[\"frames\"]}"}]}}`)
+	bad := []byte(`{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"call_1","name":"codex2api_video_read","arguments":"{\"start_seconds\":0,\"end_seconds\":100,\"fps\":61,\"modalities\":[\"frames\"]}"}]}}`)
 	if got := v.project("", bad); gjson.GetBytes(got, "type").String() != "response.failed" || gjson.GetBytes(got, "response.output.#").Int() != 0 {
 		t.Fatal(string(got))
 	}
