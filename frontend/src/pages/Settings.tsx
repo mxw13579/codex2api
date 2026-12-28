@@ -3139,7 +3139,10 @@ export default function Settings() {
     }
   }, [scheduleAutoSaveStatusReset])
 
+  // 仅在 discardChanges 主动让输入框失焦期间为 true：各字段的失焦处理照常清理草稿，但不得保存。
+  const discardingRef = useRef(false)
   const autoSaveSettingsPatch = useCallback(async (patch: Partial<SystemSettings>) => {
+    if (discardingRef.current) return
     const patchKeys = Object.keys(patch) as Array<keyof SystemSettings>
     if (patchKeys.length === 0) return
 
@@ -3253,6 +3256,8 @@ export default function Settings() {
   }, [commitSettingsForm, finishAutoSaveRequest, showToast, t])
 
   const autoSaveBadRequestRetryPatch = useCallback((patch: Partial<BadRequestRetrySettings>) => {
+    // 保存排队执行，必须在入队前判断。
+    if (discardingRef.current) return Promise.resolve()
     // Capture at submission, not when this task reaches the front of the queue.
     const submittedDraft = badRequestRetryMaxRetriesDraft
     return badRequestRetrySaveQueueRef.current(async () => {
@@ -3288,6 +3293,7 @@ export default function Settings() {
   }, [autoSaveSettingsPatch, commitSettingsForm, persistedSettings])
 
   const autoSaveContinuousRetryPatch = useCallback((patch: Partial<SystemSettings>) => {
+    if (discardingRef.current) return Promise.resolve()
     return continuousRetrySaveQueueRef.current(() => autoSaveSettingsPatch(patch))
   }, [autoSaveSettingsPatch])
 
@@ -3381,6 +3387,7 @@ export default function Settings() {
     field: keyof ResponseCacheBudgetMiB,
     value: number,
   ) => {
+    if (discardingRef.current) return
     const next = {
       ...responseCacheBudgetFromSettings(settingsFormRef.current),
       [field]: value,
@@ -3925,9 +3932,19 @@ export default function Settings() {
   const dirtyCount = dirtyKeys.length
   const discardChanges = useCallback(() => {
     if (!persistedSettings) return
+    // 按钮的 mousedown 已阻止默认失焦；在这里失焦可清掉输入框草稿而不触发自动保存。
+    discardingRef.current = true
+    try {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+    } finally {
+      discardingRef.current = false
+    }
     commitSettingsForm(persistedSettings)
+    setBadRequestRetryMaxRetriesDraft(null)
+    setContinuousRetryStatusCodesDraft(continuousRetryStatusCodesText)
+    setContinuousRetryErrorCodesDraft(continuousRetryErrorCodesText)
     setResponseCacheValidationError(null)
-  }, [commitSettingsForm, persistedSettings])
+  }, [commitSettingsForm, continuousRetryErrorCodesText, continuousRetryStatusCodesText, persistedSettings])
   const dirtyKeySet = useMemo(() => new Set(dirtyKeys), [dirtyKeys])
   const discardSettingsField = useCallback((field: keyof SystemSettings) => {
     if (!persistedSettings) return
@@ -6181,7 +6198,9 @@ export default function Settings() {
                         min={1}
                         max={65535}
                         value={settingsForm.downstream_ws_max_connections}
-                        emptyValue={4096}
+                        onValueReject={() => {
+                          if (!discardingRef.current) showToast(t('settings.downstreamWSMaxConnectionsInvalid'), 'error')
+                        }}
                         onValueChange={(value) => setSettingsForm(f => ({ ...f, downstream_ws_max_connections: value }))}
                         onValueCommit={(value) => {
                           if (value !== persistedSettings?.downstream_ws_max_connections) {
@@ -7314,7 +7333,7 @@ export default function Settings() {
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-2 max-sm:w-full">
-              <Button variant="ghost" size="sm" onClick={discardChanges} disabled={savingSettings} className="max-sm:flex-1">
+              <Button variant="ghost" size="sm" onMouseDown={(event) => event.preventDefault()} onClick={discardChanges} disabled={savingSettings} className="max-sm:flex-1">
                 <RotateCcw className="size-3.5" />
                 {t('settings.discardChanges')}
               </Button>

@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   commitDraftNumber,
+  parseExactDraftNumber,
   updateDraftNumber,
 } from "./numberInputDraft.ts";
 
@@ -33,4 +34,13 @@ test("committed values are clamped to their configured range", () => {
     commitDraftNumber("125", 2, { integer: true, min: 1, max: 50 }),
     50,
   );
+});
+
+test("exact parsing rejects values that would otherwise be rewritten", () => {
+  const options = { integer: true, min: 1, max: 65535 };
+  for (const raw of ["", " ", "0", "-5", "1.5", "65536", "abc"]) {
+    assert.equal(parseExactDraftNumber(raw, options), null, raw);
+  }
+  assert.equal(parseExactDraftNumber("1", options), 1);
+  assert.equal(parseExactDraftNumber(" 65535 ", options), 65535);
 });

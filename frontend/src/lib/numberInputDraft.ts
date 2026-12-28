@@ -50,6 +50,16 @@ export function updateDraftNumber(
   };
 }
 
+// 不夹取、不取整：只有原样合法的输入才返回数值。用于误填代价高的字段，
+// 避免把 0 或 1.5 悄悄改写成另一个会立即生效的值。
+export function parseExactDraftNumber(
+  raw: string,
+  options: DraftNumberOptions = {},
+): number | null {
+  const parsed = parseDraftNumber(raw, options);
+  return parsed !== null && parsed === Number(raw.trim()) ? parsed : null;
+}
+
 export function commitDraftNumber(
   raw: string,
   currentValue: number,

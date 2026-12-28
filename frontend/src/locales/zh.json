@@ -4591,6 +4591,7 @@
     "globalRpm": "全局 RPM 限制",
     "downstreamWSMaxConnections": "下游 WebSocket 最大连接数",
     "downstreamWSMaxConnectionsDesc": "单实例内 Responses 与 Realtime 共享，默认 4096，范围 1～65535。调低只限制新连接，不影响已有连接或上游强制 WS。",
+    "downstreamWSMaxConnectionsInvalid": "请输入 1～65535 的整数，已恢复原值。",
     "globalRpmDesc": "每分钟允许的全局请求数，0 表示不限制。",
     "testConfig": "测试配置",
     "testModel": "测试模型",

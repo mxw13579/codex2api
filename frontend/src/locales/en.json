@@ -4601,6 +4601,7 @@
     "globalRpm": "Global RPM Limit",
     "downstreamWSMaxConnections": "Maximum downstream WebSocket connections",
     "downstreamWSMaxConnectionsDesc": "Shared by Responses and Realtime on this instance. Default 4096, range 1–65535. Lowering the limit only affects new connections, not existing connections or forced upstream WebSockets.",
+    "downstreamWSMaxConnectionsInvalid": "Enter a whole number from 1 to 65535. The previous value was restored.",
     "globalRpmDesc": "Maximum requests per minute globally. 0 means unlimited.",
     "testConfig": "Test Configuration",
     "testModel": "Test Model",

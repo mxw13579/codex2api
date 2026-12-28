@@ -14,6 +14,7 @@
     "test:key-usage": "node --experimental-strip-types --test tests/keyUsageAccounts.browser.test.mjs",
     "test:version": "node --experimental-strip-types --test tests/useVersionCheck.browser.test.mjs tests/versionPopover.browser.test.mjs",
     "test:quiet-hours": "node --experimental-strip-types --test tests/backgroundQuietHours.browser.test.mjs",
+    "test:settings-discard": "node --experimental-strip-types --test tests/settingsDiscard.browser.test.mjs",
     "typecheck": "tsc --noEmit",
     "audit:ci": "node scripts/audit-gate.mjs"
   },

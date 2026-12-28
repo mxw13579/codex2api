@@ -3,6 +3,7 @@ import type { ComponentProps, FocusEvent } from "react";
 
 import {
   commitDraftNumber,
+  parseExactDraftNumber,
   updateDraftNumber,
 } from "@/lib/numberInputDraft";
 import { Input } from "@/components/ui/input";
@@ -15,6 +16,11 @@ export interface DraftNumberInputProps
   value: number;
   onValueChange: (value: number) => void;
   onValueCommit?: (value: number) => void;
+  /**
+   * 提供后启用严格模式：输入过程只留在草稿里，失焦时非法值（为空、越界、
+   * 非整数）恢复原值并回调，不会夹取后提交。
+   */
+  onValueReject?: () => void;
   integer?: boolean;
   emptyValue?: number;
   formatValue?: (value: number) => string;
@@ -24,6 +30,7 @@ function DraftNumberInput({
   value,
   onValueChange,
   onValueCommit,
+  onValueReject,
   integer = true,
   emptyValue,
   formatValue = String,
@@ -40,6 +47,18 @@ function DraftNumberInput({
   };
 
   const handleBlur = (_event: FocusEvent<HTMLInputElement>) => {
+    if (onValueReject) {
+      if (draft === null) return;
+      const exact = parseExactDraftNumber(draft, options);
+      setDraft(null);
+      if (exact === null) {
+        onValueReject();
+        return;
+      }
+      if (exact !== value) onValueChange(exact);
+      onValueCommit?.(exact);
+      return;
+    }
     const committed = commitDraftNumber(
       draft ?? formatValue(value),
       value,
@@ -60,7 +79,7 @@ function DraftNumberInput({
       onChange={(event) => {
         const next = updateDraftNumber(event.currentTarget.value, value, options);
         setDraft(next.draft);
-        if (next.changed) onValueChange(next.value);
+        if (next.changed && !onValueReject) onValueChange(next.value);
       }}
       onBlur={handleBlur}
     />
