@@ -4624,7 +4624,7 @@
       "reconstruct": "Reconstruction limit",
       "reconstructDesc": "Integer from 8 to 512 MiB. Bounds the logical context reconstructed for one continuation.",
       "writePolicy": "Write policy",
-      "writePolicyDesc": "Always: cache every tool-call response. On demand: cache only for keys that sent a previous_response_id continuation within the last hour; deployments dominated by full-context clients (e.g. the official Codex CLI) save memory and Redis substantially, at the cost of one miss on a key's first continuation after the window lapses.",
+      "writePolicyDesc": "Always: cache every tool-call response. On demand: cache only after a previous_response_id continuation within the last hour. HTTP requests are judged per key and client type, and per session when they send store:false with a session ID, so users sharing one key do not affect each other; other traffic is judged per key. Deployments dominated by full-context clients (e.g. the official Codex CLI) save memory and Redis substantially, at the cost of one miss on the first continuation after the window lapses.",
       "writePolicyAlways": "Always",
       "writePolicyOnDemand": "On demand",
       "l1Note": "The default 8 MiB entry value is an L1 admission limit. With Redis, a larger context may still continue up to the reconstruction limit, but it is not promoted into local L1.",

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/codex2api/auth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -128,14 +129,19 @@ func encryptedPayloadDigests(body []byte) []encryptedDigest {
 		return nil
 	}
 	var digests []encryptedDigest
-	input := gjson.GetBytes(body, "input")
+	// Every streaming request with encrypted history runs this, so read input
+	// in place instead of copying it out of the body.
+	input := jsonbody.View(body).Get("input")
 	visit := func(item gjson.Result) {
-		if digest, ok := encryptedItemDigest(item); ok && len(digests) < encryptedMemoryMaxDigests {
+		if digest, ok := encryptedItemDigest(item); ok {
 			digests = append(digests, digest)
 		}
 	}
 	if input.IsArray() {
-		input.ForEach(func(_, item gjson.Result) bool { visit(item); return true })
+		input.ForEach(func(_, item gjson.Result) bool {
+			visit(item)
+			return len(digests) < encryptedMemoryMaxDigests
+		})
 	} else if input.IsObject() {
 		visit(input)
 	}
@@ -233,12 +239,16 @@ func (a *encryptedContentAttempt) observeResponse(resp *http.Response, sentBody 
 	if !stream && resp.StatusCode != http.StatusBadRequest {
 		return
 	}
+	// The observer lives until the stream ends. Keep only the digests it may
+	// need, never sentBody: capturing that pinned one full outbound body per
+	// in-flight request for the whole generation.
+	digests := encryptedPayloadDigests(sentBody)
 	resp.Body = &encryptedErrorObserver{ReadCloser: resp.Body, stream: stream, record: func(payload []byte) {
 		body := responseFailedErrorBody(payload)
 		// Missing encrypted_content is a different failure; it cannot prove
 		// that any supplied ciphertext was rejected.
 		if isRejectedEncryptedContentFailure(body) {
-			a.memory.mark(a.key, encryptedPayloadDigests(sentBody))
+			a.memory.mark(a.key, digests)
 		}
 	}}
 }

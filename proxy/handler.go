@@ -4424,6 +4424,13 @@ func (h *Handler) Responses(c *gin.Context) {
 	if codexResponsesBodyHasHostedWebSearchWith(requestFields, rawBody) {
 		markResponsesWSContinuationCapable(respCacheOwner, rawBody)
 	}
+	// 是否为本次响应写续链快照在入场时定下：不写就不必在整个流式期间持有展开后的历史。
+	// 本次请求若自己就在续链，先登记再判断，它的响应因此仍会写入。
+	contextWriteScope := responseCacheHTTPWriteScope(respCacheOwner, c.Request.Header, requestFields, rawBody)
+	if requestFields.Get(rawBody, "previous_response_id").String() != "" {
+		markResponseCacheChainOwnerIfOnDemand(contextWriteScope)
+	}
+	contextWriteWanted := responseCacheWriteAllowed(contextWriteScope)
 	// 走 WS 上游时每个 attempt 都要判断自然语言生图意图（需整包 Unmarshal）。预处理
 	// 本就要 Unmarshal 同一份 rawBody，这里让它顺带算出结果；rawBody 之后被改写
 	// （续链展开、配额换号回放等）即视为失效，退回按当前 rawBody 重新计算。
@@ -4447,6 +4454,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	finishSearchContextCommit := func() {}
 	defer func() { finishSearchContextCommit() }()
 	codexBody, expandedInputRaw := bodyPreparation.Body, bodyPreparation.ExpandedInputRaw
+	// 之后只用 codexBody。bodyPreparation 被下方闭包持有到请求结束，不清掉会让 codexBody
+	// 首次改写前的整份正文一直留在内存里。
+	bodyPreparation.Body = nil
 	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
 	// strip 策略：剥离网关注入及客户端携带的图片工具能力声明，作为普通文本请求继续（issue #411）。
 	codexBody = applyImageGenerationStripPolicy(c, codexBody)
@@ -6263,6 +6273,15 @@ func (h *Handler) Responses(c *gin.Context) {
 			relayCodexTurnStateResponseHeader(c, affinityKey, account, attemptEffectiveModel, resp.Header)
 		}
 		SyncCodexUsageState(h.store, account, resp)
+		if _, search := resp.Body.(*codexSearchContextBody); search {
+			// 搜索桥接响应的私有快照始终需要完整输入；前一次尝试可能已把它释放。
+			if expandedInputRaw == "" {
+				expandedInputRaw = responsesInputRaw(codexBody)
+			}
+		} else if !contextWriteWanted && searchReplay == nil && bodyPreparation.PreviousResponseID == "" {
+			// 不写快照也不是续链请求：流式期间没有任何地方再读展开后的历史。
+			expandedInputRaw, bodyPreparation.ExpandedInputRaw = "", ""
+		}
 		// 成功！透传响应并跟踪 TTFT / usage
 		account.Mu().RLock()
 		c.Set("x-account-email", account.Email)
@@ -7140,7 +7159,11 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && len(completedResponseData) > 0 {
 					// Unchanged since preparation (same backing string; equal content
 					// qualifies equally). Recovery paths reassign it and keep sanitizing.
-					cacheCommittedCodexHTTPResponseWithPreparedInput(resp, respCacheOwner, expandedInputRaw, expandedInputRaw == bodyPreparation.ExpandedInputRaw, completedResponseData, completedResponseOutputItems, account)
+					if contextWriteWanted || isCodexSearchResponseID(gjson.GetBytes(completedResponseData, "response.id").String()) {
+						cacheCommittedCodexHTTPResponseWithPreparedInput(resp, respCacheOwner, expandedInputRaw, expandedInputRaw == bodyPreparation.ExpandedInputRaw, completedResponseData, completedResponseOutputItems, account)
+					} else {
+						recordSkippedHTTPResponseCacheWrite(completedResponseData, completedResponseOutputItems)
+					}
 				}
 				finishSearchContextCommit()
 			}
@@ -7254,7 +7277,11 @@ func (h *Handler) Responses(c *gin.Context) {
 						h.recordCompactionProvenanceDigests(context.Background(), account, compactionDigests)
 					}
 					if hosted == nil && len(completedResponseData) > 0 {
-						cacheCommittedCodexHTTPResponse(resp, respCacheOwner, expandedInputRaw, completedResponseData, completedResponseOutputItems, account)
+						if contextWriteWanted || isCodexSearchResponseID(gjson.GetBytes(completedResponseData, "response.id").String()) {
+							cacheCommittedCodexHTTPResponse(resp, respCacheOwner, expandedInputRaw, completedResponseData, completedResponseOutputItems, account)
+						} else {
+							recordSkippedHTTPResponseCacheWrite(completedResponseData, completedResponseOutputItems)
+						}
 					}
 					finishSearchContextCommit()
 				}
