@@ -341,7 +341,7 @@ func TestCodexClientVideoInvalidHistory(t *testing.T) {
 		"missing reference": strings.Replace(videoClientRequest, "input_video_reference", "input_text", 1),
 		"wrong video":       strings.Replace(valid, `"video_id":"clip"`, `"video_id":"other"`, 1),
 		"mismatched id":     strings.Replace(valid, "call_r\",\"execution", "wrong\",\"execution", 1),
-		"mixed metadata":    appendVideoHistory(t, videoClientRequest, videoMetaCall, videoFrameCall, videoFrameResult, videoMetaResult),
+		"mixed unfinished":  appendVideoHistory(t, videoClientRequest, videoMetaCall, videoFrameCall, videoFrameResult),
 		"no result":         appendVideoHistory(t, videoClientRequest, videoMetaCall),
 		"orphan":            appendVideoHistory(t, videoClientRequest, videoFrameResult),
 		"metadata":          appendVideoHistory(t, videoClientRequest, videoMetaCall, strings.Replace(videoMetaResult, "duration_seconds", "missing", 1)),
@@ -436,6 +436,82 @@ func TestCodexClientVideoParallelReads(t *testing.T) {
 	send(body)
 	body, _ = sjson.Delete(body, "parallel_tool_calls")
 	send(body)
+}
+
+// An upstream that parallelizes by default can return metadata and a read in
+// one turn. The history the client then sends back must stay replayable.
+func TestCodexClientVideoMixedMetadataBatch(t *testing.T) {
+	failedMeta := `{"type":"video_metadata_call_output","execution":"client","call_id":"call_m","output":"probe failed"}`
+	metaCall2 := strings.ReplaceAll(videoMetaCall, "call_m", "call_m2")
+	readCall2 := strings.ReplaceAll(videoFrameCall, "call_r", "call_r2")
+	metaResult2 := strings.Replace(videoMetaResult, "call_m", "call_m2", 1)
+	readResult2 := strings.Replace(videoFrameResult, "call_r", "call_r2", 1)
+	for _, parallel := range []string{"omitted", "true"} {
+		for name, history := range map[string][]string{
+			"after a read":          {videoMetaCall, videoMetaResult, videoFrameCall, videoFrameResult},
+			"after failed metadata": {videoMetaCall, failedMeta},
+		} {
+			t.Run(parallel+"/"+name, func(t *testing.T) {
+				seen := make(chan []byte, 2)
+				var turns int
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body := readUpstreamRequestBody(r)
+					seen <- body
+					w.Header().Set("Content-Type", "text/event-stream")
+					if turns++; turns > 1 {
+						io.WriteString(w, videoTestSSE(body, `["frames"]`))
+						return
+					}
+					io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_mixed","status":"completed","output":[`+
+						`{"type":"function_call","name":"codex2api_video_metadata","call_id":"call_m2","arguments":"{}","status":"completed"},`+
+						`{"type":"function_call","name":"codex2api_video_read","call_id":"call_r2","arguments":"{\"start_seconds\":1,\"end_seconds\":2,\"fps\":2,\"modalities\":[\"frames\"]}","status":"completed"}]}}`+"\n\n")
+				}))
+				defer upstream.Close()
+				defer SetResinConfig(GetResinConfig())
+				SetResinConfig(&ResinConfig{BaseURL: upstream.URL, PlatformName: "test"})
+				store := newContinuationCodexStore()
+				defer store.Stop()
+				h := NewHandler(store, nil, nil, nil)
+				body, _ := sjson.Delete(videoClientRequest, "parallel_tool_calls")
+				if parallel == "true" {
+					body, _ = sjson.Set(body, "parallel_tool_calls", true)
+				}
+				body = appendVideoHistory(t, body, history...)
+				rec := invokeResponsesHandler(t, h.Responses, []byte(body))
+				calls := gjson.Get(rec.Body.String(), "output").Array()
+				if rec.Code != 200 || len(calls) != 2 || calls[0].Get("type").Str != "video_metadata_call" || calls[1].Get("type").Str != "video_read_call" {
+					t.Fatalf("mixed turn: %d %s", rec.Code, rec.Body.String())
+				}
+				<-seen
+				// Results arrive in reverse order; frames follow the whole batch.
+				body = appendVideoHistory(t, body, calls[0].Raw, calls[1].Raw, readResult2, metaResult2)
+				rec = invokeResponsesHandler(t, h.Responses, []byte(body))
+				if rec.Code != 200 {
+					t.Fatalf("mixed history rejected: %d %s", rec.Code, rec.Body.String())
+				}
+				input := gjson.GetBytes(<-seen, "input").Array()
+				tail := input[len(input)-3:]
+				if tail[0].Get("call_id").Str != "call_r2" || tail[1].Get("call_id").Str != "call_m2" || tail[2].Get("role").Str != "user" || tail[2].Get("content.1.type").Str != "input_image" {
+					t.Fatalf("mispaired mixed batch: %v", tail)
+				}
+			})
+		}
+	}
+	replay := func(items ...string) string {
+		t.Helper()
+		body := []byte(appendVideoHistory(t, videoClientRequest, items...))
+		sent, _, err := prepareCodexClientVideo(&auth.Account{}, body, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return gjson.GetBytes(sent, "tool_choice.name").Str
+	}
+	if got := replay(videoMetaCall, readCall2, videoMetaResult, readResult2); got != "" {
+		t.Fatalf("a batch that already read frames forced %q", got)
+	}
+	if got := replay(videoMetaCall, metaCall2, videoMetaResult, metaResult2); got != videoReadFunction {
+		t.Fatalf("metadata-only batch forced %q, want a read", got)
+	}
 }
 
 func TestCodexClientVideoDenseRead(t *testing.T) {

@@ -191,7 +191,10 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 	out := make([]any, 0, len(input))
 	next := videoMetadataFunction
 	seen := make(map[string]bool)
-	var metadataID string
+	// One batch may mix metadata and reads: an upstream that parallelizes by
+	// default can return both, and project has already sent them to the client.
+	metadata := make(map[string]bool)
+	batchHasRead := false
 	// The parallel flag controls the next turn, not calls already in history.
 	reads := make(map[string]videoInterval)
 	var media []any
@@ -215,13 +218,13 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 			if seen[id] || item["video_id"] != v.id {
 				return nil, "", videoRequestError("expected a unique call_id and the original video_id")
 			}
-			if metadataID != "" || (kind == "video_metadata_call" && len(reads) != 0) {
-				return nil, "", videoRequestError("video metadata must be requested separately")
+			if len(metadata) == 0 && len(reads) == 0 {
+				batchHasRead = false
 			}
 			seen[id] = true
 			name, args := videoMetadataFunction, "{}"
 			if kind == "video_metadata_call" {
-				metadataID = id
+				metadata[id] = true
 			} else {
 				frames, _ := item["frames"].(map[string]any)
 				window, ok := v.interval(item, frames["fps"])
@@ -229,6 +232,7 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 					return nil, "", videoRequestError("invalid read interval, modalities or frame rate")
 				}
 				reads[id] = window
+				batchHasRead = true
 				b, _ := json.Marshal(window)
 				name, args = videoReadFunction, string(b)
 			}
@@ -238,8 +242,8 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 		window, isRead := reads[id]
 		if kind == "video_read_call_output" && isRead {
 			delete(reads, id)
-		} else if kind == "video_metadata_call_output" && id == metadataID {
-			metadataID = ""
+		} else if kind == "video_metadata_call_output" && metadata[id] {
+			delete(metadata, id)
 		} else {
 			return nil, "", videoRequestError("video output does not match the preceding call type and call_id")
 		}
@@ -257,7 +261,10 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 			v.hasAudio = meta["has_audio"].(bool)
 			b, _ := json.Marshal(meta)
 			text = string(b)
-			next = videoReadFunction
+			// Do not force another read when this batch already read frames.
+			if !batchHasRead {
+				next = videoReadFunction
+			}
 		} else {
 			result, _ := item["output"].(map[string]any)
 			var err *api.APIError
@@ -272,12 +279,12 @@ func (v *codexClientVideo) replay(input []any) ([]any, string, *api.APIError) {
 			media = append(media, map[string]any{"role": "user", "content": parts})
 		}
 		// Finish the entire tool batch before inserting any user media messages.
-		if len(reads) == 0 && len(media) != 0 {
+		if len(metadata) == 0 && len(reads) == 0 && len(media) != 0 {
 			out = append(out, media...)
 			media = nil
 		}
 	}
-	if metadataID != "" || len(reads) != 0 {
+	if len(metadata) != 0 || len(reads) != 0 {
 		return nil, "", videoRequestError("missing video call output")
 	}
 	return out, next, nil

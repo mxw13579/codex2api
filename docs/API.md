@@ -312,7 +312,7 @@ OpenAI Responses 中转账号默认仍用 HTTP POST `/v1/responses`。账号设�
 
 **客户端模式**：原始文件保留在客户端，由客户端按需解码。
 
-标准 Responses 请求可设置 `parallel_tool_calls: true`。元数据仍先单独读取，之后模型可在同一轮为同一视频的不同时间窗口返回多个 `video_read_call`，不保证每轮都会并行。客户端可并发解码，按 `call_id` 为每个调用返回一条结果，顺序不限；收齐后连同完整历史一次提交。设置 `false` 请求串行，省略则沿用上游默认值。Responses Lite 仍要求串行。
+标准 Responses 请求可设置 `parallel_tool_calls: true`。首轮先读取元数据，之后模型可在同一轮为同一视频的不同时间窗口返回多个 `video_read_call`，不保证每轮都会并行；个别轮次可能同时再次请求元数据，照常逐个返回结果即可。客户端可并发解码，按 `call_id` 为每个调用返回一条结果，顺序不限；收齐后连同完整历史一次提交。设置 `false` 请求串行，省略则沿用上游默认值。Responses Lite 仍要求串行。
 
 首轮请求发到 `/v1/responses`（JSON、SSE 或 WebSocket）：
 
