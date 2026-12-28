@@ -3462,17 +3462,15 @@ func billingServiceTierCostRank(tier string) (int, bool) {
 	}
 }
 
-// 上游不支持的 JSON Schema 验证约束关键字
+// 仅清洗仍需兼容处理的关键字。工具参数和结构化输出都保留 pattern、minimum、maximum，
+// 否则即使 strict=true，上游也只能按被放宽的 schema 生成。
 var unsupportedSchemaKeys = map[string]bool{
 	"uniqueItems":      true,
 	"minItems":         true,
 	"maxItems":         true,
-	"minimum":          true,
-	"maximum":          true,
 	"exclusiveMinimum": true,
 	"exclusiveMaximum": true,
 	"multipleOf":       true,
-	"pattern":          true,
 	"minLength":        true,
 	"maxLength":        true,
 	"format":           true,

@@ -707,8 +707,8 @@ func TestSanitizeSchemaRecursesIntoDefinitions(t *testing.T) {
 	if strings.Contains(string(got), `"type":null`) {
 		t.Fatalf("null type survived inside definitions; body=%s", got)
 	}
-	if strings.Contains(string(got), `"pattern"`) {
-		t.Fatalf("unsupported key survived inside definitions; body=%s", got)
+	if gotPattern := gjson.GetBytes(got, "tools.0.parameters.definitions.A.pattern").String(); gotPattern != "^x$" {
+		t.Fatalf("pattern in definitions = %q, want ^x$", gotPattern)
 	}
 }
 
@@ -720,7 +720,7 @@ func TestTranslateRequestRecursesIntoDefinitions(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"f","parameters":{
 			"type":"object",
 			"properties":{"a":{"$ref":"#/definitions/A"}},
-			"definitions":{"A":{"type":null,"minLength":3}}
+			"definitions":{"A":{"type":null,"minLength":3,"pattern":"^x$"},"B":{"type":"integer","minimum":1,"maximum":9}}
 		}}}]
 	}`)
 
@@ -730,6 +730,10 @@ func TestTranslateRequestRecursesIntoDefinitions(t *testing.T) {
 	}
 	if strings.Contains(string(got), `"type":null`) {
 		t.Fatalf("null type survived inside definitions on chat path; body=%s", got)
+	}
+	defs := gjson.GetBytes(got, "tools.0.parameters.definitions")
+	if defs.Get("A.pattern").String() != "^x$" || defs.Get("B.minimum").Raw != "1" || defs.Get("B.maximum").Raw != "9" {
+		t.Fatalf("chat tool lost constraints: %s", defs.Raw)
 	}
 	if strings.Contains(string(got), `"minLength"`) {
 		t.Fatalf("unsupported key survived inside definitions on chat path; body=%s", got)
@@ -751,8 +755,8 @@ func TestSanitizeSchemaRecursesIntoTupleItems(t *testing.T) {
 	if strings.Contains(string(got), `"type":null`) {
 		t.Fatalf("null type survived inside tuple items; body=%s", got)
 	}
-	if strings.Contains(string(got), `"pattern"`) {
-		t.Fatalf("unsupported key survived inside tuple items; body=%s", got)
+	if gotPattern := gjson.GetBytes(got, "tools.0.parameters.properties.a.items.1.pattern").String(); gotPattern != "^x$" {
+		t.Fatalf("pattern in tuple items = %q, want ^x$", gotPattern)
 	}
 }
 
@@ -4059,7 +4063,7 @@ func TestPrepareResponsesBody_MaxEffortPassthroughByModel(t *testing.T) {
 }
 
 // issue #342: gpt-5.6 multi-agent 保留工具 collaboration.* 必须原样透传，
-// 通用 schema 清洗(剥 format/minItems/pattern 等)会破坏上游要求的逐字匹配。
+// 通用 schema 清洗(剥 format/minItems 等)会破坏上游要求的逐字匹配。
 func TestPrepareResponsesBody_ReservedCollaborationToolPassthrough(t *testing.T) {
 	raw := []byte(`{
 		"model":"gpt-5.6-sol",

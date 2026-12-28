@@ -14,9 +14,14 @@ import (
 )
 
 func schemaPolicyTestRequest(model string, lite, legacyFormat bool) []byte {
-	schema := map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string", "minLength": 1, "maxLength": 36, "pattern": "^[a-z]+$"}}, "$defs": map[string]any{"nested": map[string]any{"type": "string", "minLength": 2, "maxLength": 20}}}
+	properties := map[string]any{
+		"title": map[string]any{"type": "string", "minLength": 1, "maxLength": 36, "pattern": "^[a-z]+$"},
+		"score": map[string]any{"type": "number", "minimum": -0.5, "maximum": 0},
+	}
+	schema := map[string]any{"type": "object", "properties": properties, "$defs": map[string]any{"nested": map[string]any{"type": "string", "minLength": 2, "maxLength": 20}}}
 	format := map[string]any{"type": "json_schema", "name": "length_test", "strict": true, "schema": schema}
-	body := map[string]any{"model": model, "input": "Return a title.", "tools": []any{map[string]any{"type": "function", "name": "read", "parameters": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string", "minLength": 1}}}}}}
+	tool := map[string]any{"type": "function", "name": "read", "strict": true, "parameters": schema}
+	body := map[string]any{"model": model, "input": "Return a title.", "tools": []any{tool}}
 	if lite {
 		body["client_metadata"] = map[string]any{"ws_request_header_x_openai_internal_codex_responses_lite": "true"}
 	}
@@ -59,10 +64,7 @@ func TestResponsesStructuredSchemaPolicy(t *testing.T) {
 						t.Fatalf("%s retained=%t want=%t", path, gjson.GetBytes(got, path).Exists(), tc.wantLength)
 					}
 				}
-				if gjson.GetBytes(got, "text.format.schema.properties.title.pattern").Exists() {
-					t.Fatal("an unverified structured constraint was preserved")
-				}
-				if gjson.GetBytes(got, "tools.0.parameters.properties.path.minLength").Exists() {
+				if gjson.GetBytes(got, "tools.0.parameters.properties.title.minLength").Exists() {
 					t.Fatal("structured-output policy leaked into tool schemas")
 				}
 				if !gjson.GetBytes(got, "text.format.schema.required").IsArray() || gjson.GetBytes(got, "text.format.schema.additionalProperties").Type != gjson.False {
@@ -84,6 +86,9 @@ func TestResponsesSchemaPolicyUsesFinalModelAndTransport(t *testing.T) {
 		finalModel                   string
 		missingExecutor, rejectsLite bool
 	}{
+		{name: "sol_http", model: "gpt-6.2-sol"},
+		{name: "terra_ws", model: "gpt-6.1-terra", websocket: true},
+		{name: "astra_lite_ws", model: "gpt-6.3-astra", websocket: true, clientLite: true, wantLite: true},
 		{name: "supported_ws", clientLite: true, websocket: true, wantLite: true, wantLength: true},
 		{name: "injected_lite_astra", rules: injectLite, websocket: true, wantLite: true, wantLength: true},
 		{name: "injected_lite_luna_legacy", model: "gpt-5.6-luna", rules: injectLite, websocket: true, wantLite: true, wantLength: true, legacyFormat: true},
@@ -161,6 +166,15 @@ func TestResponsesSchemaPolicyUsesFinalModelAndTransport(t *testing.T) {
 			}
 			if lite := codexResponsesLiteRequested(captured, capturedHeaders); lite != tc.wantLite {
 				t.Fatalf("outbound Lite=%t want=%t", lite, tc.wantLite)
+			}
+			for _, path := range []string{"tools.0.parameters", "text.format.schema"} {
+				props := gjson.GetBytes(captured, path+".properties")
+				if props.Get("title.pattern").String() != "^[a-z]+$" || props.Get("score.minimum").Raw != "-0.5" || props.Get("score.maximum").Raw != "0" {
+					t.Fatalf("outbound %s lost constraints: %s", path, props.Raw)
+				}
+			}
+			if !gjson.GetBytes(captured, "tools.0.strict").Bool() || !gjson.GetBytes(captured, "text.format.strict").Bool() {
+				t.Fatal("outbound strict flag lost")
 			}
 			for path, value := range map[string]int64{
 				"text.format.schema.properties.title.minLength": 1,
