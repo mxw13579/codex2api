@@ -28,7 +28,7 @@ before(async () => {
           import {BrandingProvider} from ${src('branding.tsx')};
           import ${src('i18n.ts')}; import ${src('index.css')};
           createRoot(document.getElementById('root')).render(
-            React.createElement(MemoryRouter,{initialEntries:['/settings?tab=general']},
+            React.createElement(MemoryRouter,{initialEntries:['/settings?tab='+(window.settingsTestTab||'general')]},
               [ThemeProvider,BrandingProvider,ToastProvider,VisibleChannelsProvider].reduceRight((child,Provider) => React.createElement(Provider,null,child),React.createElement(Settings))));`
       },
     }],
@@ -44,7 +44,7 @@ before(async () => {
 
 after(async () => { await browser?.close() })
 
-async function openSettings(t) {
+async function openSettings(t, tab = 'general', overrides = {}) {
   const context = await browser.newContext({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
   t.after(() => context.close())
   const page = await context.newPage()
@@ -52,10 +52,10 @@ async function openSettings(t) {
   const server = {
     site_name: 'x', test_content: 'hi', github_proxy_url: 'http://old.test', max_concurrency: 2, global_rpm: 0, max_retries: 2,
     downstream_ws_max_connections: 8000, session_slot_buffer_seconds: 5, session_slot_buffer_enabled: true,
-    database_label: 'db', cache_label: 'cache', admin_secret: '', admin_auth_source: 'env',
+    database_label: 'db', cache_label: 'cache', admin_secret: '', admin_auth_source: 'env', ...overrides,
   }
   const puts = []
-  await page.addInitScript(() => { localStorage.setItem('lang', 'en'); localStorage.setItem('i18nextLng', 'en') })
+  await page.addInitScript(tab => { window.settingsTestTab = tab; localStorage.setItem('lang', 'en'); localStorage.setItem('i18nextLng', 'en') }, tab)
   await page.route('**/*', async route => {
     const request = route.request()
     const { pathname } = new URL(request.url())
@@ -75,7 +75,9 @@ async function openSettings(t) {
   await page.goto('http://settings.test/')
   await page.addStyleTag({ content: css })
   await page.addScriptTag({ content: script })
-  const limit = page.locator('input[type=number][min="1"][max="65535"]')
+  const limit = tab === 'general'
+    ? page.locator('input[type=number][min="1"][max="65535"]')
+    : page.locator('label', { hasText: 'Deduct points at 7-day usage of (%)' }).locator('xpath=ancestor::div[.//input][1]//input')
   await limit.waitFor()
   return { page, puts, server, limit }
 }
@@ -125,4 +127,39 @@ test('discard drops the focused edit without saving it', async t => {
   await page.waitForTimeout(200)
   assert.deepEqual(puts, [])
   assert.equal(await discard.count(), 0)
+})
+
+test('high-usage penalty fields save separately and restore invalid input', async t => {
+  const { page, puts, limit } = await openSettings(t, 'codex', {
+    high_usage_7d_threshold_percent: 90, high_usage_score_penalty: 500, auto_pause_7d_threshold: 0.95,
+  })
+  const penalty = page.locator('label', { hasText: 'Extra points to deduct' }).locator('xpath=ancestor::div[.//input][1]//input')
+  const enter = async (input, raw) => {
+    await input.click()
+    await input.press('ControlOrMeta+a')
+    await input.press('Backspace')
+    if (raw) await input.pressSequentially(raw)
+    await input.blur()
+  }
+  const rejects = async (input, raw, message, restored) => {
+    await enter(input, raw)
+    await page.getByText(message).first().waitFor()
+    assert.equal(await input.inputValue(), restored, `input ${JSON.stringify(raw)}`)
+  }
+  for (const raw of ['-5', '101', '']) await rejects(limit, raw, 'Enter a value from 0 to 100.', '90')
+  for (const raw of ['-1', '1001', '12.5', '']) await rejects(penalty, raw, 'Enter a whole number from 0 to 1000.', '500')
+  assert.deepEqual(puts, [])
+
+  const saves = async (input, raw, patch) => {
+    const count = puts.length
+    await enter(input, raw)
+    for (let i = 0; i < 100 && puts.length === count; i++) await page.waitForTimeout(20)
+    assert.deepEqual(puts.slice(count), [patch])
+    assert.equal(await input.inputValue(), raw)
+  }
+  await saves(limit, '89.5', { high_usage_7d_threshold_percent: 89.5 })
+  await saves(limit, '0.5', { high_usage_7d_threshold_percent: 0.5 })
+  await saves(limit, '0', { high_usage_7d_threshold_percent: 0 })
+  await saves(penalty, '1000', { high_usage_score_penalty: 1000 })
+  await saves(penalty, '0', { high_usage_score_penalty: 0 })
 })

@@ -843,6 +843,8 @@ func (db *DB) migrateSQLite(ctx context.Context) error {
 		{"system_settings", "models_list_read_max_bytes", "INTEGER NOT NULL DEFAULT 8388608"},
 		{"system_settings", "auto_pause_5h_threshold", "REAL DEFAULT 0"},
 		{"system_settings", "auto_pause_7d_threshold", "REAL DEFAULT 0"},
+		{"system_settings", "high_usage_7d_threshold_percent", "REAL DEFAULT 0"},
+		{"system_settings", "high_usage_score_penalty", "INTEGER DEFAULT 500"},
 		{"system_settings", "auto_pause_5h_guard_band_percent", "REAL DEFAULT 5"},
 		{"system_settings", "auto_pause_5h_guard_concurrency", "INTEGER DEFAULT 1"},
 		{"system_settings", "smart_pacing_enabled", "BOOLEAN DEFAULT 0"},

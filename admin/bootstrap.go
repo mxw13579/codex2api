@@ -501,6 +501,7 @@ func defaultBootstrapSettings() *database.SystemSettings {
 		AutoPause5hGuardBandPercent:       5,
 		AutoPause5hGuardConcurrency:       1,
 		SmartPacingMinConcurrency:         1,
+		HighUsageScorePenalty:             database.DefaultHighUsageScorePenalty,
 		SmartPacingWindows:                "5h,7d",
 		AutoResetCreditsBeforeExpiryMin:   60,
 		UTLSShutdownTimeoutMinutes:        30,

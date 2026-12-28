@@ -880,14 +880,16 @@ func (s *Store) reconcileSchedulerSettings(ctx context.Context) error {
 }
 
 // reloadSchedulerEngineSetting also applies the persisted transient-429 pause
-// switch on every replica. Pinning the scheduler engine must not prevent other
-// live settings from propagating through the outbox or periodic reconciliation.
+// switch and the high-usage penalty on every replica. Pinning the scheduler
+// engine must not prevent other live settings from propagating through the
+// outbox or periodic reconciliation.
 func (s *Store) reloadSchedulerEngineSetting(ctx context.Context) error {
 	settings, err := s.db.GetSystemSettings(ctx)
 	if err != nil || settings == nil {
 		return err
 	}
 	s.SetCodexTransient429CooldownPolicy(settings.CodexTransient429Policy())
+	s.SetHighUsagePenalty(settings.HighUsage7dThresholdPercent, settings.HighUsageScorePenalty)
 	if strings.TrimSpace(os.Getenv("CODEX_SCHEDULER_ENGINE")) == "" {
 		s.SetSchedulerEngine(settings.SchedulerEngine)
 	}

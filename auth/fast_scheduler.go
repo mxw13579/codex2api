@@ -991,7 +991,8 @@ func (a *Account) fastSchedulerSnapshotWithUsageOverride(baseLimit int64, now ti
 	defer a.mu.Unlock()
 
 	if (isPremium5hPlan(a.PlanType) && a.UsagePercent5hValid) ||
-		(IsPlusOrHigherPlan(a.PlanType) && a.UsagePercent7dValid) {
+		(IsPlusOrHigherPlan(a.PlanType) && a.UsagePercent7dValid) ||
+		a.highUsagePenalty > 0 { // 7 天窗口一重置就要取消扣分
 		a.recomputeSchedulerLocked(baseLimit)
 	}
 

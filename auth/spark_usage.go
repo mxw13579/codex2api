@@ -143,6 +143,7 @@ func (a *Account) schedulerSnapshotForPolicy(baseLimit int64, policy DispatchPol
 	}
 	now := time.Now()
 	tier, score, limit, _, _ := a.fastSchedulerSnapshotForSpark(baseLimit, now)
+	score = a.withoutHighUsagePenalty(score)
 	return tier, score, score, limit
 }
 

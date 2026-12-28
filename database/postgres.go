@@ -1667,6 +1667,8 @@ func (db *DB) migrate(ctx context.Context) error {
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS model_pricing_sync_url TEXT DEFAULT '';
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_pause_5h_threshold DOUBLE PRECISION DEFAULT 0;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_pause_7d_threshold DOUBLE PRECISION DEFAULT 0;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS high_usage_7d_threshold_percent DOUBLE PRECISION DEFAULT 0;
+	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS high_usage_score_penalty INT DEFAULT 500;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_pause_5h_guard_band_percent DOUBLE PRECISION DEFAULT 5;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS auto_pause_5h_guard_concurrency INT DEFAULT 1;
 	ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS smart_pacing_enabled BOOLEAN DEFAULT FALSE;
@@ -2666,6 +2668,8 @@ type SystemSettings struct {
 	CodexFingerprintDefaultMode string
 	AutoPause5hThreshold        float64
 	AutoPause7dThreshold        float64
+	HighUsage7dThresholdPercent float64 // 7 天已用百分比达到该值时额外扣调度分（0..100），0 = 关闭
+	HighUsageScorePenalty       int     // 额外扣多少分，0..1000
 	AutoPause5hGuardBandPercent float64
 	AutoPause5hGuardConcurrency int
 	SmartPacingEnabled          bool   // issue #312 智能配速总开关
@@ -2890,6 +2894,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 			       COALESCE(codex_continue_max_rounds, 8),
 			       COALESCE(auto_pause_5h_threshold, 0),
 			       COALESCE(auto_pause_7d_threshold, 0),
+			       COALESCE(high_usage_7d_threshold_percent, 0),
+			       COALESCE(high_usage_score_penalty, 500),
 			       COALESCE(auto_pause_5h_guard_band_percent, 5),
 			       COALESCE(auto_pause_5h_guard_concurrency, 1),
 			       COALESCE(smart_pacing_enabled, false),
@@ -2988,6 +2994,8 @@ func (db *DB) GetSystemSettings(ctx context.Context) (*SystemSettings, error) {
 		&s.CodexContinueMaxRounds,
 		&s.AutoPause5hThreshold,
 		&s.AutoPause7dThreshold,
+		&s.HighUsage7dThresholdPercent,
+		&s.HighUsageScorePenalty,
 		&s.AutoPause5hGuardBandPercent,
 		&s.AutoPause5hGuardConcurrency,
 		&s.SmartPacingEnabled,
@@ -3209,6 +3217,9 @@ func NormalizeCodexFingerprintDefaultMode(mode string) string {
 	}
 }
 
+// DefaultHighUsageScorePenalty 是高用量扣分的默认值；阈值默认 0，因此默认不生效。
+const DefaultHighUsageScorePenalty = 500
+
 // systemSettingsExecer 让同一份 system_settings upsert 既能直接在连接上执行，
 // 也能在事务内执行，供需要原子提交多份设置的调用方复用。
 type systemSettingsExecer interface {
@@ -3348,9 +3359,11 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					background_quiet_hours,
 					claude_oauth_keepalive_enabled,
 					codex_turn_id_scope_mode,
-					downstream_ws_max_connections
+					downstream_ws_max_connections,
+					high_usage_7d_threshold_percent,
+					high_usage_score_penalty
 					)
-						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133, $134, $135, $136, $137)
+						VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76, $77, $78, $79, $80, $81, $82, $83, $84, $85, $86, $87, $88, $89, $90, $91, $92, $93, $94, $95, $96, $97, $98, $99, $100, $101, $102, $103, $104, $105, $106, $107, $108, $109, $110, $111, $112, $113, $114, $115, $116, $117, $118, $119, $120, $121, $122, $123, $124, $125, $126, $127, $130, $131, $132, $133, $134, $135, $136, $137, $138, $139)
 				ON CONFLICT (id) DO UPDATE SET
 				site_name               = EXCLUDED.site_name,
 				site_logo               = EXCLUDED.site_logo,
@@ -3483,7 +3496,9 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 					background_quiet_hours = EXCLUDED.background_quiet_hours,
 					claude_oauth_keepalive_enabled = EXCLUDED.claude_oauth_keepalive_enabled,
 					codex_turn_id_scope_mode = EXCLUDED.codex_turn_id_scope_mode,
-					downstream_ws_max_connections = EXCLUDED.downstream_ws_max_connections
+					downstream_ws_max_connections = EXCLUDED.downstream_ws_max_connections,
+					high_usage_7d_threshold_percent = EXCLUDED.high_usage_7d_threshold_percent,
+					high_usage_score_penalty = EXCLUDED.high_usage_score_penalty
 			`, NormalizeSiteName(s.SiteName), strings.TrimSpace(s.SiteLogo),
 		s.MaxConcurrency, s.GlobalRPM, s.TestModel, testContent, s.TestConcurrency, s.ProxyURL, s.PgMaxConns, s.RedisPoolSize,
 		s.AutoCleanUnauthorized, s.AutoCleanRateLimited, s.AdminSecret, s.AutoCleanFullUsage, s.ProxyPoolEnabled,
@@ -3547,7 +3562,8 @@ func updateSystemSettingsWithExecer(ctx context.Context, execer systemSettingsEx
 		NormalizeCodexTurnRateLimitRerollTarget(s.CodexTurnRateLimitRerollTarget),
 		quietHours, s.ClaudeOAuthKeepaliveEnabled,
 		NormalizeCodexTurnIDScopeMode(s.CodexTurnIDScopeMode),
-		NormalizeDownstreamWSMaxConnections(s.DownstreamWSMaxConnections))
+		NormalizeDownstreamWSMaxConnections(s.DownstreamWSMaxConnections),
+		s.HighUsage7dThresholdPercent, s.HighUsageScorePenalty)
 	return err
 }
 

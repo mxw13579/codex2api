@@ -2983,6 +2983,8 @@ export default function Settings() {
     image_s3_force_path_style: false,
     auto_pause_5h_threshold: 0,
     auto_pause_7d_threshold: 0,
+    high_usage_7d_threshold_percent: 0,
+    high_usage_score_penalty: 500,
     auto_pause_5h_guard_band_percent: 5,
     auto_pause_5h_guard_concurrency: 1,
     smart_pacing_enabled: false,
@@ -3399,6 +3401,10 @@ export default function Settings() {
       return
     }
     void autoSaveSettingsPatch(buildResponseCacheBudgetPatch(next))
+  }
+
+  const rejectHighUsagePenalty = (message: string) => {
+    if (!discardingRef.current) showToast(message, 'error')
   }
 
   const loadSettingsData = useCallback(async () => {
@@ -4399,6 +4405,33 @@ export default function Settings() {
                         }}
                         onValueCommit={(value) => {
                           void autoSaveSettingsPatch({ auto_pause_7d_threshold: value / 100 })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.highUsage7dThreshold')} description={t('settings.highUsage7dThresholdHint')}>
+                      <DraftNumberInput
+                        min={0}
+                        max={100}
+                        step={0.1}
+                        inputMode="decimal"
+                        integer={false}
+                        value={settingsForm.high_usage_7d_threshold_percent ?? 0}
+                        onValueReject={() => rejectHighUsagePenalty(t('settings.highUsage7dThresholdInvalid'))}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, high_usage_7d_threshold_percent: value }))
+                          void autoSaveSettingsPatch({ high_usage_7d_threshold_percent: value })
+                        }}
+                      />
+                    </SettingField>
+                    <SettingField label={t('settings.highUsageScorePenalty')} description={t('settings.highUsageScorePenaltyHint')}>
+                      <DraftNumberInput
+                        min={0}
+                        max={1000}
+                        value={settingsForm.high_usage_score_penalty ?? 500}
+                        onValueReject={() => rejectHighUsagePenalty(t('settings.highUsageScorePenaltyInvalid'))}
+                        onValueChange={(value) => {
+                          setSettingsForm(f => ({ ...f, high_usage_score_penalty: value }))
+                          void autoSaveSettingsPatch({ high_usage_score_penalty: value })
                         }}
                       />
                     </SettingField>

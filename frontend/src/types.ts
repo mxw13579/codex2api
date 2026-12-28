@@ -697,6 +697,7 @@ export interface AccountRow {
     usage_penalty_7d: number
     usage_urgency_bonus_5h?: number
     usage_urgency_bonus_7d?: number
+    high_usage_penalty?: number
     latency_penalty: number
     success_rate_penalty?: number
   }
@@ -2620,6 +2621,10 @@ export interface SystemSettings {
   image_s3_force_path_style: boolean
   auto_pause_5h_threshold: number
   auto_pause_7d_threshold: number
+  /** 7 天已用百分比（0..100）达到该值时额外扣调度分；0 = 关闭。 */
+  high_usage_7d_threshold_percent: number
+  /** 额外扣多少分（0..1000 的整数）；与账号自己的分数偏移互不影响。 */
+  high_usage_score_penalty: number
   auto_pause_5h_guard_band_percent: number
   auto_pause_5h_guard_concurrency: number
   smart_pacing_enabled: boolean

@@ -2921,7 +2921,8 @@
     "reasonLatency": "延迟",
     "reasonSuccess": "成功",
     "reason5hUrgency": "5h 快重置",
-    "reason7dUrgency": "7d 快重置"
+    "reason7dUrgency": "7d 快重置",
+    "reasonHighUsage": "7 天用量偏高"
   },
   "usage": {
     "upstreamCookies": {
@@ -5386,6 +5387,12 @@
     "globalAutoPauseDesc": "为所有账号设置默认的自动暂停阈值。账号级别或分组级别的设置优先于全局设置。",
     "globalAutoPause5h": "全局 5h 阈值(%)",
     "globalAutoPause7d": "全局 7d 阈值(%)",
+    "highUsage7dThreshold": "7 天用量达到多少时扣分 (%)",
+    "highUsage7dThresholdHint": "账号的 7 天用量达到该百分比后额外扣分，让新会话优先分给同一调度优先级里更宽裕的号。0 表示关闭，只对 Codex 账号生效。不改动调度优先级，不会因此改用更低优先级的号；老会话不受影响。",
+    "highUsage7dThresholdInvalid": "请输入 0～100 之间的数值，已恢复原值。",
+    "highUsageScorePenalty": "额外扣多少分",
+    "highUsageScorePenaltyHint": "独立的额外扣分，与账号自己的加减分互不影响，只在同一调度优先级内生效。扣 100 分及以上时，新会话要等同优先级、同健康档位的其他号都满了才会分到它；低于 100 分时按比例少分，例如扣 80 分约为原来的 20%。0 表示关闭。",
+    "highUsageScorePenaltyInvalid": "请输入 0～1000 之间的整数，已恢复原值。",
     "autoPause5hGuardBand": "5h 保护带(%)",
     "autoPause5hGuardBandHint": "5h 用量接近暂停线时提前降并发，减慢额度消耗。填写提前多少个百分点开始保护；0 表示关闭。",
     "autoPause5hGuardBandPlaceholder": "留空或 0 表示不启用",

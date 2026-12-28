@@ -2021,6 +2021,7 @@ type schedulerBreakdownResponse struct {
 	UsageUrgencyBonus5h float64 `json:"usage_urgency_bonus_5h"`
 	UsageUrgencyBonus7d float64 `json:"usage_urgency_bonus_7d"`
 	ExpiryUrgencyBonus  float64 `json:"expiry_urgency_bonus"`
+	HighUsagePenalty    float64 `json:"high_usage_penalty"`
 	LatencyPenalty      float64 `json:"latency_penalty"`
 	SuccessRatePenalty  float64 `json:"success_rate_penalty"`
 }
@@ -9788,6 +9789,8 @@ type settingsResponse struct {
 	ImageS3ForcePathStyle            bool                     `json:"image_s3_force_path_style"`
 	AutoPause5hThreshold             float64                  `json:"auto_pause_5h_threshold"`
 	AutoPause7dThreshold             float64                  `json:"auto_pause_7d_threshold"`
+	HighUsage7dThresholdPercent      float64                  `json:"high_usage_7d_threshold_percent"`
+	HighUsageScorePenalty            int                      `json:"high_usage_score_penalty"`
 	AutoPause5hGuardBandPercent      float64                  `json:"auto_pause_5h_guard_band_percent"`
 	AutoPause5hGuardConcurrency      int                      `json:"auto_pause_5h_guard_concurrency"`
 	SmartPacingEnabled               bool                     `json:"smart_pacing_enabled"`
@@ -9966,6 +9969,8 @@ type updateSettingsReq struct {
 	ImageS3ForcePathStyle               *bool                            `json:"image_s3_force_path_style"`
 	AutoPause5hThreshold                *float64                         `json:"auto_pause_5h_threshold"`
 	AutoPause7dThreshold                *float64                         `json:"auto_pause_7d_threshold"`
+	HighUsage7dThresholdPercent         *float64                         `json:"high_usage_7d_threshold_percent"`
+	HighUsageScorePenalty               *int                             `json:"high_usage_score_penalty"`
 	AutoPause5hGuardBandPercent         *float64                         `json:"auto_pause_5h_guard_band_percent"`
 	AutoPause5hGuardConcurrency         *int                             `json:"auto_pause_5h_guard_concurrency"`
 	SmartPacingEnabled                  *bool                            `json:"smart_pacing_enabled"`
@@ -10645,6 +10650,7 @@ func (h *Handler) GetSettings(c *gin.Context) {
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 	continuousRetryPolicy := h.store.GetContinuousRetryPolicy()
 	badRequestRetryPolicy := h.store.GetBadRequestRetryPolicy()
+	highUsage7dThresholdPercent, highUsageScorePenalty := h.store.GetHighUsagePenalty()
 	c.JSON(http.StatusOK, settingsResponse{
 		RejectedReplayMode:                  continuousRetryPolicy.RejectedReplayMode,
 		BadRequestRetryEnabled:              badRequestRetryPolicy.Enabled,
@@ -10820,6 +10826,8 @@ func (h *Handler) GetSettings(c *gin.Context) {
 		ImageS3ForcePathStyle:               imgCfg.ForcePathStyle,
 		AutoPause5hThreshold:                h.store.GetGlobalAutoPause5hThreshold(),
 		AutoPause7dThreshold:                h.store.GetGlobalAutoPause7dThreshold(),
+		HighUsage7dThresholdPercent:         highUsage7dThresholdPercent,
+		HighUsageScorePenalty:               highUsageScorePenalty,
 		AutoPause5hGuardBandPercent:         h.store.GetAutoPause5hGuardBandPercent(),
 		AutoPause5hGuardConcurrency:         h.store.GetAutoPause5hGuardConcurrency(),
 		SmartPacingEnabled:                  h.store.GetSmartPacingEnabled(),
@@ -10860,6 +10868,14 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	var req updateSettingsReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeError(c, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if v := req.HighUsage7dThresholdPercent; v != nil && !(*v >= 0 && *v <= 100) {
+		writeError(c, http.StatusBadRequest, "high_usage_7d_threshold_percent 必须在 0-100 之间（0 表示关闭）")
+		return
+	}
+	if v := req.HighUsageScorePenalty; v != nil && (*v < 0 || *v > 1000) {
+		writeError(c, http.StatusBadRequest, "high_usage_score_penalty 必须是 0-1000 的整数")
 		return
 	}
 	if v := req.DownstreamWSMaxConnections; v != nil && (*v < 1 || *v > database.MaxDownstreamWSConnections) {
@@ -12270,6 +12286,18 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	} else if existingSettings != nil {
 		systemSettings.DownstreamWSMaxConnections = existingSettings.DownstreamWSMaxConnections
 	}
+	// 没提交的字段沿用库里的值：两项互不影响，其他实例刚改过、本实例还没同步时也不会覆盖。
+	systemSettings.HighUsage7dThresholdPercent, systemSettings.HighUsageScorePenalty = h.store.GetHighUsagePenalty()
+	if existingSettings != nil {
+		systemSettings.HighUsage7dThresholdPercent = existingSettings.HighUsage7dThresholdPercent
+		systemSettings.HighUsageScorePenalty = existingSettings.HighUsageScorePenalty
+	}
+	if req.HighUsage7dThresholdPercent != nil {
+		systemSettings.HighUsage7dThresholdPercent = *req.HighUsage7dThresholdPercent
+	}
+	if req.HighUsageScorePenalty != nil {
+		systemSettings.HighUsageScorePenalty = *req.HighUsageScorePenalty
+	}
 	// UpdateSystemSettings replaces the whole row. Carry forward opaque
 	// rollback columns only from storage; the two CAS guards above preserve
 	// keys and rules in SQL, without copying either into the request.
@@ -12313,6 +12341,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 				return
 			}
 			writeError(c, http.StatusInternalServerError, "保存防护设置失败，设置未生效："+err.Error())
+			return
+		}
+		if req.HighUsage7dThresholdPercent != nil || req.HighUsageScorePenalty != nil {
+			writeError(c, http.StatusInternalServerError, "保存高用量扣分设置失败，设置未生效")
 			return
 		}
 		if req.CodexUpstreamCookieLogEnabled != nil {
@@ -12401,6 +12433,10 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		if req.SessionSlotBufferSeconds != nil {
 			h.store.SetSessionSlotBuffer(time.Duration(sessionSlotBufferSeconds) * time.Second)
 			log.Printf("设置已更新: session_slot_buffer_seconds = %d", sessionSlotBufferSeconds)
+		}
+		h.store.SetHighUsagePenalty(systemSettings.HighUsage7dThresholdPercent, systemSettings.HighUsageScorePenalty)
+		if req.HighUsage7dThresholdPercent != nil || req.HighUsageScorePenalty != nil {
+			log.Printf("设置已更新: high_usage_7d_threshold_percent = %.2f high_usage_score_penalty = %d", systemSettings.HighUsage7dThresholdPercent, systemSettings.HighUsageScorePenalty)
 		}
 		runtimeCfg.CodexImagesMainModel = codexImagesMainModel
 		runtimeCfg.DownstreamWSMaxConnections = systemSettings.DownstreamWSMaxConnections
@@ -12573,6 +12609,7 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 	}
 	modelCooldownSettings := h.store.GetModelCooldownSettings()
 
+	highUsage7dThresholdPercent, highUsageScorePenalty := h.store.GetHighUsagePenalty()
 	c.JSON(http.StatusOK, settingsResponse{
 		RejectedReplayMode:                  continuousRetryPolicy.RejectedReplayMode,
 		BadRequestRetryEnabled:              badRequestRetryPolicy.Enabled,
@@ -12749,6 +12786,8 @@ func (h *Handler) UpdateSettings(c *gin.Context) {
 		ImageS3ForcePathStyle:               imgCfg.ForcePathStyle,
 		AutoPause5hThreshold:                h.store.GetGlobalAutoPause5hThreshold(),
 		AutoPause7dThreshold:                h.store.GetGlobalAutoPause7dThreshold(),
+		HighUsage7dThresholdPercent:         highUsage7dThresholdPercent,
+		HighUsageScorePenalty:               highUsageScorePenalty,
 		AutoPause5hGuardBandPercent:         h.store.GetAutoPause5hGuardBandPercent(),
 		AutoPause5hGuardConcurrency:         h.store.GetAutoPause5hGuardConcurrency(),
 		SmartPacingEnabled:                  h.store.GetSmartPacingEnabled(),

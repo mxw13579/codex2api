@@ -780,6 +780,12 @@
   "settings": {
     "codexUpstreamCookieLog": "在請求日誌中記錄上游 Cookie",
     "codexUpstreamCookieLogDesc": "預設關閉。將原始 Cookie / Set-Cookie 請求與回應標頭，以及 __oailb / unified 路由資訊儲存至現有請求日誌詳情，供管理員檢視。修改後自動儲存並立即生效，僅影響後續請求，無需重新啟動。遵循用量日誌的記錄模式和保留策略：僅錯誤模式只保留錯誤日誌，關閉模式不儲存日誌。",
+    "highUsage7dThreshold": "7 天用量達到多少時扣分 (%)",
+    "highUsage7dThresholdHint": "帳號的 7 天用量達到該百分比後額外扣分，讓新會話優先分給同一調度優先級裡更寬裕的帳號。0 表示關閉，只對 Codex 帳號生效。不改動調度優先級，不會因此改用更低優先級的帳號；舊會話不受影響。",
+    "highUsage7dThresholdInvalid": "請輸入 0～100 之間的數值，已恢復原值。",
+    "highUsageScorePenalty": "額外扣多少分",
+    "highUsageScorePenaltyHint": "獨立的額外扣分，與帳號自己的加減分互不影響，只在同一調度優先級內生效。扣 100 分及以上時，新會話要等同優先級、同健康檔位的其他帳號都滿了才會分到它；低於 100 分時按比例少分，例如扣 80 分約為原來的 20%。0 表示關閉。",
+    "highUsageScorePenaltyInvalid": "請輸入 0～1000 之間的整數，已恢復原值。",
     "quietHours": "巡檢暫停時段（北京時間 UTC+8）",
     "quietHoursDesc": "在每天指定時段暫停自動 Token 更新、用量探針、封禁恢復探測、定時連線測試及官方用量同步。支援多時段、跨午夜及重疊；包含開始，不包含結束。手動操作、請求觸發的驗證修復及正常呼叫不受影響；已開始的任務允許完成。結束可填 24:00。",
     "quietHoursEmpty": "未設定暫停時段，全天按巡檢間隔執行。",
@@ -2351,7 +2357,8 @@
     }
   },
   "scheduler": {
-    "channel": "渠道"
+    "channel": "渠道",
+    "reasonHighUsage": "7 天用量偏高"
   },
   "claude": {
     "apiKeyPolicyHint": "API Key 請求按原始內容轉送，不套用 Claude Code 用戶端/版本限制及 OAuth 請求上限；全域提示詞過濾仍然生效。",

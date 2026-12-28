@@ -2921,7 +2921,8 @@
     "reasonLatency": "Latency",
     "reasonSuccess": "Success",
     "reason5hUrgency": "5h Reset Soon",
-    "reason7dUrgency": "7d Reset Soon"
+    "reason7dUrgency": "7d Reset Soon",
+    "reasonHighUsage": "High 7d Usage"
   },
   "usage": {
     "upstreamCookies": {
@@ -5391,6 +5392,12 @@
     "globalAutoPauseDesc": "Set default auto-pause thresholds for all accounts. Account-level or group-level settings take priority.",
     "globalAutoPause5h": "Global 5h Threshold (%)",
     "globalAutoPause7d": "Global 7d Threshold (%)",
+    "highUsage7dThreshold": "Deduct points at 7-day usage of (%)",
+    "highUsage7dThresholdHint": "Once an account's 7-day usage reaches this percentage, extra points are deducted so new sessions go first to accounts with more room at the same scheduling priority. 0 turns this off. Codex accounts only. Scheduling priority is never changed, so this does not push sessions down to lower-priority accounts. Existing sessions are not affected.",
+    "highUsage7dThresholdInvalid": "Enter a value from 0 to 100. The previous value was restored.",
+    "highUsageScorePenalty": "Extra points to deduct",
+    "highUsageScorePenaltyHint": "A separate deduction that does not touch an account's own score adjustment and only applies within the same scheduling priority. At 100 or more, an account gets new sessions only after the others at the same priority and health tier are full. Below 100 its share shrinks in proportion: deducting 80 leaves about 20%. 0 turns this off.",
+    "highUsageScorePenaltyInvalid": "Enter a whole number from 0 to 1000. The previous value was restored.",
     "autoPause5hGuardBand": "5h Guard Band (%)",
     "autoPause5hGuardBandHint": "Reduce concurrency when 5h usage nears the pause line to slow quota consumption. Enter how many percentage points early to start; 0 turns it off.",
     "autoPause5hGuardBandPlaceholder": "Blank or 0 to disable",

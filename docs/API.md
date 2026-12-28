@@ -2456,6 +2456,8 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
   "auto_clean_full_usage": false,
   "auto_clean_error": false,
   "auto_activate_5h_window_enabled": false,
+  "high_usage_7d_threshold_percent": 0,
+  "high_usage_score_penalty": 500,
   "proxy_pool_enabled": false,
   "fast_scheduler_enabled": false,
   "max_retries": 2,
@@ -2520,6 +2522,8 @@ curl -X DELETE "http://localhost:8080/api/admin/account-groups/1?force=true" \
 Codex 维护请求默认与对话请求共用客户端身份解析和账号自定义身份头，设置中不再提供单独开关。模型清单版本与解析出的客户端版本保持一致；身份解析失败时返回错误，不回退固定身份。维护请求仅设置各端点所需的头，不额外添加会话标识或 attestation。订阅同步的浏览器协议回退保持独立。兼容模式允许官方客户端透传时，后台请求使用配置身份，不追踪或复用某个下游客户端的实时身份。
 
 `max_retries`、`max_rate_limit_retries` 与 `codex_ws_silent_max_retries` 是有限重试预算：管理界面和 API 中，`max_rate_limit_retries` 的范围为 `0` 到 `100`，`max_retries` 与 `codex_ws_silent_max_retries` 仍为 `0` 到 `10`（`0` 禁用对应预算）。429 预算为 `100` 时，纯 429 错误链最多进行初次请求加 100 次重试；较大预算会增加等待时间和上游请求量，客户端取消、已输出内容等停止条件仍然生效。需要持续重试时使用独立的 `continuous_retry_enabled` 开关；它不会改变这些有限预算的含义。开关打开后，可在 `continuous_retry_categories` 选择 `transport`、`http_429`、`http_4xx`、`http_5xx`、`stream_error`、`response_failed`、`context_error`，并用 `continuous_retry_status_codes`（例如 `[403,404,501]`）或 `continuous_retry_error_codes`（例如 `["rate_limited","context_length_exceeded"]`）精确追加匹配。类别、状态码、错误代码任一命中即可进入持续重试；403、404、上下文错误及“全部 `response.failed`”默认不选中（501 已由默认的 `http_5xx` 类别覆盖）。普通自选模式不会把结构化安全策略拒绝升级为无限重试。永久额度/余额错误（如 `insufficient_quota`、`quota_exceeded`、`billing_hard_limit`、`billing_limit_reached`、`spend_limit`、`credit_balance`、`insufficient_balance`、`usage_limited`）不会因为通用类别进入无限循环；只有管理员明确选择对应额度错误代码，或明确启用下述超级开关时，才会进入持续重试。
+
+`high_usage_7d_threshold_percent`（`0`～`100`，可带小数，默认 `0`）与 `high_usage_score_penalty`（`0`～`1000` 的整数，默认 `500`）控制高用量扣分：Codex 账号的 7 天已用百分比达到前者时，额外扣后者这么多调度分，任一项为 `0` 都表示关闭。扣分不写入 `score_bias_override`，也不改变调度优先级。两项可分别提交，未提交或为 `null` 时保持原值，超出范围返回 HTTP 400；保存后立即生效，保存失败返回 HTTP 500 且不改变当前行为。账号详情的 `scheduler_breakdown.high_usage_penalty` 是当前实际扣掉的分数。详见[配置说明](CONFIGURATION.md#高用量扣分)。
 
 `rejected_replay_mode` 独立控制重复被拒请求的处理。`PUT /api/admin/settings` 可单独提交 `{"rejected_replay_mode":"observe"}`，允许 `off`（关闭）、`observe`（默认，仅统计）、`block`（冷却期内本地拒绝）。保存后对新请求及 WebSocket 新轮次生效，不改变内部重试开关。
 

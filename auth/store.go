@@ -498,6 +498,8 @@ type Account struct {
 	ModelCooldownBackoffOverride   *bool
 
 	SubscriptionExpiresAt time.Time
+
+	highUsageAccountState
 }
 
 type ModelCooldown struct {
@@ -547,6 +549,7 @@ type SchedulerBreakdown struct {
 	UsageUrgencyBonus5h float64
 	UsageUrgencyBonus7d float64
 	ExpiryUrgencyBonus  float64
+	HighUsagePenalty    float64 // 7 天用量达到阈值时的额外扣分，只影响调度分
 	LatencyPenalty      float64
 	SuccessRatePenalty  float64 // 滑动窗口成功率惩罚
 }
@@ -1461,6 +1464,7 @@ func (a *Account) recomputeSchedulerLocked(baseLimit int64) {
 		breakdown.ExpiryUrgencyBonus = a.expiryUrgencyBonusLocked(now)
 	}
 	dispatchScore := score + float64(scoreBiasEffective) + breakdown.UsageUrgencyBonus5h + breakdown.UsageUrgencyBonus7d + breakdown.ExpiryUrgencyBonus - a.quotaAutoPause5hGuardDispatchPenaltyLocked(now)
+	dispatchScore = a.applyHighUsagePenaltyLocked(dispatchScore, now)
 
 	a.HealthTier = tier
 	a.SchedulerScore = score
@@ -1843,6 +1847,7 @@ func (a *Account) GetQuotaAutoPauseWindow() string {
 }
 
 func (a *Account) recomputeEffectiveAutoPause(s *Store) {
+	a.bindHighUsagePolicyLocked(s)
 	a.effectiveAutoPause5h = resolveEffectiveThreshold(a.AutoPause5hThreshold, a.GroupIDs, s, true)
 	a.effectiveAutoPause7d = resolveEffectiveThreshold(a.AutoPause7dThreshold, a.GroupIDs, s, false)
 	if s != nil {
@@ -3779,6 +3784,7 @@ func (a *Account) GetSchedulerDebugSnapshot(baseLimit int64) SchedulerDebugSnaps
 		breakdown.UsageUrgencyBonus7d = a.premium7dUsageUrgencyBonusLocked(now)
 		breakdown.ExpiryUrgencyBonus = a.expiryUrgencyBonusLocked(now)
 	}
+	breakdown.HighUsagePenalty = a.highUsagePenalty
 	return SchedulerDebugSnapshot{
 		HealthTier:               string(a.HealthTier),
 		SchedulerScore:           a.SchedulerScore,
@@ -4239,6 +4245,8 @@ type Store struct {
 	groupBaseConcurrencyOverrides sync.Map // int64 -> int64; missing means inherit global
 	groupNames                    sync.Map // int64 -> string; 组 ID→名，供 payload 规则按组名匹配
 	groupProxyURLs                sync.Map // int64 -> []string; 组级代理列表(issue #479),missing = 未设置
+
+	highUsagePolicy atomic.Pointer[highUsagePolicy] // nil = 关闭
 }
 
 // sessionAffinity 记录某个 sessionKey 当前粘附到哪个账号/代理。
@@ -4902,6 +4910,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 			AutoPause5hGuardConcurrency:        defaultAutoPause5hGuardConcurrency,
 			SmartPacingMinConcurrency:          defaultSmartPacingMinConcurrency,
 			SmartPacingWindows:                 "5h,7d",
+			HighUsageScorePenalty:              database.DefaultHighUsageScorePenalty,
 		}
 	}
 	backgroundCtx, backgroundCancel := context.WithCancel(context.Background())
@@ -5069,6 +5078,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.smartPacingEnabled = settings.SmartPacingEnabled
 	s.smartPacingMinConcurrency = normalizeSmartPacingMinConcurrency(settings.SmartPacingMinConcurrency)
 	s.smartPacingWindows = normalizeSmartPacingWindows(settings.SmartPacingWindows)
+	s.SetHighUsagePenalty(settings.HighUsage7dThresholdPercent, settings.HighUsageScorePenalty)
 
 	// 加载代理池（含全部托管 URL，供禁用后 fail-closed 识别）
 	if s.proxyPoolLoader != nil {
@@ -8117,6 +8127,7 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 		tierPriority      int
 		limit             int64
 		rank              float64
+		last              bool // 高用量扣分达到 100：同层其他账号都拿不下时才轮到
 	}
 	maxConcurrency := s.maxConcurrency.Load()
 	weighted := s.GetSchedulerMode() == schedulerModeRoundRobin
@@ -8141,11 +8152,21 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 		if limit <= 0 || load >= limit {
 			continue
 		}
-		weight := 1.0
+		weight, last := 1.0, false
 		if weighted {
 			weight = acc.dispatchWeight(maxConcurrency)
 			if weight == 0 {
 				continue
+			}
+		}
+		// 高用量账号按扣分比例缩小份额，扣到 100 分及以上则排到同层最后（此时保留原权重，
+		// 整层都扣分时仍按容量分摊）。只改它自己的排名，其他账号之间的键映射不变；层的
+		// 划分在后面按调度优先级和健康档位单独进行，不受扣分影响。
+		if policy != DispatchPolicySpark {
+			if penalty := acc.highUsagePenaltyApplied(); penalty >= 100 {
+				last = true
+			} else {
+				weight *= 1 - penalty/100
 			}
 		}
 		hasher := fnv.New64a()
@@ -8159,6 +8180,7 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 			limit:             limit,
 			// FNV-1a 没有末端混淆,必须再过 fmix64,原因见 nextAccountForFreshAffinity 说明。
 			rank: affinityRank(fmix64(hasher.Sum64()), weight),
+			last: last,
 		})
 	}
 	if len(candidates) == 0 {
@@ -8179,7 +8201,12 @@ func (s *Store) nextAccountForFreshAffinityWithDispatch(key string, apiKeyID int
 			layer = append(layer, c)
 		}
 	}
-	sort.Slice(layer, func(i, j int) bool { return layer[i].rank > layer[j].rank })
+	sort.Slice(layer, func(i, j int) bool {
+		if layer[i].last != layer[j].last {
+			return layer[j].last
+		}
+		return layer[i].rank > layer[j].rank
+	})
 
 	for _, c := range layer {
 		if s.accountHasBlockingCachedCooldown(c.acc, policy) {
@@ -10118,6 +10145,7 @@ func (s *Store) AddAccounts(accounts []*Account) {
 		}
 		acc.recomputeEffectiveIgnoreUsageLimitStatus(ignoreUsageLimit)
 		acc.recomputeEffectiveGroupBaseConcurrency(s)
+		acc.bindHighUsagePolicyLocked(s)
 		acc.recomputeSchedulerLocked(maxConcurrency)
 		acc.mu.Unlock()
 		added = append(added, acc)
