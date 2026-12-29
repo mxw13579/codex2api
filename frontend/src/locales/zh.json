@@ -5443,7 +5443,7 @@
     "codexPreflightSSEPassthrough": "前置元数据事件立即透传（旧版兼容）",
     "codexPreflightSSEPassthroughDesc": "把内容生成前的上游元数据事件（codex.rate_limits / codex.response.metadata / response.metadata）立即转发给下游，而不是缓冲到首个真实内容事件。适配把“首条 SSE 数据帧”当作首响应时间的多层网关。",
     "codexPreflightSSEPassthroughEnabled": "启用立即透传",
-    "codexPreflightSSEPassthroughEnabledDesc": "警告：旧版兼容模式，默认关闭。开启后首个内容事件之前就会提交 HTTP 200，此窗口内的上游失败只能以 200 + SSE failed 帧下发——真实 HTTP 错误码、首包前静默换号重试、超窗自动压缩在该窗口内全部失效。热更新即时生效，无需重启。",
+    "codexPreflightSSEPassthroughEnabledDesc": "警告：旧版兼容模式，默认关闭。开启后首个内容事件之前就会提交 HTTP 200。此窗口内的过载、断流等可重试失败仍会静默重试，元数据只下发一次；但最终失败只能以 200 + SSE failed 帧下发，真实 HTTP 错误码和超窗自动压缩在该窗口内不可用。热更新即时生效，无需重启。",
     "codexCompatToggles": "压缩与兼容开关",
     "codexCompatTogglesDesc": "超窗自动压缩、compact 端点改写与前置元数据事件透传，均即时生效。",
     "modelCooldownTitle": "模型 429 冷却策略",

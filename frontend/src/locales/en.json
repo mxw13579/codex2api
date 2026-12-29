@@ -5448,7 +5448,7 @@
     "codexPreflightSSEPassthrough": "Preflight SSE Passthrough (Legacy Compat)",
     "codexPreflightSSEPassthroughDesc": "Forward pre-content upstream metadata events (codex.rate_limits / codex.response.metadata / response.metadata) to the downstream immediately instead of buffering them until the first real content event. For multi-tier gateways that treat the first SSE data frame as time-to-first-response.",
     "codexPreflightSSEPassthroughEnabled": "Enable immediate passthrough",
-    "codexPreflightSSEPassthroughEnabledDesc": "Warning: legacy compatibility mode, off by default. When enabled, HTTP 200 is committed before the first content event; upstream failures in that window can only be delivered as 200 + SSE failed frames — real HTTP error codes, pre-first-token silent account rotation, and overflow auto-compact are all unavailable in that window. Hot-reloads without restart.",
+    "codexPreflightSSEPassthroughEnabledDesc": "Warning: legacy compatibility mode, off by default. When enabled, HTTP 200 is committed before the first content event. Retryable failures in that window (overload, stream breaks) are still retried silently and metadata is sent only once, but a final failure can only be delivered as 200 + SSE failed frames — real HTTP error codes and overflow auto-compact are unavailable in that window. Hot-reloads without restart.",
     "codexCompatToggles": "Compaction & compatibility toggles",
     "codexCompatTogglesDesc": "Overflow auto-compact, compact endpoint rewrite and preflight metadata passthrough; all apply instantly.",
     "modelCooldownTitle": "Model 429 cooldown policy",

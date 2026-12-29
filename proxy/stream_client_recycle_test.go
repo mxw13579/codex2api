@@ -98,7 +98,7 @@ func TestStreamClientRecycleResponsesWSUpstream(t *testing.T) {
 			}
 			err := h.streamResponsesWSUpstream(c.Request.Context(), c, nil, resp, account, streamRecycleProxy, "", auth.SessionAffinityGuard{},
 				false, false, "test", "test", "test", "", "", "", "", nil, time.Now(), nil,
-				false, false, tc.viaWebsocket, nil, 1, nil, database.ContinuousRetryPolicy{}, nil, nil)
+				false, false, tc.viaWebsocket, nil, 1, nil, &preflightRelay{}, database.ContinuousRetryPolicy{}, nil, nil)
 			var closeErr *responsesWSCloseError
 			if !errors.As(err, &closeErr) {
 				t.Fatalf("expected stream failure, got %v", err)

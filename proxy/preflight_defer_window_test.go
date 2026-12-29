@@ -112,14 +112,15 @@ func TestPreflightDeferWindowRetriesOverloadAfterMetadata(t *testing.T) {
 	}
 }
 
-// 对照：不配置窗口时保持原透传行为（元数据已写出，降载不重试）。
-func TestPreflightDeferWindowDisabledKeepsLegacyPassthrough(t *testing.T) {
+// 不配置窗口：元数据立即写出，但它不算正文，紧跟的降载仍然重试。
+func TestPreflightDeferWindowDisabledStillRetriesAfterMetadata(t *testing.T) {
 	rec, calls := runPreflightDeferCase(t, "", pdwFrames(pdwRateLimits, pdwOverload))
-	if calls != 1 {
-		t.Fatalf("upstream calls = %d, want 1 (legacy passthrough behavior)", calls)
+	body := rec.Body.String()
+	if calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (metadata must not block the retry)", calls)
 	}
-	if !strings.Contains(rec.Body.String(), "codex.rate_limits") {
-		t.Fatalf("legacy passthrough must forward metadata: %s", rec.Body.String())
+	if strings.Count(body, "codex.rate_limits") != 1 || !strings.Contains(body, "recovered-ok") || strings.Contains(body, "overloaded") {
+		t.Fatalf("metadata or retry not transparent: %s", body)
 	}
 }
 
@@ -222,7 +223,7 @@ func TestPreflightDeferWindowRestoresPassthroughForLaterMetadata(t *testing.T) {
 	}
 }
 
-// 窗口到期：定时器写出元数据（恢复透传首响），之后的降载与原透传一致，不再重试。
+// 窗口到期：定时器写出元数据（恢复透传首响），之后的降载仍可重试。
 func TestPreflightDeferWindowFlushesMetadataWhenWindowExpires(t *testing.T) {
 	stall := func(w http.ResponseWriter) {
 		_, _ = io.WriteString(w, pdwRateLimits)
@@ -231,10 +232,25 @@ func TestPreflightDeferWindowFlushesMetadataWhenWindowExpires(t *testing.T) {
 		_, _ = io.WriteString(w, pdwOverload)
 	}
 	rec, calls := runPreflightDeferCase(t, "50", stall)
-	if calls != 1 {
-		t.Fatalf("upstream calls = %d, want 1 (metadata already flushed by timer)", calls)
+	body := rec.Body.String()
+	if calls != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (metadata flushed by timer is not output)", calls)
 	}
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "codex.rate_limits") {
-		t.Fatalf("timer did not flush metadata: status=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Count(body, "codex.rate_limits") != 1 || !strings.Contains(body, "recovered-ok") {
+		t.Fatalf("timer flush or retry wrong: status=%d body=%s", rec.Code, body)
+	}
+}
+
+// 窗口到期时缓冲里已有生命周期帧：响应 ID 已给出去，不能再换一次尝试。
+func TestPreflightDeferWindowDoesNotRetryAfterFlushedLifecycle(t *testing.T) {
+	stall := func(w http.ResponseWriter) {
+		_, _ = io.WriteString(w, pdwRateLimits+"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_first\"}}\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, pdwOverload)
+	}
+	rec, calls := runPreflightDeferCase(t, "50", stall)
+	if calls != 1 || !strings.Contains(rec.Body.String(), "resp_first") || strings.Contains(rec.Body.String(), "recovered-ok") {
+		t.Fatalf("calls=%d body=%s", calls, rec.Body.String())
 	}
 }

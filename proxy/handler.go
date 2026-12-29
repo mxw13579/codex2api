@@ -4651,8 +4651,10 @@ func (h *Handler) Responses(c *gin.Context) {
 	grokQualityAttempts := 0
 	var proxyAttempt multiProxyAttempt
 	defer proxyAttempt.release()
+	var preflight preflightRelay
 	for attempt := 0; ; attempt++ {
 		proxyAttempt.release()
+		preflight.beginAttempt(affinityKey)
 		if safePreflight != nil {
 			// Release this request's scope BEFORE selection, including limit=1.
 			h.ReleaseAPIKeyScopeConcurrency(c)
@@ -4706,12 +4708,18 @@ func (h *Handler) Responses(c *gin.Context) {
 			if turnContinuationPinned {
 				if limited := h.quotaBlockedContinuationAccount(turnAccountID); limited != nil {
 					if continuationUnavailable {
+						if preflight.writeRetryError(c, responseContextUnavailableMessage) {
+							return
+						}
 						sendResponseContextUnavailable(c, continuationStatus, continuationReason, limited.ID(), bodyPreparation)
 						return
 					}
 					replayRaw, contextErr := responsesQuotaReplayBody(rawBody, codexBody)
 					if contextErr != nil {
 						logQuotaFailoverRejected(c, "http", limited.ID(), attempt+1, rawBody, contextErr)
+						if preflight.writeRetryError(c, contextErr.Message) {
+							return
+						}
 						api.SendError(c, contextErr)
 						return
 					}
@@ -4778,6 +4786,9 @@ func (h *Handler) Responses(c *gin.Context) {
 					return
 				}
 				safePreflight.prepareFailure(c, status)
+			}
+			if !retryingBadRequest && preflight.writeSelectionError(c, selectionErr) {
+				return
 			}
 			if !retryingBadRequest && writeSchedulerQueueError(c, selectionErr, continuousRetryProtocolResponses) {
 				return
@@ -4896,6 +4907,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			replayInput := searchReplay.Input()
 			if replayInput == "" {
 				h.store.Release(account)
+				if preflight.writeRetryError(c, responseContextUnavailableMessage) {
+					return
+				}
 				sendResponseContextUnavailable(c, http.StatusConflict, responsesWSContextReason(searchReplay.err), account.ID(), bodyPreparation)
 				return
 			}
@@ -5295,7 +5309,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// heartbeat has committed the downstream headers. Never publish an
 			// account-bound turn-state token from an attempt that is not yet known
 			// to be successful.
-			if (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) && !continuousRetryDeadlineActive(c.Request.Context()) {
+			if (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) && !continuousRetryDeadlineActive(c.Request.Context()) && !preflight.sent {
 				relayCodexTurnStateResponseHeader(c, affinityKey, account, attemptEffectiveModel, resp.Header)
 			}
 			if isGrokNativeRouteResponse(resp) {
@@ -5458,6 +5472,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				streamWriter.diag = streamDiag
 				clientGone := false
 				var pendingFirstTokenEvents bytes.Buffer
+				preflightAttempt := preflight.newAttempt()
 				emptyIncomplete := &emptyIncompleteTracker{}
 				readErr = readSSEStreamWithContinuousRetryKeepalive(readCtx, resp.Body, func(sseEvent string, data []byte) bool {
 					// [OutputGuard 前置检查] 必须早于 provenance/usage 记录、事件重写、
@@ -5521,7 +5536,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						gotTerminal = true
 						preContentErrorCandidate = nil
 					}
-					if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+					if !preflight.committed(wroteAnyBody) && preContentRequestRejection(eventType, data) {
 						terminalFailurePayload = terminalUpstreamErrorPayload(data)
 						gotTerminal, abortedForHTTPError = true, true
 						pendingFirstTokenEvents.Reset()
@@ -5537,7 +5552,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						return false
 					}
 					visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
-					standaloneErrorAfterOutput := eventType == "error" && visibleBody
+					standaloneErrorAfterOutput := eventType == "error" && (visibleBody || preflight.sent)
 					if !contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 						preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
 						return true
@@ -5552,7 +5567,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					}
 					// 首 token 前的 response.failed 不写进下游流:不可重试(如 context_length_exceeded)
 					// 或已达重试上限时,交由循环外按真实错误码返回,而不是 200 流让中转层误计费。
-					if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, visibleBody, clientGone) {
+					if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, visibleBody || preflight.sent, clientGone) {
 						pendingFirstTokenEvents.Reset()
 						abortedForHTTPError = true
 						return false
@@ -5560,17 +5575,21 @@ func (h *Handler) Responses(c *gin.Context) {
 					if image, ok := extractImageFromOutputItemDone(data, logModel); ok {
 						imageLogInfo = mergeImageUsageLogInfo(imageLogInfo, imageUsageLogInfoFromImage(image))
 					}
+					if preflightAttempt.drops(eventType) {
+						return true
+					}
 					if !clientGone {
 						// 可重试的 error 帧（上游降载先导帧）与生命周期帧一样缓冲：
 						// 立即写出会置位 wroteAnyBody，随后的 response.failed 就进不了
 						// 首包前静默换号分支。必须写出时改写降载码为客户端可重试码。
 						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
+						metadata := preflightPassthrough && pendingFirstTokenEvents.Len() == 0 && isCodexPreflightSSEEvent(eventType)
 						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, sanitizeCapacityShedEventForClient(eventType, data), shouldDefer)
 						if err != nil {
 							writeErr = err
 							clientGone = true
-						} else if wrote {
+						} else if preflightAttempt.delivered(account, data, metadata, shouldDefer, wrote) {
 							wroteAnyBody = true
 						}
 					}
@@ -5578,7 +5597,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				})
 				// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 				// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
-				if writeErr == nil && wroteAnyBody {
+				if writeErr == nil && preflight.committed(wroteAnyBody) {
 					writeErr = streamWriter.Flush()
 				}
 				// 已写正文后的上游断流：合成 response.failed 终态（code=
@@ -5746,6 +5765,11 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 			} else if isStream && outcome.terminalLocal {
 				writeContinuousRetryLocalResponsesError(c)
+			} else if isStream && preflight.sent && !downstreamWrote && outcome.logStatusCode != http.StatusOK {
+				// 元数据已提交 200，重试也已结束：只能在流内给出一个失败终态。
+				if c.Request.Context().Err() == nil && writeErr == nil {
+					preflight.writeFinalFailure(c, terminalFailurePayload, outcome)
+				}
 			} else if isStream && abortedForHTTPError && !downstreamWrote {
 				// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
 				// 覆盖预设的 SSE Content-Type 后按真实错误码返回 JSON,
@@ -6274,7 +6298,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			return
 		}
 
-		if safePreflight == nil && (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) {
+		// 元数据已随上一次尝试的响应头提交：客户端手里的 turn-state 仍属于那个账号，
+		// 不能改记到本次账号名下。
+		if safePreflight == nil && !preflight.sent && (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) {
 			relayCodexTurnStateResponseHeader(c, affinityKey, account, attemptEffectiveModel, resp.Header)
 		}
 		SyncCodexUsageState(h.store, account, resp)
@@ -6396,6 +6422,8 @@ func (h *Handler) Responses(c *gin.Context) {
 			// 并发方,锁零竞争。
 			var downstreamMu sync.Mutex
 			var pendingFirstTokenEvents bytes.Buffer
+			preflightAttempt := preflight.newAttempt()
+			pendingLifecycle := false
 			contEnabled, contMaxRounds := codexContinueThinkingSettings()
 			if _, search := resp.Body.(*codexSearchContextBody); search {
 				// The generic fold only sees the public search projection; it cannot
@@ -6444,8 +6472,15 @@ func (h *Handler) Responses(c *gin.Context) {
 					clientGone = true
 					return
 				}
+				if pendingLifecycle {
+					preflightAttempt.bodyQueued = true
+				}
 				if streamWriter.deliveredBytes() > before {
-					wroteAnyBody = true
+					if pendingLifecycle {
+						wroteAnyBody = true
+					} else {
+						preflightAttempt.markSent(account)
+					}
 				}
 				preflightPassthrough = true
 			}
@@ -6547,7 +6582,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					preContentErrorCandidate = nil
 				}
 				if eventType == "error" || eventType == "response.failed" {
-					committedBeforeFailure = committedBeforeFailure || streamAttempt.downstreamWrote(wroteAnyBody)
+					committedBeforeFailure = committedBeforeFailure || streamAttempt.downstreamWrote(preflight.committed(wroteAnyBody))
 				}
 				if eventType == "response.failed" {
 					if safePreflight != nil {
@@ -6568,7 +6603,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					gotTerminal = true
 					preContentErrorCandidate = nil
 				}
-				if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+				if !preflight.committed(wroteAnyBody) && preContentRequestRejection(eventType, data) {
 					terminalFailurePayload = terminalUpstreamErrorPayload(data)
 					gotTerminal, abortedForHTTPError = true, true
 					pendingFirstTokenEvents.Reset()
@@ -6584,7 +6619,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				visibleBody := wroteAnyBody && !continuousRetryBuffersAttempts(continuousRetryPolicy)
 				replayUnsafe := visibleBody || safePreflight.retryUnsafe()
-				standaloneErrorAfterOutput := eventType == "error" && (visibleBody || safePreflight != nil && replayUnsafe)
+				standaloneErrorAfterOutput := eventType == "error" && (visibleBody || preflight.sent || safePreflight != nil && replayUnsafe)
 				if !contentTokenSeen && !replayUnsafe && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 					preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
 					return true
@@ -6619,24 +6654,35 @@ func (h *Handler) Responses(c *gin.Context) {
 
 				// 首 token 前的 response.failed 不写进下游流:不可重试(如 context_length_exceeded)
 				// 或已达重试上限时,交由循环外按真实错误码返回,而不是 200 + [DONE] 让中转层误计费。
-				if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, visibleBody, clientGone) {
+				if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, visibleBody || preflight.sent, clientGone) {
 					pendingFirstTokenEvents.Reset()
 					abortedForHTTPError = true
 					return false
 				}
 
+				if preflightAttempt.drops(eventType) {
+					return true
+				}
 				if !clientGone {
 					// codex.* 前置元数据事件（rate_limits / response.metadata）与生命周期
 					// 事件一样延迟到首 token 一起冲刷：立即写出会提交 200 header 并置位
 					// wroteAnyBody，使首 token 前的 response.failed（如 context_length_exceeded）
 					// 既无法按真实错误码返回，也无法走超窗压缩重试。
-					// preflightPassthrough（issue #425）恢复旧版语义：元数据事件立即下发，
-					// 管理员显式接受上述代价；生命周期事件（created/in_progress）不受开关影响。
+					// preflightPassthrough（issue #425）时元数据事件立即下发：只提交 200，不置位
+					// wroteAnyBody，正文前的可重试失败照常重试（见 preflightRelay）；
+					// 生命周期事件（created/in_progress）不受开关影响。
 					// 可重试的 error 帧（上游降载先导帧）不受 preflightPassthrough 影响，
 					// 始终缓冲：立即写出会置位 wroteAnyBody，随后的 response.failed 就
 					// 进不了首包前静默换号/超窗压缩分支。必须写出时改写降载码。
 					shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 						(!contentTokenSeen && !replayUnsafe && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
+					if shouldDefer && preflightDeferWindow > 0 {
+						if isCodexPreflightSSEEvent(eventType) {
+							preflightAttempt.observe(data)
+						} else {
+							pendingLifecycle = true
+						}
+					}
 					if shouldDefer && preflightDeferWindow > 0 && preflightDeferTimer == nil && !preflightDeferClosed && isCodexPreflightSSEEvent(eventType) {
 						preflightDeferTimer = time.AfterFunc(preflightDeferWindow, flushDeferredPreflight)
 					}
@@ -6679,6 +6725,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						terminalDeliveryBytes = int64(streamWriter.buffer.Len()) + int64(pendingFirstTokenEvents.Len()) +
 							int64(len(sseDataPrefix)) + int64(len(clientData)) + int64(len(sseDataSuffix))
 					}
+					metadata := preflightPassthrough && pendingFirstTokenEvents.Len() == 0 && isCodexPreflightSSEEvent(eventType)
 					wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, clientData, shouldDefer)
 					if err == nil && safeTerminal {
 						// Still in the !clientGone forward branch, not the usage drain.
@@ -6697,7 +6744,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					if err != nil {
 						writeErr = err
 						clientGone = true
-					} else if wrote {
+					} else if preflightAttempt.delivered(account, data, metadata, shouldDefer, wrote) {
 						wroteAnyBody = true
 						if stagedTurnState {
 							noteCodexTurnStateProvenance(affinityKey, account)
@@ -6754,7 +6801,7 @@ func (h *Handler) Responses(c *gin.Context) {
 						// 首个真实字节写出前绝不保活:注释一旦落笔就提交 200 header,
 						// 首 token 前 response.failed 按真实错误码返回/换号重试的全部
 						// 语义会被摧毁(PR #318 同类坑)。此时也无 200 可保,直接跳过。
-						if clientGone || !wroteAnyBody {
+						if clientGone || !preflight.committed(wroteAnyBody) {
 							return !clientGone
 						}
 						if err := streamWriter.WriteSSEComment(continueKeepaliveComment); err != nil {
@@ -6837,7 +6884,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			downstreamMu.Unlock()
 			// 仅在真的写过 body 时才做收尾 flush:flusher.Flush 会先提交 HTTP 200 header,
 			// 零写入时提前 flush 会让循环外的 c.JSON(4xx) 失效(status 已定型为 200)。
-			if writeErr == nil && wroteAnyBody {
+			if writeErr == nil && preflight.committed(wroteAnyBody) {
 				writeErr = streamWriter.Flush()
 			}
 			// 流结束但未收到终止事件（上游断流）：已写过正文时无法整段静默重试，
@@ -7241,6 +7288,11 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 		} else if isStream && outcome.terminalLocal {
 			writeContinuousRetryLocalResponsesError(c)
+		} else if isStream && preflight.sent && !downstreamWrote && outcome.logStatusCode != http.StatusOK {
+			// 元数据已提交 200，重试也已结束：只能在流内给出一个失败终态。
+			if c.Request.Context().Err() == nil && writeErr == nil {
+				preflight.writeFinalFailure(c, terminalFailurePayload, outcome)
+			}
 		} else if isStream && abortedForHTTPError && !downstreamWrote {
 			// 流式:首 token 前上游失败、未向下游写过任何内容,HTTP 200 header 尚未提交,
 			// 覆盖预设的 SSE Content-Type 后按真实错误码返回 JSON,

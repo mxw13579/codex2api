@@ -702,7 +702,9 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	var selectionErr error
 	var proxyAttempt multiProxyAttempt
 	defer proxyAttempt.release()
+	var preflight preflightRelay
 	for attempt := 0; ; attempt++ {
+		preflight.beginAttempt(affinityKey)
 		proxyAttempt.release()
 		if c.Request.Context().Err() != nil {
 			return errResponsesWSClientGone
@@ -1275,7 +1277,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 			}
 			attemptOptions.video = video
 		}
-		err := h.streamResponsesWSUpstream(readCtx, c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, lineageScope, attemptReplay, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, attemptOptions, continuousRetryPolicy, reqGuard, upstreamCancel)
+		err := h.streamResponsesWSUpstream(readCtx, c, conn, resp, account, proxyURL, affinityKey, affinityGuard, preserveAffinity, allowContinuationDegrade, logModel, effectiveModel, logEffectiveModel, reasoningEffort, serviceTier, respCacheOwner, lineageScope, attemptReplay, start, ttftGuard, retryEnabled, hideUpstreamErrors, useWebsocket, fallbackLog, attempt+1, attemptOptions, &preflight, continuousRetryPolicy, reqGuard, upstreamCancel)
 		proxyAttempt.release()
 		if err != nil {
 			var retryErr *responsesWSRetryableStreamError
@@ -1417,6 +1419,7 @@ func (h *Handler) streamResponsesWSUpstream(
 	fallbackLog *websocketHTTPFallbackState,
 	fallbackAttempt int,
 	options *responsesWSForwardOptions,
+	preflight *preflightRelay,
 	continuousRetryPolicy database.ContinuousRetryPolicy,
 	reqGuard *outputguard.RequestGuard,
 	upstreamCancel context.CancelFunc,
@@ -1435,13 +1438,13 @@ func (h *Handler) streamResponsesWSUpstream(
 	var actualServiceTier string
 	ttftRecorded := false
 	// contentTokenSeen 用严格判定（与宽松首字统计无关）。宽松口径下
-	// codex.rate_limits / metadata 会置位 ttftRecorded；本机 2004 还开了
-	// preflight passthrough，这两帧会先写出并置位 wroteAnyBody。若用它们做
-	// 「首包前」判断，previous_response_not_found 降级在真实上游上永远进不去（#541）。
+	// codex.rate_limits / metadata 会置位 ttftRecorded，若用它做「首包前」判断，
+	// previous_response_not_found 降级在真实上游上永远进不去（#541）。
 	contentTokenSeen := false
 	preflightSettings := CurrentRuntimeSettings()
 	preflightSettings.ContinuousRetryPolicy = continuousRetryPolicy
 	preflightPassthrough := continuousRetryPreflightPassthrough(preflightSettings)
+	preflightAttempt := preflight.newAttempt()
 	gotTerminal := false
 	deltaCharCount := 0
 	var readErr error
@@ -1495,6 +1498,7 @@ func (h *Handler) streamResponsesWSUpstream(
 
 	flushPendingFirstTokenMessages := func() bool {
 		for _, pending := range pendingFirstTokenMessages {
+			preflightAttempt.bodyQueued = true
 			release, filterErr := outputBuffer.Push(pending)
 			if filterErr != nil {
 				writeErr = filterErr
@@ -1595,7 +1599,7 @@ func (h *Handler) streamResponsesWSUpstream(
 			preContentErrorCandidate = nil
 		}
 		if eventType == "error" || eventType == "response.failed" {
-			committedBeforeFailure = wsReplay == nil && wroteAnyBody
+			committedBeforeFailure = wsReplay == nil && preflight.committed(wroteAnyBody)
 		}
 		if eventType == "response.failed" {
 			terminalFailurePayload = append([]byte(nil), data...)
@@ -1628,15 +1632,16 @@ func (h *Handler) streamResponsesWSUpstream(
 			}
 			return !isResponsesSuccessTerminalEvent(eventType)
 		}
-		if !wroteAnyBody && preContentRequestRejection(eventType, data) {
+		if !preflight.committed(wroteAnyBody) && preContentRequestRejection(eventType, data) {
 			terminalFailurePayload = terminalUpstreamErrorPayload(data)
 			terminalFailureEventType = eventType
 			gotTerminal, abortedForErrorClose = true, true
 			pendingFirstTokenMessages = nil
 			return false
 		}
-		standaloneErrorAfterOutput := eventType == "error" && wroteAnyBody
-		if !contentTokenSeen && !wroteAnyBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
+		standaloneErrorAfterOutput := eventType == "error" && preflight.committed(wroteAnyBody)
+		// 重试关闭且元数据已下发时不缓冲：没有后续尝试会交付它，按原透传行为直接转发。
+		if !contentTokenSeen && !wroteAnyBody && !gotTerminal && (retryEnabled || !preflight.sent) && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy) {
 			preContentErrorCandidate = append(preContentErrorCandidate[:0], data...)
 			return true
 		}
@@ -1644,6 +1649,9 @@ func (h *Handler) streamResponsesWSUpstream(
 			terminalFailurePayload = append([]byte(nil), data...)
 			terminalFailureEventType = "error"
 			gotTerminal = true
+		}
+		if preflightAttempt.drops(eventType) {
+			return true
 		}
 		if !clientGone {
 			// 可重试的 error 帧（上游降载先导帧）与生命周期帧一样缓冲：立即写出
@@ -1667,8 +1675,9 @@ func (h *Handler) streamResponsesWSUpstream(
 				// 首包前收到可重试的 response.failed（额度耗尽/限流/5xx/401）时，
 				// 不把失败帧下发给客户端：丢弃尚未发送的前导缓冲并提前结束读取，
 				// 让外层循环透明换到健康账号重试，避免客户端反复 Reconnecting。
-				// 已经向客户端写过内容（wroteAnyBody / 已记录首 token）则照常透传。
-				if (retryEnabled || hideUpstreamErrors) && eventType == "response.failed" && !contentTokenSeen && !wroteAnyBody && continuousRetryStreamFailureSelected(classifyResponseFailedOutcome(terminalFailurePayload), terminalFailurePayload, eventType, continuousRetryPolicy) {
+				// 已经向客户端写过内容（wroteAnyBody / 已记录首 token）则照常透传；
+				// 只写过前置元数据不算内容，仍可重试（见 preflightRelay）。
+				if (retryEnabled || (hideUpstreamErrors && !preflight.sent)) && eventType == "response.failed" && !contentTokenSeen && !wroteAnyBody && continuousRetryStreamFailureSelected(classifyResponseFailedOutcome(terminalFailurePayload), terminalFailurePayload, eventType, continuousRetryPolicy) {
 					pendingFirstTokenMessages = pendingFirstTokenMessages[:0]
 					pendingFirstTokenBytes = 0
 					return false
@@ -1688,13 +1697,14 @@ func (h *Handler) streamResponsesWSUpstream(
 				// 语义返回 error 帧 + 非正常 close code(与 SSE 路径返回 4xx 对齐)。
 				// 可重试的失败不在此拦截:silent retry 开启时由上面的分支换号重试,
 				// 关闭时按既有约定原样透传失败帧。
-				if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, wroteAnyBody, clientGone) &&
+				if shouldReturnHTTPErrorForResponseFailed(eventType, contentTokenSeen, preflight.committed(wroteAnyBody), clientGone) &&
 					!continuousRetryStreamFailureSelected(classifyResponseFailedOutcome(terminalFailurePayload), terminalFailurePayload, eventType, continuousRetryPolicy) {
 					pendingFirstTokenMessages = pendingFirstTokenMessages[:0]
 					pendingFirstTokenBytes = 0
 					abortedForErrorClose = true
 					return false
 				}
+				metadata := preflightPassthrough && isCodexPreflightSSEEvent(eventType)
 				if len(pendingFirstTokenMessages) > 0 && !flushPendingFirstTokenMessages() {
 					return false
 				}
@@ -1703,13 +1713,17 @@ func (h *Handler) streamResponsesWSUpstream(
 					writeErr = filterErr
 					return false
 				}
+				wrote := false
 				for _, filtered := range release {
 					if err := writeClientMessage(filtered); err != nil {
 						writeErr = err
 						clientGone = true
 					} else {
-						wroteAnyBody = true
+						wrote = true
 					}
+				}
+				if preflightAttempt.delivered(account, data, metadata, false, wrote) {
+					wroteAnyBody = true
 				}
 			}
 		}
@@ -1736,7 +1750,11 @@ func (h *Handler) streamResponsesWSUpstream(
 					writeErr = err
 					break
 				}
-				wroteAnyBody = true
+				if preflightAttempt.onlyMetadata(preflightPassthrough) {
+					preflightAttempt.markSent(account)
+				} else {
+					wroteAnyBody = true
+				}
 			}
 		}
 	}
