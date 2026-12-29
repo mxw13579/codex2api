@@ -3,6 +3,7 @@ package proxy
 import (
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -186,12 +187,12 @@ func (s RuntimeSettings) IsolateRequestsByDefault() bool {
 }
 
 var (
-	runtimeSettings         atomic.Value // stores RuntimeSettings
+	runtimeSettings         atomic.Value // stores normalized RuntimeSettings, see storeRuntimeSettings
 	runtimeSettingsUpdateMu sync.Mutex
 )
 
 func init() {
-	runtimeSettings.Store(DefaultRuntimeSettings())
+	runtimeSettings.Store(NormalizeRuntimeSettings(DefaultRuntimeSettings()))
 }
 
 func DefaultRuntimeSettings() RuntimeSettings {
@@ -477,11 +478,25 @@ func safePreflightRuntimeSettings() RuntimeSettings {
 	return runtimeSettings.Load().(RuntimeSettings)
 }
 
+// currentRuntimeSettings 返回已发布的设置。发布前都已归一化（归一化是幂等的），读取时
+// 不再整份重做：那要解析 UA 配置 JSON，而读取发生在每次选连接、每条连接的过期判断里。
+// 只补两件读取时才能定的事：客户端构建号随后台同步变化；切片给调用方各自一份。
 func currentRuntimeSettings() RuntimeSettings {
-	if v, ok := runtimeSettings.Load().(RuntimeSettings); ok {
-		return NormalizeRuntimeSettings(v)
+	settings, ok := runtimeSettings.Load().(RuntimeSettings)
+	if !ok {
+		return DefaultRuntimeSettings()
 	}
-	return DefaultRuntimeSettings()
+	policy := &settings.ContinuousRetryPolicy
+	policy.Categories = slices.Clone(policy.Categories)
+	policy.StatusCodes = slices.Clone(policy.StatusCodes)
+	policy.ErrorCodes = slices.Clone(policy.ErrorCodes)
+	return codexRuntimeClientVersionProjections(settings)
+}
+
+// CodexWSWeakNetworkModeEnabled 只读弱网模式开关。连接池扫描对每条连接都要判断它。
+func CodexWSWeakNetworkModeEnabled() bool {
+	settings, ok := runtimeSettings.Load().(RuntimeSettings)
+	return ok && settings.CodexWSWeakNetworkMode
 }
 
 func storeRuntimeSettings(settings RuntimeSettings) RuntimeSettings {

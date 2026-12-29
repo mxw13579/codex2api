@@ -17,7 +17,7 @@ const (
 )
 
 func weakNetworkModeEnabled() bool {
-	return proxy.CurrentRuntimeSettings().CodexWSWeakNetworkMode
+	return proxy.CodexWSWeakNetworkModeEnabled()
 }
 
 func connectionIdleTimeout() time.Duration {
