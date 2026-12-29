@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/codex2api/internal/jsonitems"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -152,14 +154,19 @@ func relocateCodexResponsesLiteWebSearchTools(requestBody []byte) []byte {
 // input[] replays a hosted web_search_call item without declaring web_search;
 // Codex's backend otherwise fails with "response protection is unavailable".
 func ensureCodexWebSearchToolForHistory(requestBody []byte, useAdditionalTools bool) []byte {
+	return ensureCodexWebSearchToolForHistoryWith(nil, requestBody, useAdditionalTools)
+}
+
+// ensureCodexWebSearchToolForHistoryWith 同 ensureCodexWebSearchToolForHistory；input、tools 经 fields 读取。
+func ensureCodexWebSearchToolForHistoryWith(fields *jsonbody.Fields, requestBody []byte, useAdditionalTools bool) []byte {
 	if len(requestBody) == 0 || !bytes.Contains(requestBody, []byte(codexWebSearchCallItemType)) {
 		return requestBody
 	}
-	input := gjson.GetBytes(requestBody, "input")
+	input := fields.Get(requestBody, "input")
 	if !input.IsArray() {
 		return requestBody
 	}
-	items := input.Array()
+	items := jsonitems.Of(input)
 	hasWebSearchCall := false
 	callerDeclaredTools := false
 	for _, item := range items {
@@ -179,7 +186,7 @@ func ensureCodexWebSearchToolForHistory(requestBody []byte, useAdditionalTools b
 	if !hasWebSearchCall {
 		return requestBody
 	}
-	tools := gjson.GetBytes(requestBody, "tools")
+	tools := fields.Get(requestBody, "tools")
 	if codexResponsesToolsContainHostedWebSearch(tools) {
 		return requestBody
 	}

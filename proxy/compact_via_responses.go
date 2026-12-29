@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/codex2api/internal/jsonitems"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -52,7 +53,7 @@ func normalizeCompactionTriggerFinal(body []byte, addIfMissing bool) []byte {
 	input := jsonbody.GetView(body, "input")
 	switch {
 	case input.IsArray():
-		items := input.Array()
+		items := jsonitems.Of(input)
 		triggerCount := 0
 		for _, item := range items {
 			if isDirectCompactionTrigger(item) {

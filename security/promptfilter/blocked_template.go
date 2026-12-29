@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/codex2api/internal/jsonitems"
 	"github.com/tidwall/gjson"
 )
 
@@ -71,10 +72,11 @@ func (c *preblockInput) collect(root gjson.Result) []string {
 				digests = appendTemplateDigest(digests, text)
 			}
 		case "input", "messages":
-			items := value.Array()
-			selected := selectCurrentInputItems(items)
+			items := jsonitems.Of(value)
+			roles := inputItemRoles(items)
+			selected := selectCurrentInputItemsWithRoles(items, roles)
 			for i, item := range items {
-				role := inputItemRole(item)
+				role := roles[i]
 				switch role {
 				case "system", "developer":
 					content := firstExistingResult(item, "content", "text")

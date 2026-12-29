@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/codex2api/auth"
-	"github.com/tidwall/gjson"
+	"github.com/codex2api/proxy/internal/jsonbody"
 )
 
 // Codex 会话标识头保真。
@@ -173,11 +173,11 @@ type codexAlignedCacheKeyContextKey struct{}
 // 只在单机多窗口档生效：只有该档的收敛 session 由客户端会话逐个派生、并且就是出站
 // session-id 头。session / full 档的收敛 session 是账号级恒定值（同账号所有下游用户
 // 共用），拿它当缓存键会让不同用户共用一份缓存前缀，因此不适用。
-func codexSessionAlignedCacheKey(account *auth.Account, rawHeaders http.Header, rawBody []byte, preparedHeaders http.Header) string {
+func codexSessionAlignedCacheKey(fields *jsonbody.Fields, account *auth.Account, rawHeaders http.Header, rawBody []byte, preparedHeaders http.Header) string {
 	if account == nil || account.EffectiveCodexFingerprintMode() != auth.CodexFingerprintModeSingleMachineMultiWindow {
 		return ""
 	}
-	raw := ResolveExplicitSessionID(rawHeaders, rawBody)
+	raw := resolveExplicitSessionIDWith(fields, rawHeaders, rawBody)
 	if raw == "" {
 		return ""
 	}
@@ -187,7 +187,7 @@ func codexSessionAlignedCacheKey(account *auth.Account, rawHeaders http.Header, 
 	}
 	// 客户端自带的缓存键与会话标识不同（会话头优先于它成为 raw）时不对齐：
 	// 客户端本来就让两者不等，出站也保持不等。
-	if clientKey := strings.TrimSpace(gjson.GetBytes(rawBody, "prompt_cache_key").String()); clientKey != "" && clientKey != clientSession {
+	if clientKey := strings.TrimSpace(fields.String(rawBody, "prompt_cache_key")); clientKey != "" && clientKey != clientSession {
 		return ""
 	}
 	converged, _ := ConvergedCodexSessionIdentity(account, preparedHeaders)

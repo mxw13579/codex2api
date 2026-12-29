@@ -20,7 +20,6 @@ import (
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // ==================== WebSocket 执行器常量 ====================
@@ -308,7 +307,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 	if lease := proxy.ProxyObservationLease(ctx); lease != nil {
 		observation = lease
 	}
-	sendErr := e.sendRequest(wc, wsBody, pr.RequestID, observation)
+	sendErr := e.sendRequestWith(fields, wc, wsBody, pr.RequestID, observation)
 	if sendErr != nil && fields.Get(wsBody, "previous_response_id").String() != "" {
 		wc.session.RemovePendingRequest(pr.RequestID)
 		e.manager.DiscardConnection(wc)
@@ -331,7 +330,7 @@ func (e *Executor) ExecuteRequestViaWebsocket(
 		if wc.upstreamUserAgentKnown {
 			proxy.RecordUpstreamUserAgent(ctx, wc.upstreamUserAgent)
 		}
-		sendErr = e.sendRequest(wc, wsBody, pr.RequestID, observation)
+		sendErr = e.sendRequestWith(fields, wc, wsBody, pr.RequestID, observation)
 	}
 	if sendErr != nil {
 		wc.session.RemovePendingRequest(pr.RequestID)
@@ -404,7 +403,7 @@ func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte
 
 	// Keep missing instructions absent for the verified official payload shape.
 	if !fields.Get(wsBody, "instructions").Exists() && !proxy.PreserveCodexOfficialRequestFieldsWith(fields, wsBody) {
-		wsBody, _ = sjson.SetBytes(wsBody, "instructions", "")
+		wsBody, _ = jsonbody.SetWith(fields, wsBody, "instructions", "")
 	}
 
 	// 2. 清理多余字段（prompt_cache_retention 上游不接受，会返回 400 Unsupported parameter，必须删除）
@@ -540,13 +539,18 @@ type wsRequestObservation interface {
 
 // sendRequest 发送 WebSocket 请求
 func (e *Executor) sendRequest(wc *WsConnection, body []byte, requestID string, observation wsRequestObservation) error {
+	return e.sendRequestWith(nil, wc, body, requestID, observation)
+}
+
+// sendRequestWith 同 sendRequest；判断帧类型时经 fields 读取，不再扫描整帧。
+func (e *Executor) sendRequestWith(fields *jsonbody.Fields, wc *WsConnection, body []byte, requestID string, observation wsRequestObservation) error {
 	if !wc.IsConnected() {
 		return fmt.Errorf("websocket connection is not connected")
 	}
 	if err := wc.ensureReadLeaseForSend(requestID); err != nil {
 		return err
 	}
-	sent, reused, err := wc.writeMessage(websocket.TextMessage, body)
+	sent, reused, err := wc.writeMessageWith(fields, websocket.TextMessage, body)
 	// RecordSend 会锁账号，必须等 writeMessage 释放 writeMu。
 	if sent && observation != nil {
 		observation.RecordSend(true, reused)

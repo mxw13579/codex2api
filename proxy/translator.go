@@ -2335,10 +2335,15 @@ func validateChatCompletionFunctionNames(req openAIRequest) error {
 // 不把整份请求体反序列化成 map[string]any——大请求体(曾 16MB)上全量 Unmarshal
 // 会带来秒级开销且随后 prepare 阶段还会再解析一次(issue #417)。
 func ValidateResponsesFunctionNames(rawBody []byte) error {
+	return validateResponsesFunctionNamesWith(nil, rawBody)
+}
+
+// validateResponsesFunctionNamesWith 同 ValidateResponsesFunctionNames；顶层字段经 fields 读取。
+func validateResponsesFunctionNamesWith(fields *jsonbody.Fields, rawBody []byte) error {
 	// 无效 JSON 时 gjson 查询返回空结果、校验直接通过（与旧版 Unmarshal 失败即
 	// 放行一致），无需先做一次全量 ValidBytes 扫描。
 	var funcErr error
-	jsonbody.GetView(rawBody, "input").ForEach(func(idx, item gjson.Result) bool {
+	fields.Get(rawBody, "input").ForEach(func(idx, item gjson.Result) bool {
 		if strings.TrimSpace(item.Get("type").String()) != "function_call" {
 			return true
 		}
@@ -2352,7 +2357,7 @@ func ValidateResponsesFunctionNames(rawBody []byte) error {
 		return funcErr
 	}
 
-	gjson.GetBytes(rawBody, "tools").ForEach(func(idx, tool gjson.Result) bool {
+	fields.Get(rawBody, "tools").ForEach(func(idx, tool gjson.Result) bool {
 		if strings.TrimSpace(tool.Get("type").String()) != "function" {
 			return true
 		}
@@ -2551,14 +2556,14 @@ type responsesBodyPreparation struct {
 }
 
 func prepareResponsesBodyForOwnerDetailed(rawBody []byte, owner string) responsesBodyPreparation {
-	return prepareResponsesBodyForOwnerDetailedWithIntent(rawBody, owner, nil)
+	return prepareResponsesBodyForOwnerDetailedWithIntent(nil, rawBody, owner, nil)
 }
 
 // prepareResponsesBodyForOwnerDetailedWithIntent 同 prepareResponsesBodyForOwnerDetailed；
 // naturalImageIntent 非 nil 时顺带写入 responsesBodyHasNaturalImageGenerationIntent(rawBody)
 // 的结果（复用预处理已做的那次 Unmarshal；Unmarshal 失败时两者都为 false）。
-func prepareResponsesBodyForOwnerDetailedWithIntent(rawBody []byte, owner string, naturalImageIntent *bool) responsesBodyPreparation {
-	prevID := gjson.GetBytes(rawBody, "previous_response_id").String()
+func prepareResponsesBodyForOwnerDetailedWithIntent(fields *jsonbody.Fields, rawBody []byte, owner string, naturalImageIntent *bool) responsesBodyPreparation {
+	prevID := fields.String(rawBody, "previous_response_id")
 	preparation := responsesBodyPreparation{PreviousResponseID: prevID}
 	if prevID != "" {
 		// Codex HTTP removes previous_response_id before sending upstream. Every

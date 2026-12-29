@@ -8,6 +8,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -47,12 +48,12 @@ func applyDaybreakUsageModel(c *gin.Context, input *database.UsageLogInput) {
 
 // 仅缓存路由字段，不能延长图片/base64 等大请求体的生命周期。
 func rememberDaybreakRequest(c *gin.Context, body []byte) {
-	c.Set(daybreakOriginalKey, daybreakRoutingMetadata(body))
+	c.Set(daybreakOriginalKey, daybreakRoutingMetadata(requestBodyFieldsFromGin(c), body))
 }
 
-func daybreakRoutingMetadata(body []byte) []byte {
-	metadata, _ := sjson.SetBytes([]byte(`{}`), "model", gjson.GetBytes(body, "model").String())
-	if cyber := gjson.GetBytes(body, "access_programs.cyber"); cyber.Exists() {
+func daybreakRoutingMetadata(fields *jsonbody.Fields, body []byte) []byte {
+	metadata, _ := sjson.SetBytes([]byte(`{}`), "model", fields.Get(body, "model").String())
+	if cyber := fields.Get(body, "access_programs.cyber"); cyber.Exists() {
 		metadata, _ = sjson.SetRawBytes(metadata, "access_programs.cyber", []byte(cyber.Raw))
 	}
 	return metadata

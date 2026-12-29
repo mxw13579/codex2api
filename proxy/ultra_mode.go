@@ -43,10 +43,15 @@ const (
 // detectUltraModeFromBody 只看 input 顶层的 developer 消息,以最后一条
 // multi_agent_mode 消息为准;没有任何标记返回 unknown。
 func detectUltraModeFromBody(body []byte) ultraModeState {
+	return detectUltraModeFromBodyWith(nil, body)
+}
+
+// detectUltraModeFromBodyWith 同 detectUltraModeFromBody；input 经 fields 读取。
+func detectUltraModeFromBodyWith(fields *jsonbody.Fields, body []byte) ultraModeState {
 	if len(body) == 0 || !bytes.Contains(body, []byte("multi_agent_mode")) {
 		return ultraModeUnknown
 	}
-	input := gjson.GetBytes(body, "input")
+	input := fields.Get(body, "input")
 	if !input.IsArray() {
 		return ultraModeUnknown
 	}
@@ -163,7 +168,7 @@ func resolveRequestUltraMode(headers http.Header, body []byte) bool {
 func resolveRequestUltraModeWith(fields *jsonbody.Fields, headers http.Header, body []byte) bool {
 	now := time.Now()
 	key := ultraModeTurnKeyWith(fields, headers, body)
-	switch detectUltraModeFromBody(body) {
+	switch detectUltraModeFromBodyWith(fields, body) {
 	case ultraModeOn:
 		if key != "" {
 			ultraModeTurns.set(key, true, now)

@@ -663,7 +663,7 @@ func (h *Handler) Messages(c *gin.Context) {
 	routingBody := h.resolveMessagesRoutingBodyForRequest(c, canonicalBody, model, supportedModels)
 	rememberDaybreakRequest(c, canonicalBody)
 	originalModel := model
-	effectiveModel := effectiveRequestModel(routingBody, model)
+	effectiveModel := effectiveRequestModel(requestBodyFieldsFromGin(c), routingBody, model)
 	logicalRequestModel := effectiveModel
 	foldAntigravityLogical := false
 	if _, logical := antigravityLogicalCompatibilityModel(effectiveModel); logical {

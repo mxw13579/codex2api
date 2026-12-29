@@ -161,7 +161,7 @@ func codexSearchReplayLookupError(source *responsesWSReplaySource) *api.APIError
 }
 
 func prepareCodexSearchHTTPContinuation(ctx context.Context, body []byte, owner string) (*responsesWSReplaySource, *api.APIError) {
-	id := gjson.GetBytes(body, "previous_response_id").String()
+	id := RequestBodyFields(ctx).String(body, "previous_response_id")
 	if !isCodexSearchResponseID(id) {
 		return nil, nil
 	}

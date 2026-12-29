@@ -521,7 +521,7 @@ func applyCodexFingerprintToBodyWith(fields *jsonbody.Fields, body []byte, accou
 		// turn 标识按账号派生（默认 off，为空操作）。与下方内嵌 metadata、请求头
 		// X-Codex-Turn-Metadata 各自从原值派生，取值一致。
 		if mode := codexTurnScopeModeFor(ids); mode != turnScopeOff {
-			body = scopeCodexTurnBodyFields(body, ids.accountID, ids.anchorMilli, mode)
+			body = scopeCodexTurnBodyFields(fields, body, ids.accountID, ids.anchorMilli, mode)
 		}
 	}
 
@@ -529,7 +529,7 @@ func applyCodexFingerprintToBodyWith(fields *jsonbody.Fields, body []byte, accou
 	const embeddedPath = "client_metadata.x-codex-turn-metadata"
 	if embedded := fields.Get(body, embeddedPath); embedded.Type == gjson.String {
 		if rewritten, changed := rewriteCodexTurnMetadataJSON(strings.Clone(embedded.String()), ids); changed {
-			if updated, err := sjson.SetBytes(body, embeddedPath, rewritten); err == nil {
+			if updated, err := jsonbody.SetWith(fields, body, embeddedPath, rewritten); err == nil {
 				body = updated
 			}
 		}
@@ -776,7 +776,7 @@ func setExistingJSONStringWith(fields *jsonbody.Fields, body []byte, path, value
 	if !existing.Exists() || existing.String() == value {
 		return body
 	}
-	updated, err := sjson.SetBytes(body, path, value)
+	updated, err := jsonbody.SetWith(fields, body, path, value)
 	if err != nil {
 		return body
 	}

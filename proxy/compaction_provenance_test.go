@@ -760,13 +760,13 @@ func TestResponsesKeepsServingCompactionDuringCacheOutage(t *testing.T) {
 }
 
 func TestCompactionPayloadPrefilterSkipsNonCompactionBodies(t *testing.T) {
-	if got := requestCompactionEncryptedContents([]byte(`{"input":[{"type":"reasoning","encrypted_content":"reasoning-state"}]}`)); len(got) != 0 {
+	if got := requestCompactionEncryptedContents(nil, []byte(`{"input":[{"type":"reasoning","encrypted_content":"reasoning-state"}]}`)); len(got) != 0 {
 		t.Fatalf("reasoning-only request produced contents: %v", got)
 	}
 	if got := compactionEncryptedContentsFromPayload([]byte(`{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"reasoning-state"}}`)); len(got) != 0 {
 		t.Fatalf("reasoning-only frame produced contents: %v", got)
 	}
-	if got := requestCompactionEncryptedContents([]byte(`{"input":[{"type":"compaction","encrypted_content":"opaque"}]}`)); len(got) != 1 || got[0] != "opaque" {
+	if got := requestCompactionEncryptedContents(nil, []byte(`{"input":[{"type":"compaction","encrypted_content":"opaque"}]}`)); len(got) != 1 || got[0] != "opaque" {
 		t.Fatalf("compaction request contents = %v", got)
 	}
 }

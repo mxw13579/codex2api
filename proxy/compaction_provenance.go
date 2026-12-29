@@ -18,6 +18,7 @@ import (
 	"github.com/codex2api/api"
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -192,11 +193,12 @@ func compactionPayloadMayContainEncryptedState(payload []byte) bool {
 		bytes.Contains(payload, []byte("compaction"))
 }
 
-func requestCompactionEncryptedContents(body []byte) []string {
+// 返回值引用 body 的内存，只在 body 使用期间读取。
+func requestCompactionEncryptedContents(fields *jsonbody.Fields, body []byte) []string {
 	if !compactionPayloadMayContainEncryptedState(body) {
 		return nil
 	}
-	input := gjson.GetBytes(body, "input")
+	input := fields.Get(body, "input")
 	if !input.Exists() {
 		return nil
 	}
@@ -285,7 +287,7 @@ func (h *Handler) resolveCompactionAffinity(ctx context.Context, body []byte) (c
 	if h == nil || h.cache == nil {
 		return compactionAffinityResolution{}, nil
 	}
-	contents := requestCompactionEncryptedContents(body)
+	contents := requestCompactionEncryptedContents(RequestBodyFields(ctx), body)
 	if len(contents) == 0 {
 		return compactionAffinityResolution{}, nil
 	}

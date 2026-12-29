@@ -485,7 +485,7 @@ func prepareCodexResponsesLiteTransportWith(fields *jsonbody.Fields, requestBody
 	}
 	if useWebsocket {
 		if enabled {
-			updated, err := sjson.SetBytes(requestBody, codexResponsesLiteWSMetadataPath, "true")
+			updated, err := jsonbody.SetWith(fields, requestBody, codexResponsesLiteWSMetadataPath, "true")
 			if err == nil {
 				requestBody = updated
 			}
@@ -517,8 +517,13 @@ func prepareCodexResponsesLiteTransportWith(fields *jsonbody.Fields, requestBody
 // （及其桥接 instructions）会让整个请求被拒，须在发出前剥除；WS 上游接受该工具、
 // 生图桥接可用，不剥除以免功能回退。
 func normalizeCodexResponsesLiteBody(requestBody []byte, stripHostedTools bool) []byte {
-	requestBody, _ = sjson.SetBytes(requestBody, "parallel_tool_calls", false)
-	requestBody, _ = sjson.SetBytes(requestBody, "reasoning.context", "all_turns")
+	return normalizeCodexResponsesLiteBodyWith(nil, requestBody, stripHostedTools)
+}
+
+// normalizeCodexResponsesLiteBodyWith 同 normalizeCodexResponsesLiteBody；两个固定字段经 fields 改写。
+func normalizeCodexResponsesLiteBodyWith(fields *jsonbody.Fields, requestBody []byte, stripHostedTools bool) []byte {
+	requestBody, _ = jsonbody.SetWith(fields, requestBody, "parallel_tool_calls", false)
+	requestBody, _ = jsonbody.SetWith(fields, requestBody, "reasoning.context", "all_turns")
 	if !stripHostedTools {
 		return requestBody
 	}
@@ -678,7 +683,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	rawHeaders, rawBody := headers, requestBody
 	headers = prepareCodexFingerprintHeadersWith(fields, account, headers, requestBody)
 	// 客户端缓存键 == 客户端会话标识时，出站缓存键取收敛后的 session-id（只用于出站取值）。
-	alignedCacheKey := codexSessionAlignedCacheKey(account, rawHeaders, rawBody, headers)
+	alignedCacheKey := codexSessionAlignedCacheKey(fields, account, rawHeaders, rawBody, headers)
 	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
 	observeCodexTurnScopeWith(fields, account, requestBody, headers)
 	requestBody = applyCodexFingerprintToBodyWith(fields, requestBody, account, headers, apiKey)
@@ -689,7 +694,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// JSON 或结构超限的请求保持原生路径，绝不猜测任务正文。
 	if state := codexMultiAgentV2StateFromContext(ctx); state != nil &&
 		codexMultiAgentV2CompatEnabled() && isCodexMultiAgentV2Client(headers.Get("User-Agent")) {
-		model := gjson.GetBytes(requestBody, "model").String()
+		model := fields.String(requestBody, "model")
 		if updated, optimized, err := prepareCodexMultiAgentV2Request(requestBody); err != nil {
 			log.Printf("[multi-agent-v2] 兼容层跳过请求改写 (account=%d model=%s): %v", account.ID(), model, err)
 		} else if optimized {
@@ -747,7 +752,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 					// 身份隔离（互不串味）；连接池 baseKey 用稳定的确定性键单独传，保住 8 槽复用与
 					// 抗握手限流(503)。注意：上游会话隔离靠帧体 prompt_cache_key，而非握手头
 					// Session_id/Conversation_id（后者对复用连接是逐连接、非逐请求）。
-					requestBody, _ = sjson.SetBytes(requestBody, "prompt_cache_key", NewUpstreamSessionUUID())
+					requestBody, _ = jsonbody.SetWith(fields, requestBody, "prompt_cache_key", NewUpstreamSessionUUID())
 					poolRouteKey = det
 					if poolRouteKey == "" {
 						// det 仅在既无 API Key 又无账号 ID 时为空（生产路径不可达）；用固定哨兵兜底，
@@ -757,7 +762,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 				} else if det != "" {
 					// per-api-key：保留与 HTTP 路径同源的确定性 prompt cache key（既是上游身份也是
 					// baseKey），否则上游 prompt cache 每次请求都会 miss（v2.2.7 引入的回归）。
-					requestBody, _ = sjson.SetBytes(requestBody, "prompt_cache_key", det)
+					requestBody, _ = jsonbody.SetWith(fields, requestBody, "prompt_cache_key", det)
 				}
 			}
 		}
@@ -765,9 +770,9 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	if wantWebsocket && WebsocketExecuteFunc != nil {
 		requestBody, headers = prepareCodexResponsesLiteTransportWith(fields, requestBody, headers, true, responsesLite)
 		if responsesLite {
-			requestBody = normalizeCodexResponsesLiteBody(requestBody, false)
+			requestBody = normalizeCodexResponsesLiteBodyWith(fields, requestBody, false)
 		}
-		requestBody = ensureCodexWebSearchToolForHistory(requestBody, false)
+		requestBody = ensureCodexWebSearchToolForHistoryWith(fields, requestBody, false)
 		// 出站前最后兜底：任何中间改写都不能把普通 input 项放到
 		// compaction_trigger 后面，否则上游直接返回 invalid_request_error。
 		requestBody = normalizeCompactionTriggerFinal(requestBody, false)
@@ -797,7 +802,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	if responsesLite {
 		requestBody = normalizeCodexResponsesLiteBody(requestBody, true)
 	}
-	requestBody = ensureCodexWebSearchToolForHistory(requestBody, responsesLite)
+	requestBody = ensureCodexWebSearchToolForHistoryWith(fields, requestBody, responsesLite)
 	requestBody = normalizeCompactionTriggerFinal(requestBody, false)
 
 	account.Mu().RLock()
@@ -829,7 +834,7 @@ func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []by
 	// Preserve the verified official shape; generic clients still receive the
 	// existing instructions compatibility default.
 	if !fields.Get(requestBody, "instructions").Exists() && !PreserveCodexOfficialRequestFieldsWith(fields, requestBody) {
-		requestBody, _ = sjson.SetBytes(requestBody, "instructions", "")
+		requestBody, _ = jsonbody.SetWith(fields, requestBody, "instructions", "")
 	}
 
 	// 2. 清理可能导致上游报错的多余字段
@@ -1401,7 +1406,7 @@ func ExecuteCompactRequest(ctx context.Context, account *auth.Account, requestBo
 	// 与下方 applyCodexRequestHeaders 取同一份下游头，两处推导结果才一致。
 	rawHeaders, rawBody := headers, requestBody
 	headers = PrepareCodexFingerprintHeaders(account, headers, requestBody)
-	alignedCacheKey := codexSessionAlignedCacheKey(account, rawHeaders, rawBody, headers)
+	alignedCacheKey := codexSessionAlignedCacheKey(nil, account, rawHeaders, rawBody, headers)
 	// turn 标识暴露面统计与派生计数：必须在请求体改写之前取原值，每次上游请求一次。
 	observeCodexTurnScope(account, requestBody, headers)
 	requestBody = ApplyCodexFingerprintToBody(requestBody, account, headers, apiKey)
@@ -1767,6 +1772,11 @@ func resolveDownstreamAffinityID(headers http.Header) string {
 }
 
 func ResolveExplicitSessionID(headers http.Header, body []byte) string {
+	return resolveExplicitSessionIDWith(nil, headers, body)
+}
+
+// resolveExplicitSessionIDWith 同 ResolveExplicitSessionID；prompt_cache_key 经 fields 读取。
+func resolveExplicitSessionIDWith(fields *jsonbody.Fields, headers http.Header, body []byte) string {
 	if headers != nil {
 		// 注意：Codex CLI 发的是连字符头 session-id / conversation-id（HTTP/2 全小写，
 		// 服务端规范化成 Session-Id / Conversation-Id），与旧的下划线写法 Session_id 不同，
@@ -1786,7 +1796,7 @@ func ResolveExplicitSessionID(headers http.Header, body []byte) string {
 		}
 	}
 	// 没有显式会话头时，从 body 的 prompt_cache_key 提取。
-	if v := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String()); v != "" {
+	if v := strings.TrimSpace(fields.String(body, "prompt_cache_key")); v != "" {
 		return v
 	}
 

@@ -29,6 +29,7 @@ import (
 	"github.com/codex2api/internal/imagestore"
 	"github.com/codex2api/internal/imageupscale"
 	"github.com/codex2api/internal/jsondepth"
+	"github.com/codex2api/internal/jsonitems"
 	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security"
 	"github.com/codex2api/security/promptfilter"
@@ -664,7 +665,12 @@ func validateGPTImage2Size(size string) error {
 }
 
 func validateResponsesImageGenerationSizes(body []byte) error {
-	tools := gjson.GetBytes(body, "tools")
+	return validateResponsesImageGenerationSizesWith(nil, body)
+}
+
+// validateResponsesImageGenerationSizesWith 同 validateResponsesImageGenerationSizes；tools 经 fields 读取。
+func validateResponsesImageGenerationSizesWith(fields *jsonbody.Fields, body []byte) error {
+	tools := fields.Get(body, "tools")
 	if !tools.Exists() || !tools.IsArray() {
 		return nil
 	}
@@ -1075,9 +1081,9 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 	if tools := fields.Get(body, "tools"); tools.Exists() && tools.IsArray() {
 		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
 			if len(kept) == 0 {
-				body, _ = sjson.DeleteBytes(body, "tools")
+				body, _ = jsonbody.DeleteWith(fields, body, "tools")
 			} else {
-				body, _ = sjson.SetBytes(body, "tools", kept)
+				body, _ = jsonbody.SetWith(fields, body, "tools", kept)
 			}
 		}
 	}
@@ -1098,7 +1104,7 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 			}
 		}
 		if strings.EqualFold(target, "image_generation") || strings.EqualFold(target, "image_gen") {
-			body, _ = sjson.DeleteBytes(body, "tool_choice")
+			body, _ = jsonbody.DeleteWith(fields, body, "tool_choice")
 		}
 	}
 
@@ -1108,9 +1114,9 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 		cleaned = strings.ReplaceAll(cleaned, codexImageGenerationBridgeText, "")
 		cleaned = strings.TrimSpace(cleaned)
 		if cleaned == "" {
-			body, _ = sjson.DeleteBytes(body, "instructions")
+			body, _ = jsonbody.DeleteWith(fields, body, "instructions")
 		} else {
-			body, _ = sjson.SetBytes(body, "instructions", cleaned)
+			body, _ = jsonbody.SetWith(fields, body, "instructions", cleaned)
 		}
 	}
 	return body
@@ -1121,22 +1127,18 @@ func stripResponsesInputImageTools(body []byte) []byte {
 }
 
 // stripResponsesInputImageToolsWith 同 stripResponsesInputImageTools；顶层 input 经
-// fields 读取（nil 时逐路径查找）。带查询的路径仍交给 gjson。
+// fields 读取（nil 时逐路径查找）。
 func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []byte {
-	// The wildcard admits whitespace around the type, matching the existing
-	// TrimSpace policy, and decodes JSON escapes. It returns only a candidate
-	// carrier rather than copying the entire input just to learn none exists.
-	// The cheap prefilter is a necessary condition of that match (escape-aware,
-	// case-sensitive like match.Match) and skips the input scan entirely.
-	if !jsonBytesMayContainText(body, "additional_tools", false) ||
-		!gjson.GetBytes(body, `input.#(type%"*additional_tools*")`).Exists() {
+	// The prefilter is a necessary condition for a carrier (escape-aware and
+	// case-sensitive like the type check below) and skips the input scan.
+	if !jsonBytesMayContainText(body, "additional_tools", false) {
 		return body
 	}
 	input := fields.Get(body, "input")
 	if !input.IsArray() {
 		return body
 	}
-	items := input.Array()
+	items := jsonitems.Of(input)
 	var replacements map[int][]byte
 	for index, item := range items {
 		if strings.TrimSpace(item.Get("type").String()) != "additional_tools" {
@@ -1186,7 +1188,7 @@ func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []b
 		written = true
 	}
 	encoded.WriteByte(']')
-	updated, err := sjson.SetRawBytes(body, "input", encoded.Bytes())
+	updated, err := jsonbody.SetRawWith(fields, body, "input", encoded.Bytes())
 	if err != nil {
 		return body
 	}

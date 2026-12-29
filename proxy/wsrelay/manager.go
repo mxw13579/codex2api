@@ -14,9 +14,9 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/proxy"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/codex2api/security"
 	"github.com/gorilla/websocket"
-	"github.com/tidwall/gjson"
 )
 
 // ==================== 连接池管理器 ====================
@@ -251,6 +251,10 @@ func (wc *WsConnection) WriteMessage(messageType int, data []byte) error {
 
 // sent 以 response.create 实际写出为准，后续读租约提交仍可能失败。
 func (wc *WsConnection) writeMessage(messageType int, data []byte) (sent, reused bool, err error) {
+	return wc.writeMessageWith(nil, messageType, data)
+}
+
+func (wc *WsConnection) writeMessageWith(fields *jsonbody.Fields, messageType int, data []byte) (sent, reused bool, err error) {
 	wc.writeMu.Lock()
 	defer wc.writeMu.Unlock()
 
@@ -269,11 +273,11 @@ func (wc *WsConnection) writeMessage(messageType int, data []byte) (sent, reused
 	if err == nil && (messageType == websocket.TextMessage || messageType == websocket.BinaryMessage) {
 		wc.Touch()
 	}
-	if err == nil && messageType == websocket.TextMessage && gjson.GetBytes(data, "type").String() == "response.create" {
+	if err == nil && messageType == websocket.TextMessage && fields.Get(data, "type").String() == "response.create" {
 		sent = true
 		reused = wc.initialWebSearchKnown.Load()
 		if !reused {
-			wc.initialWebSearch.Store(proxy.CodexBodyDeclaresHostedWebSearch(data))
+			wc.initialWebSearch.Store(proxy.CodexBodyDeclaresHostedWebSearchWith(fields, data))
 			wc.initialWebSearchKnown.Store(true)
 		}
 	}

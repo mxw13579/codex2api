@@ -6,7 +6,6 @@ import (
 
 	"github.com/codex2api/internal/jsondepth"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // fieldsSlots bounds how many body versions one Fields remembers. A request
@@ -27,7 +26,9 @@ const fieldsIndexThreshold = 16
 //
 // A version is identified by the slice itself (same first byte address and
 // length). Every rewrite on the request path returns a new slice, so a lookup
-// on a rewritten body scans again. Bodies are never modified in place.
+// on a rewritten body scans again, unless the rewrite went through one of the
+// *With helpers, which carry the snapshot over (see rewrite.go). Bodies are
+// never modified in place.
 //
 // Lookups return exactly what gjson.GetBytes(body, path) returns, including for
 // missing members, null, non-string values, duplicate names (the first member
@@ -59,7 +60,9 @@ type fieldsSnapshot struct {
 	valid bool
 	// object reports a valid JSON object. Only then are member results known to
 	// equal per-path gjson lookups; otherwise every lookup falls back.
-	object  bool
+	object bool
+	// derived marks a snapshot carried over from a rewrite (see rewrite.go).
+	derived bool
 	members []fieldsMember
 	index   map[string]int
 }
@@ -261,14 +264,21 @@ func (s *fieldsSnapshot) reset(body []byte, valid, seeded bool) {
 		s.members = append(s.members, fieldsMember{name: name, value: value})
 		if s.index != nil {
 			s.index[name] = len(s.members) - 1
-		} else if len(s.members) > fieldsIndexThreshold {
-			s.index = make(map[string]int, len(s.members)*2)
-			for i := range s.members {
-				s.index[s.members[i].name] = i
-			}
+		} else {
+			s.buildIndex()
 		}
 		return true
 	})
+}
+
+func (s *fieldsSnapshot) buildIndex() {
+	if len(s.members) <= fieldsIndexThreshold {
+		return
+	}
+	s.index = make(map[string]int, len(s.members)*2)
+	for i := range s.members {
+		s.index[s.members[i].name] = i
+	}
 }
 
 func (s *fieldsSnapshot) lookup(name string) (int, bool) {
@@ -329,12 +339,39 @@ func sameSlice(a, b []byte) bool {
 	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
 }
 
+// Unique reports that body is a valid object in which exactly one member is
+// called name and no other member's name differs from it only by case. False
+// also covers bodies the snapshot cannot vouch for.
+func (f *Fields) Unique(body []byte, name string) bool {
+	if f == nil || len(body) == 0 {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	snap := f.snapshotLocked(body)
+	if !snap.object {
+		return false
+	}
+	found := false
+	for i := range snap.members {
+		member := &snap.members[i]
+		if !strings.EqualFold(member.name, name) {
+			continue
+		}
+		if member.name != name || member.dup {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // DeletePathWith is DeletePath with the presence check answered by fields.
 func DeletePathWith(fields *Fields, body []byte, path string) []byte {
 	if !fields.Get(body, path).Exists() {
 		return body
 	}
-	body, _ = sjson.DeleteBytes(body, path)
+	body, _ = DeleteWith(fields, body, path)
 	return body
 }
 
@@ -343,7 +380,7 @@ func SetStringWith(fields *Fields, body []byte, path, value string) []byte {
 	if !needsJSONEscape(value) && holdsRawWith(fields, body, path, `"`+value+`"`) {
 		return body
 	}
-	body, _ = sjson.SetBytes(body, path, value)
+	body, _ = SetWith(fields, body, path, value)
 	return body
 }
 
@@ -356,7 +393,7 @@ func SetBoolWith(fields *Fields, body []byte, path string, value bool) []byte {
 	if holdsRawWith(fields, body, path, literal) {
 		return body
 	}
-	body, _ = sjson.SetBytes(body, path, value)
+	body, _ = SetWith(fields, body, path, value)
 	return body
 }
 

@@ -300,7 +300,7 @@ func TestPrepareNaturalImageIntentMatchesStandalone(t *testing.T) {
 
 		plain := prepareResponsesBodyForOwnerDetailed(bytes.Clone(body), "")
 		var got bool
-		withIntent := prepareResponsesBodyForOwnerDetailedWithIntent(bytes.Clone(body), "", &got)
+		withIntent := prepareResponsesBodyForOwnerDetailedWithIntent(nil, bytes.Clone(body), "", &got)
 		if got != want {
 			t.Fatalf("prepare intent for %q = %v, standalone = %v", raw, got, want)
 		}

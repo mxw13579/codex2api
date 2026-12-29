@@ -198,11 +198,12 @@ func scopeCodexTurnMetadataJSON(raw string, accountID, anchorMilli int64, mode s
 	return raw, changed
 }
 
-// scopeCodexTurnBodyFields 按派生方式改写请求体 client_metadata 平铺的 turn 标识。
-func scopeCodexTurnBodyFields(body []byte, accountID, anchorMilli int64, mode string) []byte {
+// scopeCodexTurnBodyFields 按派生方式改写请求体 client_metadata 平铺的 turn 标识；字段经
+// fields 读写（nil 时逐路径查找）。
+func scopeCodexTurnBodyFields(fields *jsonbody.Fields, body []byte, accountID, anchorMilli int64, mode string) []byte {
 	for _, key := range codexTurnScopeFields(mode) {
 		path := "client_metadata." + key
-		existing := gjson.GetBytes(body, path)
+		existing := fields.Get(body, path)
 		if existing.Type != gjson.String || strings.TrimSpace(existing.String()) == "" {
 			continue
 		}
@@ -210,14 +211,14 @@ func scopeCodexTurnBodyFields(body []byte, accountID, anchorMilli int64, mode st
 		if scoped == existing.String() {
 			continue
 		}
-		if updated, err := sjson.SetBytes(body, path, scoped); err == nil {
+		if updated, err := jsonbody.SetWith(fields, body, path, scoped); err == nil {
 			body = updated
 		}
 	}
 	if mode != turnScopeOff {
 		const path = "client_metadata.turn_started_at_unix_ms"
-		if shifted, ok := scopedCodexTurnStartedAtUnixMilli(accountID, gjson.GetBytes(body, path)); ok {
-			if updated, err := sjson.SetBytes(body, path, shifted); err == nil {
+		if shifted, ok := scopedCodexTurnStartedAtUnixMilli(accountID, fields.Get(body, path)); ok {
+			if updated, err := jsonbody.SetWith(fields, body, path, shifted); err == nil {
 				body = updated
 			}
 		}

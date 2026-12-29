@@ -1029,13 +1029,19 @@ func inputItemRole(item gjson.Result) string {
 }
 
 func currentInputKindForItem(item gjson.Result) currentInputKind {
+	return currentInputKindForRole(item, inputItemRole(item))
+}
+
+// currentInputKindForRole is currentInputKindForItem for an item whose role is
+// already known; finding out that a long item has none reads all of it.
+func currentInputKindForRole(item gjson.Result, role string) currentInputKind {
 	if !item.IsObject() {
 		if item.Type == gjson.String {
 			return currentInputScalar
 		}
 		return currentInputNone
 	}
-	if role := inputItemRole(item); role != "" {
+	if role != "" {
 		if role == "user" {
 			return currentInputExplicitMessage
 		}
@@ -1051,12 +1057,24 @@ func currentInputKindForItem(item gjson.Result) currentInputKind {
 	}
 }
 
+func inputItemRoles(items []gjson.Result) []string {
+	roles := make([]string, len(items))
+	for i, item := range items {
+		roles[i] = inputItemRole(item)
+	}
+	return roles
+}
+
 func selectCurrentInputItems(items []gjson.Result) []bool {
+	return selectCurrentInputItemsWithRoles(items, inputItemRoles(items))
+}
+
+func selectCurrentInputItemsWithRoles(items []gjson.Result, roles []string) []bool {
 	selected := make([]bool, len(items))
 	lastIndex := -1
 	lastKind := currentInputNone
 	for index, item := range items {
-		if kind := currentInputKindForItem(item); kind != currentInputNone {
+		if kind := currentInputKindForRole(item, roles[index]); kind != currentInputNone {
 			lastIndex = index
 			lastKind = kind
 		}

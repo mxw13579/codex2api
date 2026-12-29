@@ -12,6 +12,7 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/codex2api/internal/bancapture"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -336,7 +337,13 @@ func recordAndCheckBan(
 		outSide.UserAgent = outHeaders.Get("User-Agent")
 	}
 
-	model := strings.TrimSpace(gjson.GetBytes(outBody, "model").String())
+	var fields *jsonbody.Fields
+	if outBodyStable {
+		// Only the WebSocket path: the frame is still the attempt's current body
+		// and the attempt releases its snapshots right after this record.
+		fields = RequestBodyFields(ctx)
+	}
+	model := strings.TrimSpace(fields.String(outBody, "model"))
 	if model == "" && len(fallbackInBody) > 0 {
 		model = strings.TrimSpace(gjson.GetBytes(fallbackInBody, "model").String())
 	}

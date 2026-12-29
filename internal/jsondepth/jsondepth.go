@@ -140,6 +140,18 @@ func ValidBytes(data []byte) bool {
 	return status == StatusOK && valid
 }
 
+// ValidNestedBytes 报告 data 作为单个值放进 outer 层容器之内时是否仍合法且不超深，
+// 即外层包上 outer 层数组后 ValidBytes 的结论（余下不足一层时一律返回 false）。改写请求体的
+// 一个字段时只需检查新值。
+func ValidNestedBytes(data []byte, outer int) bool {
+	limit := min(MaxDepth(), MaxAllowedDepth) - outer
+	if limit < 1 || len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return false
+	}
+	status, valid := scan(data, limit)
+	return status == StatusOK && valid
+}
+
 // CheckValid 一次扫描同时给出 Check(data) 与 ValidBytes(data) 的结论，两者都与分别调用
 // 逐输入相同。入口既要深度判定、请求体随后又要合法性时用它，省掉第二遍扫描。
 //

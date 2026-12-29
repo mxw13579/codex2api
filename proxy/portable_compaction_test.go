@@ -98,7 +98,7 @@ func TestNormalizePortableResponsesCompactionHistoryKeepsMixedOpaqueState(t *tes
 	if !changed {
 		t.Fatal("valid portable item in mixed input should be normalized")
 	}
-	contents := requestCompactionEncryptedContents(got)
+	contents := requestCompactionEncryptedContents(nil, got)
 	if len(contents) != 1 || contents[0] != "known-opaque" {
 		t.Fatalf("remaining opaque state = %v, want [known-opaque]; body=%s", contents, got)
 	}

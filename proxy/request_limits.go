@@ -20,7 +20,8 @@ import (
 // use, or the entry's seeded result); without one it is jsondepth.ValidBytes.
 // Valid also supports callers without a snapshot cache.
 func rejectDuplicateJSONField(c *gin.Context, rawBody []byte, field string) bool {
-	if c == nil || len(rawBody) == 0 || !requestBodyFieldsFromGin(c).Valid(rawBody) {
+	fields := requestBodyFieldsFromGin(c)
+	if c == nil || len(rawBody) == 0 || fields.Unique(rawBody, field) || !fields.Valid(rawBody) {
 		return false
 	}
 	root := jsonbody.View(rawBody)

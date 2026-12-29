@@ -8,7 +8,6 @@ import (
 
 	"github.com/codex2api/auth"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 // The handler owns the attempt. Workers only receive the current lease, never
@@ -102,7 +101,7 @@ func (p *multiProxyAttempt) acquire(h *Handler, c *gin.Context, account *auth.Ac
 	}
 	boundURL := route.preferred
 	if !route.pinned && len(route.codexBody) > 0 {
-		id := strings.TrimSpace(gjson.GetBytes(route.codexBody, "previous_response_id").String())
+		id := strings.TrimSpace(RequestBodyFields(ctx).String(route.codexBody, "previous_response_id"))
 		route.continuation = route.continuation || id != ""
 		if id != "" && WebsocketContinuationProxy != nil {
 			if original := WebsocketContinuationProxy(id, account.ID(), route.apiKey); original != "" {

@@ -362,20 +362,20 @@ const codexTurnStateHeader = "X-Codex-Turn-State"
 // codexTurnContinuationToken follows the official Codex per-turn contract:
 // HTTP sends the token as a header, while Responses WebSocket v2 sends it in
 // response.create client_metadata after the first request in that turn.
-func codexTurnContinuationToken(headers http.Header, body []byte) string {
+func codexTurnContinuationToken(fields *jsonbody.Fields, headers http.Header, body []byte) string {
 	if headers != nil {
 		if token := strings.TrimSpace(headers.Get(codexTurnStateHeader)); token != "" {
 			return token
 		}
 	}
-	return strings.TrimSpace(gjson.GetBytes(body, "client_metadata.x-codex-turn-state").String())
+	return strings.TrimSpace(fields.String(body, "client_metadata.x-codex-turn-state"))
 }
 
 // codexWSTurnContinuationToken reads per-frame metadata only. Upgrade headers
 // are connection-scoped and cannot prove that every response.create belongs to
 // the same active turn.
 func codexWSTurnContinuationToken(body []byte) string {
-	return codexTurnContinuationToken(nil, body)
+	return codexTurnContinuationToken(nil, nil, body)
 }
 
 // applyAffinityGroupRouting keeps fingerprinted requests on the API key's original groups
@@ -807,8 +807,8 @@ func (h *Handler) modelValidator(supportedModels []string) api.ValidationRule {
 	}
 }
 
-func effectiveRequestModel(body []byte, fallback string) string {
-	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+func effectiveRequestModel(fields *jsonbody.Fields, body []byte, fallback string) string {
+	model := strings.TrimSpace(fields.String(body, "model"))
 	if model != "" {
 		return model
 	}
@@ -2059,7 +2059,7 @@ func cachedRequestCompactionMeta(c *gin.Context) (requestCompactionMeta, bool) {
 }
 
 func requestCompactionMetaForHTTP(c *gin.Context, body []byte) requestCompactionMeta {
-	meta := requestBodyCompactionMeta(body)
+	meta := requestBodyCompactionMetaWith(requestBodyFieldsFromGin(c), body)
 	if c != nil && c.Request != nil {
 		if turnMetadataIndicatesCompaction(c.GetHeader("X-Codex-Turn-Metadata")) {
 			meta.UsageTriggered = true
@@ -2075,12 +2075,17 @@ func requestCompactionMetaForHTTP(c *gin.Context, body []byte) requestCompaction
 // per-turn metadata field. It deliberately does not recurse into messages,
 // content, tool output, or arbitrary stringified JSON.
 func requestBodyCompactionMeta(body []byte) requestCompactionMeta {
+	return requestBodyCompactionMetaWith(nil, body)
+}
+
+// requestBodyCompactionMetaWith 同 requestBodyCompactionMeta；顶层字段经 fields 读取。
+func requestBodyCompactionMetaWith(fields *jsonbody.Fields, body []byte) requestCompactionMeta {
 	meta := requestCompactionMeta{}
 	// 触发器与历史项的 type（compaction_trigger / compaction / context_compaction）
 	// 都含 compaction；原文里不存在其字面或转义形式时 input 不可能命中，跳过整段遍历。
 	input := gjson.Result{}
 	if jsonBytesMayContainText(body, "compaction", true) {
-		input = jsonbody.GetView(body, "input")
+		input = fields.Get(body, "input")
 	}
 	inspect := func(item gjson.Result) {
 		switch {
@@ -2102,7 +2107,7 @@ func requestBodyCompactionMeta(body []byte) requestCompactionMeta {
 	}
 
 	meta.UsageTriggered = meta.ProtocolTriggered
-	clientMetadata := gjson.GetBytes(body, "client_metadata")
+	clientMetadata := fields.Get(body, "client_metadata")
 	if clientMetadata.IsObject() {
 		turnMetadata := clientMetadata.Get("x-codex-turn-metadata")
 		if turnMetadata.Type == gjson.String && turnMetadataIndicatesCompaction(turnMetadata.String()) {
@@ -4373,7 +4378,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 
 	rawBody = normalizeServiceTierFieldWith(rawBody, requestFields)
-	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
+	if err := validateResponsesFunctionNamesWith(requestBodyFieldsFromGin(c), rawBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
 	}
@@ -4388,7 +4393,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	// External schedulers own retries and admission; never activate the local
 	// safe-preflight path for a request pinned by one.
 	safePreflightPrepared := pin == nil && safePreflightOriginalBody && h.safePreflightPrepared(c, rawBody, isStream, safePreflightSettings)
-	turnContinuation := codexTurnContinuationToken(c.Request.Header, rawBody) != ""
+	turnContinuation := codexTurnContinuationToken(requestFields, c.Request.Header, rawBody) != ""
 	var turnAccountID int64
 	var turnContinuationPinned bool
 	if turnContinuation && pin == nil {
@@ -4445,7 +4450,7 @@ func (h *Handler) Responses(c *gin.Context) {
 		// route a logical ID through the ordinary relay/cache-miss bypass.
 		bodyPreparation.Body, bodyPreparation.ExpandedInputRaw = prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{forceStoreFalse: true, naturalImageIntent: naturalImageIntentOut})
 	} else {
-		bodyPreparation = prepareResponsesBodyForOwnerDetailedWithIntent(rawBody, respCacheOwner, naturalImageIntentOut)
+		bodyPreparation = prepareResponsesBodyForOwnerDetailedWithIntent(requestFields, rawBody, respCacheOwner, naturalImageIntentOut)
 	}
 	if naturalImageIntentOut != nil {
 		naturalImageIntentMemo.body = rawBody
@@ -4474,12 +4479,12 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 		return openAIResponsesBody
 	}
-	if err := validateResponsesImageGenerationSizes(codexBody); err != nil {
+	if err := validateResponsesImageGenerationSizesWith(requestBodyFieldsFromGin(c), codexBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
 	}
 	prepareDone := time.Now()
-	effectiveModel := effectiveRequestModel(codexBody, model)
+	effectiveModel := effectiveRequestModel(requestBodyFieldsFromGin(c), codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
@@ -7433,7 +7438,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	}
 
 	rawBody = normalizeServiceTierField(rawBody)
-	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
+	if err := validateResponsesFunctionNamesWith(requestBodyFieldsFromGin(c), rawBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
 	}
@@ -7468,11 +7473,11 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
 	// strip 策略：剥离图片工具能力声明后作为普通文本请求继续（issue #411）。
 	codexBody = applyImageGenerationStripPolicy(c, codexBody)
-	if err := validateResponsesImageGenerationSizes(codexBody); err != nil {
+	if err := validateResponsesImageGenerationSizesWith(requestBodyFieldsFromGin(c), codexBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return
 	}
-	effectiveModel := effectiveRequestModel(codexBody, model)
+	effectiveModel := effectiveRequestModel(requestBodyFieldsFromGin(c), codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
@@ -7529,7 +7534,7 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 		return (!badRequestRetry.ForceHTTP() || !account.OpenAIResponsesUsesUpstreamWebsocket()) && baseAccountFilter(account)
 	}
 	_, turnHasBinding := h.store.SessionAffinityAccountID(affinityKey)
-	turnContinuationPinned := codexTurnContinuationToken(c.Request.Header, rawBody) != "" && turnHasBinding
+	turnContinuationPinned := codexTurnContinuationToken(requestBodyFieldsFromGin(c), c.Request.Header, rawBody) != "" && turnHasBinding
 	decideBadRequest := func(resp *http.Response, body []byte, readErr error, account *auth.Account, proxyURL string) badRequestRetryDecision {
 		if account.OpenAIResponsesUsesUpstreamWebsocket() {
 			return badRequestRetryDecision{}
@@ -8481,7 +8486,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 	// 工具名在转换时可能被净化改写（codex_tool_names.go），响应侧按此表还原。
 	toolNameRestore := ChatToolNameRestoreMap(rawBody)
-	effectiveModel := effectiveRequestModel(codexBody, model)
+	effectiveModel := effectiveRequestModel(requestBodyFieldsFromGin(c), codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if h.enforceAPIKeyLimitsAndReply(c, effectiveModel) {
 		return
@@ -8533,7 +8538,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
 	_, turnHasBinding := h.store.SessionAffinityAccountID(affinityKey)
-	turnContinuationPinned := codexTurnContinuationToken(c.Request.Header, rawBody) != "" && turnHasBinding
+	turnContinuationPinned := codexTurnContinuationToken(requestBodyFieldsFromGin(c), c.Request.Header, rawBody) != "" && turnHasBinding
 
 	// 3. 带重试的上游请求
 	maxRetries := pin.retryLimit(h.getMaxRetries())

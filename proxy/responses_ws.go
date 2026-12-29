@@ -403,7 +403,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// WebSocket turn metadata is frame-local. Cache a complete zero-or-set
 	// snapshot before any body rewrite so a later frame can never inherit the
 	// prior frame's compaction badges.
-	compactionMeta := requestBodyCompactionMeta(rawBody)
+	compactionMeta := requestBodyCompactionMetaWith(requestBodyFieldsFromGin(c), rawBody)
 	cacheRequestCompactionMeta(c, compactionMeta)
 	cacheRequestUltraMode(c, resolveRequestUltraModeWith(requestBodyFieldsFromGin(c), nil, rawBody))
 
@@ -455,7 +455,7 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	}
 
 	rawBody = normalizeServiceTierFieldWith(rawBody, turnFields)
-	if err := ValidateResponsesFunctionNames(rawBody); err != nil {
+	if err := validateResponsesFunctionNamesWith(requestBodyFieldsFromGin(c), rawBody); err != nil {
 		apiErr = api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest)
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, err)
@@ -500,12 +500,12 @@ func (h *Handler) forwardResponsesWebSocketTurn(c *gin.Context, conn *websocket.
 	// 生成前固定祖先；原生 WS 必要时读共享快照，历史合并与序列化保持按需执行。
 	// strip 策略：剥离图片工具能力声明后作为普通文本请求继续（issue #411）。
 	codexBody = applyImageGenerationStripPolicy(c, codexBody)
-	if err := validateResponsesImageGenerationSizes(codexBody); err != nil {
+	if err := validateResponsesImageGenerationSizesWith(requestBodyFieldsFromGin(c), codexBody); err != nil {
 		apiErr = api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest)
 		_ = writeResponsesWSErrorForContext(c, conn, apiErr)
 		return newResponsesWSCloseError(websocket.ClosePolicyViolation, apiErr.Message, err)
 	}
-	effectiveModel := effectiveRequestModel(codexBody, model)
+	effectiveModel := effectiveRequestModel(requestBodyFieldsFromGin(c), codexBody, model)
 	logEffectiveModel := usageEffectiveModelForMapping(logModel, effectiveModel, mappingApplied)
 	if status, msg := h.enforceAPIKeyLimits(c, effectiveModel); status != 0 {
 		errType := api.ErrorTypeRateLimit
