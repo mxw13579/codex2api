@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"reflect"
 	"sort"
@@ -31,6 +32,7 @@ type openAIRequest struct {
 	Tools               []json.RawMessage `json:"tools"`
 	ResponseFormat      json.RawMessage   `json:"response_format,omitempty"`
 	ReasoningEffort     string            `json:"reasoning_effort"`
+	Verbosity           json.RawMessage   `json:"verbosity,omitempty"`
 	ServiceTier         string            `json:"service_tier"`
 	ServiceTierAlt      string            `json:"serviceTier"` // 兼容驼峰命名
 	Temperature         json.RawMessage   `json:"temperature,omitempty"`
@@ -1923,6 +1925,7 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	copyChatCodexControls(out, req)
 	if access := gjson.GetBytes(rawJSON, "access_programs"); access.Exists() {
 		out["access_programs"] = json.RawMessage(access.Raw)
 	}
@@ -1936,7 +1939,7 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 // canonical Responses request for Grok routing. Unlike TranslateRequest, which
 // remains Codex-safe, this entry point retains request controls that a real
 // Responses backend can express (sampling, output limit, stop, penalties and
-// tool selection). Keeping the two entry points separate prevents those fields
+// every tool selection shape). Keeping the two entry points separate prevents those fields
 // from reaching the Codex backend, where they are unsupported.
 func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
 	req := sanitizeChatCompletionToolHistory(cachedOrParse(rawJSON))
@@ -2114,6 +2117,54 @@ func buildChatResponsesRequest(req openAIRequest, effort string) (map[string]any
 	}
 
 	return out, nil
+}
+
+// copyChatCodexControls 转发 Codex 上游同样接受的 Chat 控制字段，与 /v1/responses 入口
+// 保持一致：工具选择、并行工具调用和回答详细程度。形态不合法的值忽略，不让原本能成功的
+// 请求失败；没有可用工具时不带工具控制，避免被上游拒绝。
+func copyChatCodexControls(out map[string]any, req openAIRequest) {
+	if tools, _ := out["tools"].([]any); len(tools) > 0 {
+		if parallel := gjson.ParseBytes(req.ParallelToolCalls); parallel.IsBool() {
+			out["parallel_tool_calls"] = parallel.Bool()
+		}
+		choice := gjson.ParseBytes(req.ToolChoice)
+		if choice.Type == gjson.String {
+			switch mode := strings.TrimSpace(choice.String()); mode {
+			case "auto", "none", "required":
+				out["tool_choice"] = mode
+			}
+		} else if choice.Get("type").String() == "function" {
+			name := strings.TrimSpace(choice.Get("function.name").String())
+			if name == "" {
+				name = strings.TrimSpace(choice.Get("name").String())
+			}
+			if codexToolsDeclareFunction(tools, name) {
+				out["tool_choice"] = map[string]any{"type": "function", "name": name}
+			}
+		}
+	}
+
+	switch verbosity := gjson.ParseBytes(req.Verbosity).String(); verbosity {
+	case "low", "medium", "high":
+		text, _ := out["text"].(map[string]any)
+		if text == nil {
+			text = map[string]any{}
+			out["text"] = text
+		}
+		text["verbosity"] = verbosity
+	}
+}
+
+func codexToolsDeclareFunction(tools []any, name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, raw := range tools {
+		if tool, ok := raw.(map[string]any); ok && isFunctionTool(tool) && firstNonEmptyAnyString(tool["name"]) == name {
+			return true
+		}
+	}
+	return false
 }
 
 func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
@@ -2461,13 +2512,12 @@ func normalizeResponsesToolChoice(body map[string]any) bool {
 }
 
 type responsesBodyPrepareOptions struct {
-	forceStoreFalse              bool
-	expandPreviousResponse       bool
-	preservePreviousResponseID   bool
-	deferStructuredStringLengths bool
-	skipExpandedInput            bool
-	naturalImageIntent           *bool
-	cachedResponseItems          []json.RawMessage
+	forceStoreFalse            bool
+	expandPreviousResponse     bool
+	preservePreviousResponseID bool
+	skipExpandedInput          bool
+	naturalImageIntent         *bool
+	cachedResponseItems        []json.RawMessage
 	// cacheOwner 是 previous_response_id 展开时使用的缓存归属命名空间
 	//（见 responseCacheOwner）。owner 不匹配的缓存按未命中处理，防跨用户注入。
 	cacheOwner string
@@ -2538,12 +2588,10 @@ func prepareResponsesBodyForOwnerDetailedWithIntent(rawBody []byte, owner string
 }
 
 // PrepareResponsesWebSocketBody keeps upstream response storage linkage for
-// native Responses WebSocket sessions. ExecuteRequest applies the final schema
-// policy once payload rules, account capabilities, and transport are known.
+// native Responses WebSocket sessions.
 func PrepareResponsesWebSocketBody(rawBody []byte) ([]byte, string) {
 	return prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
-		preservePreviousResponseID:   true,
-		deferStructuredStringLengths: true,
+		preservePreviousResponseID: true,
 	})
 }
 
@@ -2552,10 +2600,9 @@ func PrepareResponsesWebSocketBody(rawBody []byte) ([]byte, string) {
 func prepareResponsesWebSocketTurnBody(rawBody []byte) ([]byte, bool) {
 	var naturalImageIntent bool
 	body, _ := prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
-		preservePreviousResponseID:   true,
-		deferStructuredStringLengths: true,
-		skipExpandedInput:            true,
-		naturalImageIntent:           &naturalImageIntent,
+		preservePreviousResponseID: true,
+		skipExpandedInput:          true,
+		naturalImageIntent:         &naturalImageIntent,
 	})
 	return body, naturalImageIntent
 }
@@ -2676,11 +2723,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 			delete(body, "service_tier")
 		}
 	}
-	// Native WS payload rules may enable Lite after this preparation step.
-	// Keep length constraints until ExecuteRequest can decide whether they apply.
-	normalizeResponsesStructuredOutputFormatWithPolicy(body, schemaNormalizationPolicy{
-		preserveStringLengths: opts.deferStructuredStringLengths,
-	})
+	normalizeResponsesStructuredOutputFormat(body)
 	normalizeResponsesFunctionTools(body)
 	normalizeResponsesToolChoice(body)
 	normalizeResponsesWebSearchTools(body)
@@ -2764,7 +2807,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		"stream_options", "reasoning_effort", "truncation", "context_management",
 		"disable_response_storage", "verbosity",
 		"prompt_cache_retention", "prompt_cache_options", responsesPromptCacheBreakpointField,
-		"safety_identifier", "type",
+		"safety_identifier", "type", "max_tool_calls",
 	} {
 		delete(body, field)
 	}
@@ -3490,20 +3533,58 @@ func billingServiceTierCostRank(tier string) (int, bool) {
 	}
 }
 
-// 仅清洗仍需兼容处理的关键字。工具参数和结构化输出都保留 pattern、minimum、maximum，
+// 官方 Structured Outputs 不支持的约束关键字，上游会以 400 拒绝，只能删除。其余约束
+// （pattern、minimum、maximum 及 dropInvalidSchemaConstraints 处理的那些）都要传给上游，
 // 否则即使 strict=true，上游也只能按被放宽的 schema 生成。
-var unsupportedSchemaKeys = map[string]bool{
-	"uniqueItems":      true,
-	"minItems":         true,
-	"maxItems":         true,
-	"exclusiveMinimum": true,
-	"exclusiveMaximum": true,
-	"multipleOf":       true,
-	"minLength":        true,
-	"maxLength":        true,
-	"format":           true,
-	"minProperties":    true,
-	"maxProperties":    true,
+// https://developers.openai.com/api/docs/guides/structured-outputs#supported-properties
+var unsupportedSchemaKeys = []string{"uniqueItems", "minProperties", "maxProperties"}
+
+// 官方只接受这些 format 取值，其他取值（如 uri、int32）仍要删除。
+var supportedSchemaFormats = map[string]bool{
+	"date-time": true,
+	"time":      true,
+	"date":      true,
+	"duration":  true,
+	"email":     true,
+	"hostname":  true,
+	"ipv4":      true,
+	"ipv6":      true,
+	"uuid":      true,
+}
+
+// dropInvalidSchemaConstraints 保留上游支持的约束，只删掉取值本身不合法的，例如 null、
+// 负数长度，或 draft-04 写法的布尔型 exclusiveMinimum。它们会让整个请求被上游拒绝。
+func dropInvalidSchemaConstraints(schema map[string]any) {
+	for _, key := range []string{"minLength", "maxLength", "minItems", "maxItems"} {
+		if value, exists := schema[key]; exists {
+			if n, ok := schemaConstraintNumber(value); !ok || n < 0 || n != math.Trunc(n) {
+				delete(schema, key)
+			}
+		}
+	}
+	for _, key := range []string{"exclusiveMinimum", "exclusiveMaximum", "multipleOf"} {
+		if value, exists := schema[key]; exists {
+			if n, ok := schemaConstraintNumber(value); !ok || (key == "multipleOf" && n <= 0) {
+				delete(schema, key)
+			}
+		}
+	}
+	if value, exists := schema["format"]; exists {
+		if format, ok := value.(string); !ok || !supportedSchemaFormats[format] {
+			delete(schema, "format")
+		}
+	}
+}
+
+func schemaConstraintNumber(value any) (float64, bool) {
+	switch n := value.(type) {
+	case float64:
+		return n, true
+	case json.Number:
+		parsed, err := n.Float64()
+		return parsed, err == nil
+	}
+	return 0, false
 }
 
 // 值为「名称 → 子 schema」映射的关键字。`definitions` 是 draft-07 的写法，
@@ -3576,16 +3657,10 @@ func forEachSubSchema(schema map[string]interface{}, visit func(map[string]inter
 
 // stripUnsupportedSchemaKeys 递归删除 schema 中上游不支持的关键字
 func stripUnsupportedSchemaKeys(schema map[string]interface{}) {
-	stripUnsupportedSchemaKeysWithPolicy(schema, schemaNormalizationPolicy{})
-}
-
-func stripUnsupportedSchemaKeysWithPolicy(schema map[string]interface{}, policy schemaNormalizationPolicy) {
-	for key := range unsupportedSchemaKeys {
-		if policy.preserveStringLengths && (key == "minLength" || key == "maxLength") {
-			continue
-		}
+	for _, key := range unsupportedSchemaKeys {
 		delete(schema, key)
 	}
+	dropInvalidSchemaConstraints(schema)
 	// 显式写成 null 的 type 上游一律拒收（Codex Desktop 的 automation_update
 	// 会这么发）。删掉即退回「未声明类型」的合法 schema；function 工具的根节点
 	// 随后还会被 ensureFunctionParametersRootObject 补成 object。坏 schema 一旦
@@ -3593,7 +3668,7 @@ func stripUnsupportedSchemaKeysWithPolicy(schema map[string]interface{}, policy 
 	if rawType, exists := schema["type"]; exists && rawType == nil {
 		delete(schema, "type")
 	}
-	forEachSubSchema(schema, func(child map[string]any) { stripUnsupportedSchemaKeysWithPolicy(child, policy) })
+	forEachSubSchema(schema, stripUnsupportedSchemaKeys)
 }
 
 func sanitizeSchemaForUpstream(schema map[string]interface{}) {
@@ -3604,11 +3679,7 @@ func sanitizeSchemaForUpstream(schema map[string]interface{}) {
 }
 
 func sanitizeStructuredOutputSchemaForUpstream(schema map[string]interface{}) {
-	sanitizeStructuredOutputSchemaWithPolicy(schema, schemaNormalizationPolicy{})
-}
-
-func sanitizeStructuredOutputSchemaWithPolicy(schema map[string]interface{}, policy schemaNormalizationPolicy) {
-	stripUnsupportedSchemaKeysWithPolicy(schema, policy)
+	stripUnsupportedSchemaKeys(schema)
 	normalizeSchemaRequiredFields(schema)
 	ensureArrayItems(schema)
 	ensureObjectAdditionalPropertiesFalse(schema)
@@ -3616,10 +3687,6 @@ func sanitizeStructuredOutputSchemaWithPolicy(schema map[string]interface{}, pol
 }
 
 func normalizeResponsesStructuredOutputFormat(body map[string]any) bool {
-	return normalizeResponsesStructuredOutputFormatWithPolicy(body, schemaNormalizationPolicy{})
-}
-
-func normalizeResponsesStructuredOutputFormatWithPolicy(body map[string]any, policy schemaNormalizationPolicy) bool {
 	if len(body) == 0 {
 		return false
 	}
@@ -3637,7 +3704,7 @@ func normalizeResponsesStructuredOutputFormatWithPolicy(body map[string]any, pol
 				modified = true
 			}
 		}
-		if sanitizeStructuredOutputFormatWithPolicy(responseFormat, policy) {
+		if sanitizeStructuredOutputSchema(responseFormat) {
 			modified = true
 		}
 	}
@@ -3650,7 +3717,7 @@ func normalizeResponsesStructuredOutputFormatWithPolicy(body map[string]any, pol
 	if !ok {
 		return modified
 	}
-	if sanitizeStructuredOutputFormatWithPolicy(format, policy) {
+	if sanitizeStructuredOutputSchema(format) {
 		modified = true
 	}
 	if ensureJSONModeInputMentionsJSON(body, format) {
@@ -3773,18 +3840,14 @@ func responsesTextFormatFromResponseFormat(responseFormat map[string]any) map[st
 }
 
 func sanitizeStructuredOutputSchema(format map[string]any) bool {
-	return sanitizeStructuredOutputFormatWithPolicy(format, schemaNormalizationPolicy{})
-}
-
-func sanitizeStructuredOutputFormatWithPolicy(format map[string]any, policy schemaNormalizationPolicy) bool {
 	modified := false
 	if schema, ok := format["schema"].(map[string]any); ok && schema != nil {
-		sanitizeStructuredOutputSchemaWithPolicy(schema, policy)
+		sanitizeStructuredOutputSchemaForUpstream(schema)
 		modified = true
 	}
 	if jsonSchema, ok := format["json_schema"].(map[string]any); ok && jsonSchema != nil {
 		if schema, ok := jsonSchema["schema"].(map[string]any); ok && schema != nil {
-			sanitizeStructuredOutputSchemaWithPolicy(schema, policy)
+			sanitizeStructuredOutputSchemaForUpstream(schema)
 			modified = true
 		}
 	}

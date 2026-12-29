@@ -720,7 +720,7 @@ func TestTranslateRequestRecursesIntoDefinitions(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"f","parameters":{
 			"type":"object",
 			"properties":{"a":{"$ref":"#/definitions/A"}},
-			"definitions":{"A":{"type":null,"minLength":3,"pattern":"^x$"},"B":{"type":"integer","minimum":1,"maximum":9}}
+			"definitions":{"A":{"type":null,"minLength":3,"uniqueItems":true,"pattern":"^x$"},"B":{"type":"integer","minimum":1,"maximum":9}}
 		}}}]
 	}`)
 
@@ -732,10 +732,10 @@ func TestTranslateRequestRecursesIntoDefinitions(t *testing.T) {
 		t.Fatalf("null type survived inside definitions on chat path; body=%s", got)
 	}
 	defs := gjson.GetBytes(got, "tools.0.parameters.definitions")
-	if defs.Get("A.pattern").String() != "^x$" || defs.Get("B.minimum").Raw != "1" || defs.Get("B.maximum").Raw != "9" {
+	if defs.Get("A.pattern").String() != "^x$" || defs.Get("A.minLength").Raw != "3" || defs.Get("B.minimum").Raw != "1" || defs.Get("B.maximum").Raw != "9" {
 		t.Fatalf("chat tool lost constraints: %s", defs.Raw)
 	}
-	if strings.Contains(string(got), `"minLength"`) {
+	if strings.Contains(string(got), `"uniqueItems"`) {
 		t.Fatalf("unsupported key survived inside definitions on chat path; body=%s", got)
 	}
 }
@@ -1359,8 +1359,8 @@ func TestPrepareResponsesBody_SanitizesTextFormatJSONSchema(t *testing.T) {
 	if gjson.GetBytes(got, "text.format.schema.properties.testEnvironmentContract.maxProperties").Exists() {
 		t.Fatalf("maxProperties should be stripped from structured output schema; body=%s", got)
 	}
-	if gjson.GetBytes(got, "text.format.schema.properties.testEnvironmentContract.properties.runtime.minLength").Exists() {
-		t.Fatalf("nested minLength should be stripped from structured output schema; body=%s", got)
+	if gjson.GetBytes(got, "text.format.schema.properties.testEnvironmentContract.properties.runtime.minLength").Raw != "1" {
+		t.Fatalf("nested minLength should reach upstream; body=%s", got)
 	}
 	if items := gjson.GetBytes(got, "text.format.schema.properties.steps.items"); !items.Exists() || items.Type != gjson.JSON {
 		t.Fatalf("array items should be injected in structured output schema, got %s; body=%s", items.Raw, got)
@@ -4063,7 +4063,7 @@ func TestPrepareResponsesBody_MaxEffortPassthroughByModel(t *testing.T) {
 }
 
 // issue #342: gpt-5.6 multi-agent 保留工具 collaboration.* 必须原样透传，
-// 通用 schema 清洗(剥 format/minItems 等)会破坏上游要求的逐字匹配。
+// 通用 schema 清洗(剥 uniqueItems 等)会破坏上游要求的逐字匹配。
 func TestPrepareResponsesBody_ReservedCollaborationToolPassthrough(t *testing.T) {
 	raw := []byte(`{
 		"model":"gpt-5.6-sol",
@@ -4080,7 +4080,7 @@ func TestPrepareResponsesBody_ReservedCollaborationToolPassthrough(t *testing.T)
 			}},
 			{"type":"function","name":"my_tool","parameters":{
 				"type":"object",
-				"properties":{"x":{"type":"string","minLength":2,"format":"email"}}
+				"properties":{"x":{"type":"array","items":{"type":"string","format":"uri"},"uniqueItems":true}}
 			}}
 		]
 	}`)
@@ -4121,8 +4121,8 @@ func TestPrepareResponsesBody_ReservedCollaborationToolPassthrough(t *testing.T)
 	if !normal.Exists() {
 		t.Fatalf("normal tool missing; body=%s", got)
 	}
-	if normal.Get("parameters.properties.x.minLength").Exists() ||
-		normal.Get("parameters.properties.x.format").Exists() {
+	if normal.Get("parameters.properties.x.uniqueItems").Exists() ||
+		normal.Get("parameters.properties.x.items.format").Exists() {
 		t.Fatalf("normal function tool should still be sanitized; body=%s", got)
 	}
 }

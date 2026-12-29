@@ -6,7 +6,7 @@ Codex2API 的 Responses 入口同时服务 Codex 客户端、OpenAI SDK 和不�
 
 Responses 中转保留原生 `reasoning.effort`、`text.format`、JSON Schema 约束及大整数，原生 JSON 模式不会自动改写用户提示。`reasoning_effort`、`response_format` 等兼容别名仍有显式转换；原生字段优先。HTTP 出站会删除仅属于 WebSocket 信封的顶层 `type`、`stream_id`。网关内部使用命名流标识进行分流，最终发往 OAuth / Responses relay 的 WS 帧也不携带网关 `stream_id`；嵌套输入或 schema 里的同名字段仍保留。内置 `tool_search` 不会被自动补入其上游协议不接受的 `description`，用户显式字段由上游验证。
 
-ChatGPT/Codex 路径默认保留函数工具参数（含 `additional_tools`）和结构化输出中的 `pattern`、`minimum`、`maximum`，不依赖 `strict` 开关。网关不在本地执行这些约束；上游若不支持，可能拒绝请求。`strict: true` 是提交给模型的 Schema 选项，与下方的网关兼容性检查不同。
+ChatGPT/Codex 路径默认保留函数工具参数（含 `additional_tools`）和结构化输出中官方支持的约束，不依赖 `strict` 开关：字符串的 `minLength`、`maxLength`、`pattern`、`format`，数字的 `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`、`multipleOf`，数组的 `minItems`、`maxItems`。`format` 只保留 `date-time`、`time`、`date`、`duration`、`email`、`hostname`、`ipv4`、`ipv6`、`uuid`。官方不支持的 `uniqueItems`、`minProperties`、`maxProperties`、其他 `format` 取值，以及取值本身不合法的约束（如负数长度）会被删除。网关不在本地执行这些约束；上游若不支持，可能拒绝请求。`strict: true` 是提交给模型的 Schema 选项，与下方的网关兼容性检查不同。
 
 ChatGPT/Codex 上游需要额外规范化，部分 Responses 字段或 schema 约束无法原样保留。客户端可发送：
 

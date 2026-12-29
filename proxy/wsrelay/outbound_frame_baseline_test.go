@@ -180,7 +180,7 @@ var outboundFrameBaselineDigests = map[string]string{
 	"42/tools":                    "cb3f3c956e67d50b2920f696",
 	"42/metadata":                 "c76dc05aa95f6569a90dffbb",
 	"42/type-and-stream-present":  "0d908a7803a661bd43f27224",
-	"42/lite-and-schema":          "6663c4ab04cd55dbcd8f1cba",
+	"42/lite-and-schema":          "3ab2ffbf0f554f63c836349a",
 	"42/duplicates":               "7a795a43d97e35fc76f674d7",
 	"43/plain":                    "3311b29b63c77d4c6499b8ed",
 	"43/large-input-fields-after": "e3671af8afd7aecb3293d855",
@@ -188,6 +188,6 @@ var outboundFrameBaselineDigests = map[string]string{
 	"43/tools":                    "e0db4ba2292293526b2be58e",
 	"43/metadata":                 "d7dd68534844e81a9ea88f25",
 	"43/type-and-stream-present":  "cd55004d1986d7e2704fff65",
-	"43/lite-and-schema":          "45dae4f327c9cb40e9dad4b3",
+	"43/lite-and-schema":          "053966b98bc8f62fec8b723d",
 	"43/duplicates":               "d5313e0f9f25596363b4c5f5",
 }

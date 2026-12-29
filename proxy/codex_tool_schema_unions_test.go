@@ -122,7 +122,7 @@ func TestSimplifyConstUnionSchemas_NumericAndMixedConstants(t *testing.T) {
 }
 
 func TestSanitizeSchemaForUpstream_FoldsUnionsBeforeStripping(t *testing.T) {
-	raw := `{"type":"object","properties":{"action":{"type":"string","maxLength":10,` + constUnion(13, "oneOf") + `}}}`
+	raw := `{"type":"object","properties":{"action":{"type":"string","uniqueItems":true,` + constUnion(13, "oneOf") + `}}}`
 	var schema map[string]any
 	_ = json.Unmarshal([]byte(raw), &schema)
 	sanitizeSchemaForUpstream(schema)
@@ -133,7 +133,7 @@ func TestSanitizeSchemaForUpstream_FoldsUnionsBeforeStripping(t *testing.T) {
 	if len(gjson.GetBytes(encoded, "properties.action.enum").Array()) != 13 {
 		t.Fatalf("enum missing after sanitize: %s", encoded)
 	}
-	if gjson.GetBytes(encoded, "properties.action.maxLength").Exists() {
+	if gjson.GetBytes(encoded, "properties.action.uniqueItems").Exists() {
 		t.Fatal("existing keyword stripping must still run")
 	}
 }

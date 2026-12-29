@@ -16,8 +16,9 @@ func TestStrictResponsesCompatibilitySchemaConstraints(t *testing.T) {
 		{"structured output", `{"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"^a"}},"required":["x"],"additionalProperties":false}}}}`, ""},
 		{"legacy output", `{"response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object","properties":{"n":{"type":"integer","minimum":1}},"required":["n"],"additionalProperties":false}}}}`, ""},
 		{"lite tool schema", `{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"n":{"type":"integer","minimum":1}}}}]}]}`, ""},
-		{"removed tool constraint", `{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"n":{"type":"integer","multipleOf":2}}}}]}`, "tools[0].parameters"},
-		{"removed output constraint", `{"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"^a","minLength":2}},"required":["x"],"additionalProperties":false}}}}`, "text.format.schema"},
+		{"removed tool constraint", `{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"n":{"type":"array","items":{"type":"integer"},"uniqueItems":true}}}}]}`, "tools[0].parameters"},
+		{"removed output constraint", `{"text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","properties":{"x":{"type":"string","pattern":"^a","format":"uri"}},"required":["x"],"additionalProperties":false}}}}`, "text.format.schema"},
+		{"supported constraints", `{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"s":{"type":"string","minLength":1,"maxLength":9,"format":"email"},"n":{"type":"number","multipleOf":2,"exclusiveMinimum":0},"a":{"type":"array","items":{},"minItems":1,"maxItems":2}}}}]}`, ""},
 		{"web search dropped option", `{"tools":[{"type":"web_search","unsupported_setting":true}]}`, "tools[0]"},
 		{"unrecognized declaration", `{"tools":[{}]}`, "tools"},
 		{"ordinary function", `{"tools":[{"type":"function","name":"lookup","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}]}`, ""},
@@ -97,7 +98,7 @@ func TestStrictResponsesCompatibilitySchemaNumberPrecision(t *testing.T) {
 
 func TestStrictResponsesCompatibilitySchemaAnalysisBudgets(t *testing.T) {
 	ordinary := map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}
-	constraint := map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": "integer", "multipleOf": 2}}}}
+	constraint := map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{"n": map[string]any{"type": "array", "items": map[string]any{}, "uniqueItems": true}}}}
 	t.Run("oversized group stops immediately", func(t *testing.T) {
 		tools := make([]any, 4096)
 		for i := range tools {

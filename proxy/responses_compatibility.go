@@ -25,6 +25,7 @@ var codexRelayResponsesCompatibilityFields = []string{
 	"max_output_tokens",
 	"max_tokens",
 	"max_completion_tokens",
+	"max_tool_calls",
 	"context_management",
 	"temperature",
 	"top_p",
