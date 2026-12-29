@@ -1535,6 +1535,7 @@ func stripInvalidEncryptedContentFromResponsesBody(body []byte) ([]byte, bool) {
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
 		return body, false
 	}
+	keyOrder := recordSchemaKeyOrder(body, root)
 	input, ok := root["input"]
 	if !ok {
 		return body, false
@@ -1548,6 +1549,7 @@ func stripInvalidEncryptedContentFromResponsesBody(body []byte) ([]byte, bool) {
 	} else {
 		delete(root, "input")
 	}
+	keyOrder.restore()
 	stripped, err := json.Marshal(root)
 	if err != nil {
 		return body, false
@@ -2113,6 +2115,7 @@ func buildChatResponsesRequest(req openAIRequest, effort string) (map[string]any
 			out["response_format"] = responseFormat
 			normalizeResponsesStructuredOutputFormat(out)
 			delete(out, "response_format")
+			restoreSchemaKeyOrder(req.ResponseFormat, responseFormat)
 		}
 	}
 
@@ -2657,6 +2660,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	if err := json.Unmarshal(rawBody, &body); err != nil {
 		return rawBody, ""
 	}
+	keyOrder := recordSchemaKeyOrder(rawBody, body)
 	if background, present := body["background"]; present && (background == nil || background == false) {
 		// Codex executes synchronously; these nullable/default values request
 		// the same behavior and need no unsupported background parameter.
@@ -2766,6 +2770,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 			for _, item := range cached {
 				var v any
 				if json.Unmarshal(item, &v) == nil {
+					if cachedItem, ok := v.(map[string]any); ok && cachedItem["tools"] != nil {
+						keyOrder.record(jsonbody.GetView(item, "tools"), cachedItem["tools"])
+					}
 					cachedItems = append(cachedItems, v)
 				}
 			}
@@ -2815,6 +2822,7 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		delete(body, "previous_response_id")
 	}
 
+	keyOrder.restore()
 	result, err := json.Marshal(body)
 	if err != nil {
 		if opts.skipExpandedInput {
@@ -2848,6 +2856,7 @@ func PrepareOpenAIResponsesBody(rawBody []byte) []byte {
 	if !json.Valid(rawBody) || decoder.Decode(&body) != nil {
 		return rawBody
 	}
+	keyOrder := recordSchemaKeyOrder(rawBody, body)
 
 	effortModel := firstNonEmptyAnyString(body["model"])
 	if re, ok := body["reasoning_effort"].(string); ok {
@@ -2884,6 +2893,7 @@ func PrepareOpenAIResponsesBody(rawBody []byte) []byte {
 	moveTopLevelResponsesImageOptions(body)
 	normalizeResponsesImageGenerationTools(body, extractResponsesPromptText(body))
 
+	keyOrder.restore()
 	result, err := json.Marshal(body)
 	if err != nil {
 		return rawBody
@@ -3339,6 +3349,7 @@ func convertToolsToCodexFormat(rawTools []json.RawMessage) []any {
 					strings.TrimSpace(firstNonEmptyAnyString(toolMap["name"])) != "" {
 					toolMap["type"] = "function"
 					normalizeFunctionToolParameters(toolMap)
+					restoreSchemaKeyOrder(raw, toolMap)
 					tools = append(tools, toolMap)
 				}
 				continue
@@ -3358,6 +3369,7 @@ func convertToolsToCodexFormat(rawTools []json.RawMessage) []any {
 			}
 			var passThrough any
 			_ = json.Unmarshal(raw, &passThrough)
+			restoreSchemaKeyOrder(raw, passThrough)
 			if tool, ok := passThrough.(map[string]any); ok {
 				passThrough = lowerChatCustomTool(tool)
 			}
@@ -3380,6 +3392,7 @@ func convertToolsToCodexFormat(rawTools []json.RawMessage) []any {
 			}
 		}
 		normalizeFunctionToolParameters(item)
+		restoreSchemaKeyOrder(parsed.Function.Parameters, item["parameters"])
 		if parsed.Function.Strict != nil {
 			item["strict"] = *parsed.Function.Strict
 		} else {

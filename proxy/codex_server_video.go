@@ -156,6 +156,7 @@ func (s *serverVideo) prepare(body []byte) ([]byte, *Error) {
 	if json.Unmarshal(body, &doc) != nil {
 		return nil, ErrBadRequest("Invalid video request.")
 	}
+	recordSchemaKeyOrder(body, doc).restore()
 	input, _ := doc["input"].([]any)
 	found := false
 	for _, it := range input {

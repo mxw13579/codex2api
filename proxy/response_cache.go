@@ -16,6 +16,7 @@ import (
 
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
+	"github.com/codex2api/proxy/internal/jsonbody"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -1476,10 +1477,13 @@ func sanitizeResponseCacheInput(raw []byte) []byte {
 		return raw
 	}
 	body := map[string]any{"input": input}
+	var keyOrder schemaKeyOrder
+	keyOrder.recordInput(jsonbody.View(raw), input, lastInputToolCarrier(input))
 	normalizeResponsesToolCallArgumentTypes(body)
 	if !sanitizeMalformedResponsesFunctionCalls(body) {
 		return raw
 	}
+	keyOrder.restore()
 	sanitized, err := json.Marshal(body["input"])
 	if err != nil {
 		return raw
@@ -1554,6 +1558,9 @@ func stripResponseItemID(raw json.RawMessage) (json.RawMessage, bool) {
 		return raw, true
 	}
 	delete(item, "id")
+	if item["tools"] != nil {
+		restoreSchemaKeyOrder(raw, item)
+	}
 	stripped, err := json.Marshal(item)
 	if err != nil {
 		return nil, false

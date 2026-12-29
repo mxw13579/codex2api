@@ -117,9 +117,14 @@ func normalizePortableResponsesCompactionHistory(rawBody []byte) ([]byte, bool) 
 	}
 
 	var body map[string]any
-	if err := json.Unmarshal(rawBody, &body); err != nil || !normalizePortableResponsesCompactionItems(body) {
+	if err := json.Unmarshal(rawBody, &body); err != nil {
 		return rawBody, false
 	}
+	keyOrder := recordSchemaKeyOrder(rawBody, body)
+	if !normalizePortableResponsesCompactionItems(body) {
+		return rawBody, false
+	}
+	keyOrder.restore()
 	normalized, err := json.Marshal(body)
 	if err != nil {
 		return rawBody, false

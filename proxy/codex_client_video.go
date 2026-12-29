@@ -54,6 +54,7 @@ func prepareCodexClientVideo(account *auth.Account, raw, prepared []byte) ([]byt
 	if err := json.Unmarshal(prepared, &body); err != nil {
 		return nil, nil, videoRequestError("invalid request")
 	}
+	recordSchemaKeyOrder(prepared, body).restore()
 	input, _ := body["input"].([]any)
 	v := &codexClientVideo{}
 	for _, it := range input {

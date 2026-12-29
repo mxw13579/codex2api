@@ -1130,6 +1130,7 @@ func convertAnthropicTools(tools []anthropicTool) []any {
 			var params map[string]any
 			if json.Unmarshal(t.InputSchema, &params) == nil {
 				sanitizeSchemaForUpstream(params)
+				restoreSchemaKeyOrder(t.InputSchema, params)
 				item["parameters"] = params
 			}
 		}

@@ -8,6 +8,8 @@ Responses 中转保留原生 `reasoning.effort`、`text.format`、JSON Schema �
 
 ChatGPT/Codex 路径默认保留函数工具参数（含 `additional_tools`）和结构化输出中官方支持的约束，不依赖 `strict` 开关：字符串的 `minLength`、`maxLength`、`pattern`、`format`，数字的 `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`、`multipleOf`，数组的 `minItems`、`maxItems`。`format` 只保留 `date-time`、`time`、`date`、`duration`、`email`、`hostname`、`ipv4`、`ipv6`、`uuid`。官方不支持的 `uniqueItems`、`minProperties`、`maxProperties`、其他 `format` 取值，以及取值本身不合法的约束（如负数长度）会被删除。网关不在本地执行这些约束；上游若不支持，可能拒绝请求。`strict: true` 是提交给模型的 Schema 选项，与下方的网关兼容性检查不同。
 
+工具参数和结构化输出 schema 里 `properties` 的字段顺序按客户端的写法传给上游，模型据此决定输出字段的先后（例如先 `reasoning` 后 `answer`）。Grok、Kiro、Antigravity 账号的转换不保证这一点。
+
 ChatGPT/Codex 上游需要额外规范化，部分 Responses 字段或 schema 约束无法原样保留。客户端可发送：
 
 ```http

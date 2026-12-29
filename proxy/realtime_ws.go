@@ -289,12 +289,14 @@ func buildResponsesTurnFromRealtime(state *realtimeTextSession, raw []byte) ([]b
 		if !response.IsObject() {
 			return nil, fmt.Errorf("response must be an object in response.create")
 		}
-		if err := json.Unmarshal([]byte(response.Raw), &body); err != nil {
+		raw = []byte(response.Raw)
+		if err := json.Unmarshal(raw, &body); err != nil {
 			return nil, fmt.Errorf("invalid response.create response object")
 		}
 	} else if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, fmt.Errorf("invalid response.create payload")
 	}
+	recordSchemaKeyOrder(raw, body).restore()
 	delete(body, "event_id")
 	delete(body, "response")
 	if modalities, ok := body["output_modalities"]; ok {

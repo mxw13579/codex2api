@@ -188,6 +188,7 @@ func (h *Handler) compactOverflowResponsesBodyWithAttribution(ctx context.Contex
 	if err := json.Unmarshal(codexBody, &body); err != nil {
 		return nil, false
 	}
+	keyOrder := recordSchemaKeyOrder(codexBody, body)
 	inputItems, ok := body["input"].([]any)
 	if !ok || len(inputItems) < overflowCompactMinItems {
 		return nil, false
@@ -246,6 +247,7 @@ func (h *Handler) compactOverflowResponsesBodyWithAttribution(ctx context.Contex
 	// 压缩边界可能切断工具调用配对（尾部 output 的 call 被摘要掉），复用配对修复。
 	repairResponsesToolCallPairing(body)
 
+	keyOrder.restore()
 	result, err := json.Marshal(body)
 	if err != nil {
 		return nil, false
