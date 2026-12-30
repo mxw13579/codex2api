@@ -1019,36 +1019,34 @@ func stripResponsesImageGenerationTool(body []byte) []byte {
 	return stripResponsesImageGenerationCapabilities(body)
 }
 
-// stripResponsesImageGenerationToolWith 同 stripResponsesImageGenerationTool；顶层字段
-// 经 fields 读取（nil 时逐路径查找）。
+// stripResponsesImageGenerationToolWith 同 stripResponsesImageGenerationTool，复用请求的顶层字段快照。
 func stripResponsesImageGenerationToolWith(fields *jsonbody.Fields, body []byte) []byte {
 	return stripResponsesImageGenerationCapabilitiesWith(fields, body)
 }
 
 // stripImageGenerationToolsFromArray 从工具数组里剔除图片能力声明：扁平的
 // {"type":"image_generation"} 与 namespace 形式 {"type":"namespace","name":"image_gen"}。
-// 返回保留下来的工具及是否发生过移除。
+// 返回是否发生过移除；仅在移除时展开保留下来的工具。
 func stripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bool) {
-	kept := make([]interface{}, 0, len(tools))
+	var kept []interface{}
 	removed := false
-	for _, tool := range tools {
+	for i, tool := range tools {
 		toolType := strings.TrimSpace(tool.Get("type").String())
-		if toolType == "image_generation" {
-			removed = true
-			continue
+		// Value 是无深度上限的递归，过深元素必须丢弃，不能放弃整个策略改写。
+		if toolType == "image_generation" ||
+			(toolType == "namespace" && strings.TrimSpace(tool.Get("name").String()) == "image_gen") ||
+			resultTooDeep(tool) {
+			if !removed {
+				// 确实需要重写时才展开工具 schema。此前的元素均已通过深度检查。
+				kept = make([]interface{}, 0, len(tools)-1)
+				for _, previous := range tools[:i] {
+					kept = append(kept, previous.Value())
+				}
+				removed = true
+			}
+		} else if removed {
+			kept = append(kept, tool.Value())
 		}
-		if toolType == "namespace" && strings.TrimSpace(tool.Get("name").String()) == "image_gen" {
-			removed = true
-			continue
-		}
-		if resultTooDeep(tool) {
-			// Value 是无深度上限的递归，不能展开过深的对象/数组。这里是策略执行点，不能
-			// 放弃改写把 image_generation 原样放行：丢弃这个过深元素，其余照常剥离。
-			// 入口深度检查已保证正常请求走不到这里，这是纵深防御。
-			removed = true
-			continue
-		}
-		kept = append(kept, tool.Value())
 	}
 	return kept, removed
 }
@@ -1067,7 +1065,7 @@ func stripResponsesImageGenerationCapabilities(body []byte) []byte {
 }
 
 // stripResponsesImageGenerationCapabilitiesWith 同 stripResponsesImageGenerationCapabilities；
-// 顶层字段经 fields 读取（nil 时逐路径查找）。改写内容与顺序不变。
+// 顶层字段经 fields 读取（nil 时使用本次调用的快照）。改写内容与顺序不变。
 func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body []byte) []byte {
 	// 以下四步各自改写的必要条件：1/2 要有解码后为 image_generation 或 image_gen 的
 	// 字符串，3 要有与之大小写不敏感相等的 tool_choice，4 要有桥接标记（其子串
@@ -1077,20 +1075,58 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 		return body
 	}
 
+	// 长历史不参与顶层字段的改写。首次实际修改时才把 input 值换成 0，
+	// 在小包上按原顺序改写并复用字段快照，最后一次写回历史。
+	// 非法 JSON 仍逐步读取改写后的 body，不能依赖原字段的位置。
+	if fields == nil {
+		fields = new(jsonbody.Fields)
+	}
+	var history gjson.Result
+	if fields.ValidObject(body) {
+		if input := fields.Get(body, "input"); len(input.Raw) > len(body)/2 {
+			history = input
+		}
+	}
+	// 后续读取仍用原始 body，只修改 envelope。没有大 input 时沿用逐步改写。
+	var envelope []byte
+	editBody := func() *[]byte {
+		if !history.Exists() {
+			return &body
+		}
+		if envelope == nil {
+			envelope = make([]byte, 0, len(body)-len(history.Raw)+1)
+			envelope = append(envelope, body[:history.Index]...)
+			envelope = append(envelope, '0')
+			envelope = append(envelope, body[history.Index+len(history.Raw):]...)
+		}
+		return &envelope
+	}
+
 	// 1. 顶层 tools[]
-	if tools := fields.Get(body, "tools"); tools.Exists() && tools.IsArray() {
+	if tools := fields.Get(body, "tools"); tools.IsArray() {
 		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
+			dst := editBody()
 			if len(kept) == 0 {
-				body, _ = jsonbody.DeleteWith(fields, body, "tools")
+				*dst, _ = jsonbody.DeleteWith(fields, *dst, "tools")
 			} else {
-				body, _ = jsonbody.SetWith(fields, body, "tools", kept)
+				*dst, _ = jsonbody.SetWith(fields, *dst, "tools", kept)
+				if *dst == nil { // 例如超出 float64 范围的工具参数无法重新编码。
+					return nil
+				}
 			}
 		}
 	}
 
 	// 2. Responses Lite: only inspect matching carriers. Ordinary conversation
 	// items stay opaque, including when a different carrier must be rewritten.
-	body = stripResponsesInputImageToolsWith(fields, body)
+	var items []gjson.Result
+	var replacements map[int][]byte
+	var inputSize int
+	if history.IsArray() {
+		items, replacements, inputSize = imageInputToolReplacements(fields, body)
+	} else if !history.Exists() {
+		body = stripResponsesInputImageToolsWith(fields, body)
+	}
 
 	// 3. tool_choice：仅删显式指向图片工具的选择
 	if choice := fields.Get(body, "tool_choice"); choice.Exists() {
@@ -1104,7 +1140,8 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 			}
 		}
 		if strings.EqualFold(target, "image_generation") || strings.EqualFold(target, "image_gen") {
-			body, _ = jsonbody.DeleteWith(fields, body, "tool_choice")
+			dst := editBody()
+			*dst, _ = jsonbody.DeleteWith(fields, *dst, "tool_choice")
 		}
 	}
 
@@ -1113,13 +1150,32 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 		cleaned := strings.ReplaceAll(instructions, "\n\n"+codexImageGenerationBridgeText, "")
 		cleaned = strings.ReplaceAll(cleaned, codexImageGenerationBridgeText, "")
 		cleaned = strings.TrimSpace(cleaned)
+		dst := editBody()
 		if cleaned == "" {
-			body, _ = jsonbody.DeleteWith(fields, body, "instructions")
+			*dst, _ = jsonbody.DeleteWith(fields, *dst, "instructions")
 		} else {
-			body, _ = jsonbody.SetWith(fields, body, "instructions", cleaned)
+			*dst, _ = jsonbody.SetWith(fields, *dst, "instructions", cleaned)
 		}
 	}
-	return body
+	if envelope == nil && len(replacements) == 0 {
+		return body
+	}
+	input := history
+	if envelope != nil {
+		body = envelope
+		input = fields.Get(body, "input")
+	}
+	if len(replacements) == 0 {
+		inputSize = len(history.Raw)
+	}
+	out := make([]byte, 0, len(body)-len(input.Raw)+inputSize)
+	out = append(out, body[:input.Index]...)
+	if len(replacements) == 0 {
+		out = append(out, history.Raw...)
+	} else {
+		out = appendStrippedImageInput(out, items, replacements)
+	}
+	return append(out, body[input.Index+len(input.Raw):]...)
 }
 
 func stripResponsesInputImageTools(body []byte) []byte {
@@ -1129,15 +1185,34 @@ func stripResponsesInputImageTools(body []byte) []byte {
 // stripResponsesInputImageToolsWith 同 stripResponsesInputImageTools；顶层 input 经
 // fields 读取（nil 时逐路径查找）。
 func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []byte {
+	items, replacements, size := imageInputToolReplacements(fields, body)
+	if len(replacements) == 0 {
+		return body
+	}
+	encoded := appendStrippedImageInput(make([]byte, 0, size), items, replacements)
+	updated, err := jsonbody.SetRawWith(fields, body, "input", encoded)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
+func imageInputToolReplacements(fields *jsonbody.Fields, body []byte) ([]gjson.Result, map[int][]byte, int) {
 	// The prefilter is a necessary condition for a carrier (escape-aware and
 	// case-sensitive like the type check below) and skips the input scan.
 	if !jsonBytesMayContainText(body, "additional_tools", false) {
-		return body
+		return nil, nil, 0
 	}
-	input := fields.Get(body, "input")
+	var input gjson.Result
+	if fields != nil {
+		input = fields.Get(body, "input")
+	} else {
+		input = jsonbody.GetView(body, "input")
+	}
 	if !input.IsArray() {
-		return body
+		return nil, nil, 0
 	}
+	size := len(input.Raw)
 	items := jsonitems.Of(input)
 	var replacements map[int][]byte
 	for index, item := range items {
@@ -1164,13 +1239,14 @@ func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []b
 			replacements = make(map[int][]byte)
 		}
 		replacements[index] = replacement
+		// 输出容量不再包含被删除的大载体；原有分隔符和空白只会减少。
+		size += len(replacement) - len(item.Raw)
 	}
-	if len(replacements) == 0 {
-		return body
-	}
-	var encoded bytes.Buffer
-	encoded.Grow(len(input.Raw))
-	encoded.WriteByte('[')
+	return items, replacements, size
+}
+
+func appendStrippedImageInput(out []byte, items []gjson.Result, replacements map[int][]byte) []byte {
+	out = append(out, '[')
 	written := false
 	for index, item := range items {
 		replacement, changed := replacements[index]
@@ -1178,21 +1254,16 @@ func stripResponsesInputImageToolsWith(fields *jsonbody.Fields, body []byte) []b
 			continue
 		}
 		if written {
-			encoded.WriteByte(',')
+			out = append(out, ',')
 		}
 		if changed {
-			encoded.Write(replacement)
+			out = append(out, replacement...)
 		} else {
-			encoded.WriteString(item.Raw)
+			out = append(out, item.Raw...)
 		}
 		written = true
 	}
-	encoded.WriteByte(']')
-	updated, err := jsonbody.SetRawWith(fields, body, "input", encoded.Bytes())
-	if err != nil {
-		return body
-	}
-	return updated
+	return append(out, ']')
 }
 
 func validateImagesModel(model string) error {
