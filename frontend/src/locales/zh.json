@@ -4618,7 +4618,7 @@
       "reconstruct": "单次重建上限",
       "reconstructDesc": "整数 8–512 MiB；限制一次续链允许重建的逻辑上下文大小。",
       "writePolicy": "写入策略",
-      "writePolicyDesc": "始终写入：每个含工具调用的响应都缓存。按需写入：仅当最近 1 小时内发过 previous_response_id 续链时才缓存。HTTP 请求按「Key + 客户端类型」判断，显式 store:false 且带会话标识的再细分到会话，多人共用一个 Key 时互不影响；其余按 Key 判断。全量上下文客户端（如官方 Codex CLI）为主的部署可大幅降低内存与 Redis 占用，代价是恢复续链后的首个请求会未命中一次。",
+      "writePolicyDesc": "始终写入：缓存所有含工具调用的响应。按需写入：仅缓存最近 1 小时内发过 previous_response_id 续链的来源。HTTP 请求按 Key 和客户端类型区分；显式 store:false 时还按会话头和非空 prompt_cache_key 细分。其余流量按 Key 判断。首次续链或窗口过期后可能未命中，需重发完整历史。",
       "writePolicyAlways": "始终写入",
       "writePolicyOnDemand": "按需写入",
       "l1Note": "默认 8 MiB 是 L1 单条准入限制。Redis 模式下，更大的上下文仍可在重建上限内续链，但不会提升到本地 L1。",

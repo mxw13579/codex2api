@@ -27,12 +27,16 @@ func responseCacheHTTPWriteScope(owner string, headers http.Header, fields *json
 	}
 	session := resolveDownstreamAffinityID(headers)
 	if session == "" {
-		session = ResolveExplicitSessionID(headers, body)
+		session = ResolveExplicitSessionID(headers, nil)
 	}
-	if session == "" {
-		return scope
+	if session != "" {
+		scope += "|session|" + deterministicPromptCacheKey(session, nil)
 	}
-	return scope + "|session|" + deterministicPromptCacheKey(session, nil)
+	// 聚合网关可能共用会话头；显式缓存键仍应独立决定写入资格。
+	if key := strings.TrimSpace(fields.Get(body, "prompt_cache_key").Str); key != "" {
+		scope += "|prompt|" + deterministicPromptCacheKey(key, nil)
+	}
+	return scope
 }
 
 // responseCacheClientKind 取 User-Agent 的产品名（第一个 "/" 或空白之前），忽略版本。

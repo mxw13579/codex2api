@@ -347,7 +347,7 @@ Responses 连续请求会按 `previous_response_id` 重建上下文。每个 Cod
 
 Redis 模式会把 response context 保存到共享后端。后端值在重建上限内但超过 L1 单条或总量准入预算时，仍可服务当前请求，但不会提升到本地 L1。Memory 缓存配合 SQLite 文件主库时默认把 response context 同时写入本地磁盘持久层（见下节），L1 淘汰、超过 L1 准入预算或进程重启后仍可从磁盘恢复；关闭持久层后只保留本进程 L1，已知超限/淘汰，或依赖的必需上下文缺失/过期时，可能导致 HTTP `409 previous_response_not_found`。Redis 值损坏或超过重建上限且无法走 relay 后备时也可能返回 409。共享后端暂时不可用时，依赖该上下文且无法走 relay 后备的请求可能返回 HTTP `503`。
 
-写入策略 `response_cache_write_policy` 为 `on_demand` 时，只有最近 1 小时内发过 `previous_response_id` 续链的来源才写快照。HTTP Responses 按「下游 Key + User-Agent 产品名」判断；显式 `store:false` 且带会话标识的请求再细分到会话。前置聚合网关让全部用户共用少数 Key 时，个别客户端续链不会让全量上下文客户端的历史也写入 L1 和 Redis。该范围只决定是否写入，查找与隔离仍按下游 Key。窗口过期或首次续链会未命中一次，返回 `409 previous_response_not_found`。原生 WebSocket 与搜索桥接快照的规则不变。
+写入策略 `response_cache_write_policy` 为 `on_demand` 时，只有最近 1 小时内发过 `previous_response_id` 续链的来源才写快照。HTTP Responses 按「下游 Key + User-Agent 产品名」判断；显式 `store:false` 时再按会话头和非空 `prompt_cache_key` 细分，两者同时存在时都参与判断。携带 `previous_response_id` 的请求即使未命中也会登记续链活动，方便重发完整历史。前置聚合网关让全部用户共用少数 Key 时，个别客户端续链不会让全量上下文客户端的历史也写入 L1 和 Redis。该范围只决定是否写入，查找与隔离仍按下游 Key。窗口过期或首次续链会未命中一次，返回 `409 previous_response_not_found`。原生 WebSocket 与搜索桥接快照的规则不变。
 
 #### Memory 模式的磁盘持久层
 

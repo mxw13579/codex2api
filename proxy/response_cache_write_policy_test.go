@@ -2,10 +2,15 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/codex2api/database"
+	"github.com/gin-gonic/gin"
 )
 
 func onDemandResponseCacheConfig() responseCacheConfig {
@@ -17,6 +22,57 @@ func onDemandResponseCacheConfig() responseCacheConfig {
 func writePolicyTestItems() []json.RawMessage {
 	return []json.RawMessage{
 		json.RawMessage(`{"type":"function_call","call_id":"call_1","name":"do","arguments":"{}"}`),
+	}
+}
+
+func TestOnDemandHTTPResponseCacheCommitPerPromptKey(t *testing.T) {
+	resetResponseCacheStateForTest(onDemandResponseCacheConfig())
+	t.Cleanup(resetResponseCacheForTest)
+	priorSettings, priorResin := CurrentRuntimeSettings(), GetResinConfig()
+	t.Cleanup(func() { ApplyRuntimeSettings(priorSettings); SetResinConfig(priorResin) })
+	settings := DefaultRuntimeSettings()
+	settings.CodexForceWebsocket = false
+	ApplyRuntimeSettings(settings)
+	ids := make(chan string, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = readUpstreamRequestBody(r)
+		w.Header().Set("Content-Type", "text/event-stream")
+		select {
+		case id := <-ids:
+			fmt.Fprint(w, wsContextTestSSE(id, codexHTTPCacheTool))
+		default:
+			t.Error("unexpected upstream retry")
+			http.Error(w, "unexpected retry", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	SetResinConfig(&ResinConfig{BaseURL: upstream.URL, PlatformName: "cache-demand-test"})
+	store := newContinuationCodexStore()
+	t.Cleanup(store.Stop)
+	h := NewHandler(store, nil, nil, nil)
+	for _, stream := range []bool{true, false} {
+		for _, key := range []string{"a", "b"} {
+			key = fmt.Sprintf("%s_%t", key, stream)
+			prior := ""
+			if key[0] == 'a' {
+				getResponseCache("key:1", "resp_unknown")
+				setResponseCache("key:1", "resp_parent", []json.RawMessage{json.RawMessage(`{"role":"user","content":"hello"}`)})
+				prior = `,"previous_response_id":"resp_parent"`
+			}
+			ids <- "resp_" + key
+			body := fmt.Sprintf(`{"model":"gpt-5.5","input":"hello","store":false,"prompt_cache_key":%q,"stream":%t%s}`, key, stream, prior)
+			recorder := invokeResponsesHandlerWithContext(t, func(c *gin.Context) {
+				c.Set(contextAPIKeyID, int64(1))
+				c.Request.Header.Set("Session-Id", "shared-gateway-session")
+			}, h.Responses, []byte(body))
+			if recorder.Code != 200 || !strings.Contains(recorder.Body.String(), "resp_"+key) {
+				t.Fatalf("%s: %d %s", key, recorder.Code, recorder.Body.String())
+			}
+			cached := lookupResponseCacheResult("key:1", "resp_"+key)
+			if (cached.Kind == responseCacheLookupHit) != (key[0] == 'a') {
+				t.Fatalf("%s: unexpected cache lookup %s", key, cached.Kind)
+			}
+		}
 	}
 }
 
