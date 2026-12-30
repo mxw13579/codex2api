@@ -19,6 +19,7 @@ import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
 import { accountGroupChanges } from "../lib/accountQuickConfig";
+import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
 
@@ -2031,6 +2032,7 @@ export default function Accounts() {
   const [detailAccountData, setDetailAccountData] = useState<AccountRow | null>(null);
   const detailNavigationTargetRef = useRef<"first" | "last" | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountRow | null>(null);
+  const schedulerEditorRequest = useRef(0);
   const [editSubmitting, setEditSubmitting] = useState(false);
   const [editTab, setEditTab] = useState<"scheduler" | "account">("scheduler");
   const [scoreMode, setScoreMode] = useState<"default" | "custom">("default");
@@ -2056,9 +2058,10 @@ export default function Accounts() {
     useState("");
   const [editSchedulerPriorityInput, setEditSchedulerPriorityInput] =
     useState("");
-  const [allowedAPIKeySelection, setAllowedAPIKeySelection] = useState<
-    number[]
-  >([]);
+  // null 表示没有动过白名单，保存时不提交该字段。
+  const [editAPIKeyDraft, setEditAPIKeyDraft] = useState<number[] | null>(null);
+  const originalAPIKeyIDs = editingAccount?.allowed_api_key_ids;
+  const allowedAPIKeySelection = editAPIKeyDraft ?? originalAPIKeyIDs ?? [];
   const [editProxyUrl, setEditProxyUrl] = useState("");
   const [editMultiProxy, setEditMultiProxy] = useState<MultiProxyDraft>();
   const [editCustomHeadersText, setEditCustomHeadersText] = useState("");
@@ -2267,7 +2270,11 @@ export default function Accounts() {
     () => allGroups.filter((group) => group.channel === "codex"),
     [allGroups],
   );
-  const [apiKeys, setAPIKeys] = useState<APIKeyRow[]>([]);
+  const [apiKeys, setAPIKeys] = useState<APIKeyRow[] | null>(null);
+  const editAPIKeyOptions = useMemo(
+    () => apiKeys === null ? [] : schedulerAPIKeyOptions(apiKeys, originalAPIKeyIDs),
+    [apiKeys, originalAPIKeyIDs],
+  );
   // 代理徽章的判定上下文。fail-closed(钉住的托管代理已不在启用池)只在代理池
   // 开启时成立,所以开关与全局代理都得跟着代理池一起进来。
   const [proxyPoolEnabled, setProxyPoolEnabled] = useState(false);
@@ -2865,6 +2872,7 @@ export default function Accounts() {
   useEffect(() => {
     if (providerView !== "codex") return;
     let cancelled = false;
+    setAPIKeys(null);
     void api.getAPIKeys({ view: 'lite' })
       .then((response) => { if (!cancelled) setAPIKeys(response.keys ?? []); })
       .catch(() => undefined);
@@ -6038,9 +6046,7 @@ export default function Accounts() {
     setEditSchedulerPriorityInput(
       formatSchedulerPriorityInput(account.scheduler_priority),
     );
-    setAllowedAPIKeySelection(
-      filterExistingAPIKeyIDs(account.allowed_api_key_ids ?? [], apiKeys),
-    );
+    setEditAPIKeyDraft(null);
     setEditProxyUrl(account.proxy_url ?? "");
     setEditMultiProxy(accountMultiProxyDraft(account));
     setEditCustomHeadersText(formatCustomHeadersText(account.custom_headers));
@@ -6083,13 +6089,20 @@ export default function Accounts() {
   };
 
   const openSchedulerEditor = (account: AccountRow) => {
+    if (editSubmitting) return;
+    const request = ++schedulerEditorRequest.current;
     void loadAccountDetail(account)
-      .then(populateSchedulerEditor)
-      .catch((error) => showToast(getErrorMessage(error), "error"));
+      .then((detail) => {
+        if (request === schedulerEditorRequest.current) populateSchedulerEditor(detail);
+      })
+      .catch((error) => {
+        if (request === schedulerEditorRequest.current) showToast(getErrorMessage(error), "error");
+      });
   };
 
   const closeSchedulerEditor = (force = false) => {
     if (editSubmitting && !force) return;
+    schedulerEditorRequest.current++;
     setEditingAccount(null);
     setEditTab("scheduler");
     setScoreMode("default");
@@ -6105,7 +6118,7 @@ export default function Accounts() {
     setEditIgnoreUsageLimitStatusMode("inherit");
     setEditDispatchCountLimitInput("");
     setEditSchedulerPriorityInput("");
-    setAllowedAPIKeySelection([]);
+    setEditAPIKeyDraft(null);
     setEditProxyUrl("");
     setEditMultiProxy(undefined);
     setEditCustomHeadersText("");
@@ -6234,7 +6247,7 @@ export default function Accounts() {
   ]);
 
   const handleSaveScheduler = async () => {
-    if (!editingAccount) return;
+    if (!editingAccount || editSubmitting) return;
     if (
       scoreInputInvalid ||
       concurrencyInputInvalid ||
@@ -6256,6 +6269,7 @@ export default function Accounts() {
       return;
     }
 
+    schedulerEditorRequest.current++;
     setEditSubmitting(true);
     try {
       const payload = {
@@ -6263,7 +6277,6 @@ export default function Accounts() {
         ...proxyFields,
         skip_warm_tier: skipWarmTier,
         keep_concurrency_on_degrade: keepConcurrencyOnDegrade,
-        allowed_api_key_ids: allowedAPIKeySelection,
         tags: editTags,
         ...accountGroupChanges(editingAccount.group_ids ?? [], editGroupIds),
         auto_pause_5h_threshold: percentThresholdInputToRatio(
@@ -6293,7 +6306,19 @@ export default function Accounts() {
             }
           : {}),
       };
-      await api.updateAccountScheduler(editingAccount.id, payload);
+      const saved = await saveAccountScheduler({
+        payload,
+        originalKeyIDs: originalAPIKeyIDs,
+        keyDraft: editAPIKeyDraft,
+        apiKeysReady: apiKeys !== null,
+        confirmClear: () => confirm({
+          title: t("accounts.allowedAPIKeysLabel"),
+          description: t("accounts.allowedAPIKeysClearConfirm"),
+          confirmText: t("common.save"),
+        }),
+        save: (changes) => api.updateAccountScheduler(editingAccount.id, changes),
+      });
+      if (!saved) return;
       showToast(t("accounts.schedulerSaveSuccess"));
       await Promise.all([reload(), reloadGroups()]);
       closeSchedulerEditor(true);
@@ -10422,10 +10447,11 @@ export default function Accounts() {
                           </p>
                           <div className="mt-3">
                             <APIKeyMultiSelect
-                              options={apiKeys}
+                              key={editingAccount.id}
+                              options={editAPIKeyOptions}
                               value={allowedAPIKeySelection}
-                              disabled={apiKeys.length === 0}
-                              onChange={setAllowedAPIKeySelection}
+                              disabled={editSubmitting || apiKeys === null || editAPIKeyOptions.length === 0}
+                              onChange={setEditAPIKeyDraft}
                               allLabel={t("accounts.allowedAPIKeysAll")}
                               selectedLabel={t(
                                 "accounts.allowedAPIKeysSelected",
@@ -10435,7 +10461,11 @@ export default function Accounts() {
                               )}
                               placeholder={t("accounts.allowedAPIKeysPlaceholder")}
                               emptyLabel={t("accounts.allowedAPIKeysNoOptions")}
-                              emptyHint={t("accounts.allowedAPIKeysNoOptionsHint")}
+                              emptyHint={t(apiKeys === null
+                                ? "accounts.allowedAPIKeysUnavailable"
+                                : editAPIKeyOptions.length === 0
+                                  ? "accounts.allowedAPIKeysNoOptionsHint"
+                                  : "accounts.allowedAPIKeysPlaceholder")}
                             />
                           </div>
                         </div>
@@ -12740,19 +12770,6 @@ function formatJSONText(text: string) {
   } catch {
     return text;
   }
-}
-
-function filterExistingAPIKeyIDs(
-  selected: number[],
-  apiKeys: APIKeyRow[],
-): number[] {
-  if (!selected.length || !apiKeys.length) {
-    return [];
-  }
-  const existing = new Set(apiKeys.map((item) => item.id));
-  return [...new Set(selected.filter((id) => existing.has(id)))].sort(
-    (a, b) => a - b,
-  );
 }
 
 type ModelProbeStatus =

@@ -75,6 +75,7 @@ import { useConfirmDialog } from "../hooks/useConfirmDialog";
 import { DEFAULT_PAGE_SIZE_OPTIONS, usePersistedPageSize } from "../hooks/usePersistedPageSize";
 import { useToast } from "../hooks/useToast";
 import { buildProxyBindingContext } from "../lib/accountProxyBinding";
+import { saveAccountScheduler, schedulerAPIKeyOptions } from "../lib/accountScheduler";
 import { getAccountStatusBadgeStatus } from "../lib/usageFormat";
 import { cn } from "@/lib/utils";
 import { getErrorMessage } from "../utils/error";
@@ -465,7 +466,7 @@ function parseHeadersText(text: string): { headers: Record<string, string>; erro
 export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNode }) {
   const { t } = useTranslation();
   const { showToast } = useToast();
-  const { confirm } = useConfirmDialog();
+  const { confirm, confirmDialog } = useConfirmDialog();
 
   const [accounts, setAccounts] = useState<AccountRow[]>([]);
   const [summary, setSummary] = useState<AccountListSummary | null>(null);
@@ -482,7 +483,8 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
 
   const [groups, setGroups] = useState<AccountGroup[]>([]);
   const [proxies, setProxies] = useState<ProxyRow[]>([]);
-  const [apiKeys, setApiKeys] = useState<APIKeyRow[]>([]);
+  // null 表示 Key 列表还没读到，此时不能编辑白名单。
+  const [apiKeys, setApiKeys] = useState<APIKeyRow[] | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   const [syncingAll, setSyncingAll] = useState(false);
@@ -530,7 +532,14 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
   const [editProtocolRules, setEditProtocolRules] = useState<OpenCodeProtocolRule[]>([]);
   const [editCustomHeadersText, setEditCustomHeadersText] = useState("");
   const [editGroupIDs, setEditGroupIDs] = useState<number[]>([]);
-  const [editAllowedKeyIDs, setEditAllowedKeyIDs] = useState<number[]>([]);
+  const [editOriginalKeyIDs, setEditOriginalKeyIDs] = useState<number[]>([]);
+  // null 表示没有动过白名单，保存时不提交该字段。
+  const [editKeyDraft, setEditKeyDraft] = useState<number[] | null>(null);
+  const editAllowedKeyIDs = editKeyDraft ?? editOriginalKeyIDs;
+  const editAPIKeyOptions = useMemo(
+    () => (apiKeys === null ? [] : schedulerAPIKeyOptions(apiKeys, editOriginalKeyIDs)),
+    [apiKeys, editOriginalKeyIDs],
+  );
 
   const [testingAccount, setTestingAccount] = useState<AccountRow | null>(null);
   const [detailAccount, setDetailAccount] = useState<AccountRow | null>(null);
@@ -561,11 +570,11 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
       const [gRes, pRes, kRes] = await Promise.all([
         api.listAccountGroups().catch(() => ({ groups: [] as AccountGroup[] })),
         api.listProxies().catch(() => ({ proxies: [] as ProxyRow[] })),
-        api.getAPIKeys().catch(() => ({ keys: [] as APIKeyRow[] })),
+        api.getAPIKeys().catch(() => null),
       ]);
       setGroups(gRes.groups || []);
       setProxies(pRes.proxies || []);
-      setApiKeys(kRes.keys || []);
+      if (kRes) setApiKeys(kRes.keys || []);
     } catch {
       // ignore aux errors
     }
@@ -720,6 +729,8 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
     setEditLoading(true);
     setEditAPIKey("");
     setShowEditAPIKey(false);
+    setEditOriginalKeyIDs([]);
+    setEditKeyDraft(null);
     try {
       const detail = await api.getAccount(account.id);
       const src = detail || account;
@@ -738,7 +749,8 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
           : "",
       );
       setEditGroupIDs(src.group_ids || []);
-      setEditAllowedKeyIDs(src.allowed_api_key_ids || []);
+      setEditOriginalKeyIDs(src.allowed_api_key_ids || []);
+      setEditKeyDraft(null);
     } catch (err) {
       showToast(getErrorMessage(err), "error");
       setEditingAccount(null);
@@ -757,24 +769,35 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
     setEditSaving(true);
     try {
       const cleanedRules = editProtocolRules.filter((r) => r.pattern.trim() !== "");
-      await api.updateOpenCodeAccount(editingAccount.id, {
-        name: editName.trim() || undefined,
-        email: editEmail.trim(),
-        api_key: editAPIKey.trim() || undefined,
-        mode: editMode,
-        base_url: editBaseURL.trim(),
-        anthropic_base_url: editAnthropicBaseURL.trim(),
-        proxy_url: editProxyURL.trim(),
-        models: editModels,
-        model_mapping: editModelMapping.trim(),
-        protocol_rules: cleanedRules,
-        clear_protocol_rules: cleanedRules.length === 0,
-        custom_headers: headers,
+      const saved = await saveAccountScheduler({
+        payload: { group_ids: editGroupIDs },
+        originalKeyIDs: editOriginalKeyIDs,
+        keyDraft: editKeyDraft,
+        apiKeysReady: apiKeys !== null,
+        confirmClear: () => confirm({
+          title: "限定 API Keys",
+          description: t("accounts.allowedAPIKeysClearConfirm"),
+          confirmText: t("common.save"),
+        }),
+        save: async (changes) => {
+          await api.updateOpenCodeAccount(editingAccount.id, {
+            name: editName.trim() || undefined,
+            email: editEmail.trim(),
+            api_key: editAPIKey.trim() || undefined,
+            mode: editMode,
+            base_url: editBaseURL.trim(),
+            anthropic_base_url: editAnthropicBaseURL.trim(),
+            proxy_url: editProxyURL.trim(),
+            models: editModels,
+            model_mapping: editModelMapping.trim(),
+            protocol_rules: cleanedRules,
+            clear_protocol_rules: cleanedRules.length === 0,
+            custom_headers: headers,
+          });
+          await api.updateAccountScheduler(editingAccount.id, changes);
+        },
       });
-      await api.updateAccountScheduler(editingAccount.id, {
-        group_ids: editGroupIDs,
-        allowed_api_key_ids: editAllowedKeyIDs,
-      });
+      if (!saved) return;
       showToast("已保存 OpenCode 账号配置", "success");
       setEditingAccount(null);
       void loadAccounts();
@@ -1771,21 +1794,23 @@ export default function OpenCodeAccounts({ headerSlot }: { headerSlot?: ReactNod
                   限定 API Keys
                 </FieldLabel>
                 <APIKeyMultiSelect
-                  options={apiKeys}
+                  options={editAPIKeyOptions}
                   value={editAllowedKeyIDs}
-                  disabled={false}
-                  onChange={setEditAllowedKeyIDs}
+                  disabled={editSaving || apiKeys === null}
+                  onChange={setEditKeyDraft}
                   allLabel="全部 API Key"
                   selectedLabel={`已选 ${editAllowedKeyIDs.length} 个 Key`}
                   placeholder="选择允许使用的 API Key"
                   emptyLabel="暂无 API Key"
-                  emptyHint="可先在 API Keys 页面创建"
+                  emptyHint={apiKeys === null ? t("accounts.allowedAPIKeysUnavailable") : "可先在 API Keys 页面创建"}
                 />
               </div>
             </section>
           </div>
         )}
       </Modal>
+
+      {confirmDialog}
 
       {testingAccount && (
         <TestConnectionModal
