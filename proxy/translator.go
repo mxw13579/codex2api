@@ -1331,6 +1331,31 @@ func isResponsesMessageInputItem(item map[string]any) bool {
 	}
 }
 
+// responsesInputItemRequiresID 判断上游是否要求该 input 项必须带 id。
+//
+// item_reference 只有 id 一项内容，规范允许省略 type；file_search_call 即使
+// store=false，缺 id 也会被上游以 missing_required_parameter 拒绝。
+// 其他类型不能加进来：规范里 reasoning、web_search_call、code_interpreter_call、
+// image_generation_call 等的 id 也标为必填，但 store=false 时带着服务端 id 回放，
+// 上游可能去查这个条目并报 "Item with id ... not found"。
+func responsesInputItemRequiresID(item map[string]any) bool {
+	switch strings.TrimSpace(firstNonEmptyAnyString(item["type"])) {
+	case "item_reference", "file_search_call":
+		return true
+	case "":
+		for key := range item {
+			if key != "id" && key != "type" {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeResponsesInputItemIDs 删除 input 项的服务端 id，避免 store=false 时
+// 上游按 id 查不到条目而报错；id 为必填的条目除外。
 func normalizeResponsesInputItemIDs(body map[string]any) bool {
 	if preserveCodexOfficialInputFields(body) {
 		return false
@@ -1346,7 +1371,7 @@ func normalizeResponsesInputItemIDs(body map[string]any) bool {
 		if !ok {
 			continue
 		}
-		if _, exists := itemMap["id"]; exists {
+		if _, exists := itemMap["id"]; exists && !responsesInputItemRequiresID(itemMap) {
 			delete(itemMap, "id")
 			modified = true
 		}
