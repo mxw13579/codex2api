@@ -46,6 +46,11 @@ func TestPreflightRelayDeliversMetadataImmediatelyThenRetries(t *testing.T) {
 		"created-then-shed":  func(emit func(string)) { emitAll(emit, prCreated("resp_failed"), prOverload()) },
 		"stream-break":       func(func(string)) {},
 		"created-then-break": func(emit func(string)) { emit(prCreated("resp_failed")) },
+		// 线上形态：created 扣住之后又来一帧元数据，不能把 created 一起带出去。
+		"metadata-after-created-shed": func(emit func(string)) {
+			emitAll(emit, prCreated("resp_failed"), prLateMetadata, prInProgress("resp_failed"), prLateMetadata, prOverload())
+		},
+		"metadata-after-created-break": func(emit func(string)) { emitAll(emit, prCreated("resp_failed"), prLateMetadata) },
 		"server-error-failed": func(emit func(string)) {
 			emit(prFrame(`{"type":"response.failed","response":{"id":"resp_failed","status":"failed","error":{"code":"server_error","message":"boom"}}}`))
 		},
@@ -108,9 +113,9 @@ func TestPreflightRelayDropsMetadataOfLaterAttempts(t *testing.T) {
 // 一旦有正文或结构帧写出，绝不重试；失败终态只写一次。
 func TestPreflightRelayNeverRetriesAfterOutput(t *testing.T) {
 	outputs := map[string][]string{
-		"delta":                  {prDelta("partial-text")},
-		"structure":              {prItemAdded("partial-text")},
-		"metadata-after-created": {prCreated("partial-text"), prMetadata(1)},
+		"delta":              {prDelta("partial-text")},
+		"structure":          {prItemAdded("partial-text")},
+		"structure-metadata": {prCreated("resp_first"), prItemAdded("partial-text"), prMetadata(1)},
 	}
 	failures := map[string]string{"overload": prOverload(), "break": ""}
 	forEachPRRoute(t, func(t *testing.T, route string) {
@@ -136,6 +141,84 @@ func TestPreflightRelayNeverRetriesAfterOutput(t *testing.T) {
 			}
 		}
 	})
+}
+
+// created 是第一帧时顺序不变：有的客户端要求首帧就是 response.created，
+// 不能为了多一次重试让正常请求先看到元数据。
+func TestPreflightRelayKeepsCreatedFirst(t *testing.T) {
+	forEachPRRoute(t, func(t *testing.T, route string) {
+		for _, coalesce := range []bool{false, true} {
+			t.Run("coalesce="+strconv.FormatBool(coalesce), func(t *testing.T) {
+				h := newPRHarness(t, route, prOptions{passthrough: true, coalesce: coalesce, maxRetries: 3}, func(_ int, account int64, emit func(string)) {
+					emitAll(emit, prCreated("resp_ok"), prRateLimits(account), prMetadata(account), prDelta("text-ok"), prCompleted("resp_ok"))
+				})
+				got := h.request(context.Background(), "", nil)
+				assertFrameOrder(t, got, "response.created", "codex.rate_limits", "codex.response.metadata", "text-ok", "response.completed")
+			})
+		}
+	})
+}
+
+// 正常请求：晚到的元数据只越过扣住的生命周期帧，每帧恰好一次，正文顺序不变。
+func TestPreflightRelayLateMetadataKeepsEveryFrame(t *testing.T) {
+	forEachPRRoute(t, func(t *testing.T, route string) {
+		for _, coalesce := range []bool{false, true} {
+			t.Run("coalesce="+strconv.FormatBool(coalesce), func(t *testing.T) {
+				h := newPRHarness(t, route, prOptions{passthrough: true, coalesce: coalesce, maxRetries: 3}, func(_ int, account int64, emit func(string)) {
+					emitAll(emit, prRateLimits(account), prCreated("resp_ok"), prLateMetadata, prInProgress("resp_ok"),
+						prItemAdded("item_ok"), prMetadata(account), prDelta("text-ok"), prCompleted("resp_ok"))
+				})
+				got := h.request(context.Background(), "", nil)
+				if calls := len(h.snapshot()); calls != 1 {
+					t.Fatalf("upstream calls = %d, want 1", calls)
+				}
+				assertFrameOrder(t, got, "codex.rate_limits", "late-metadata", "response.created", "response.in_progress",
+					"item_ok", "codex.response.metadata", "text-ok", "response.completed")
+			})
+		}
+	})
+}
+
+// 透传关闭：晚到的元数据仍按上游顺序随正文写出。
+func TestPreflightRelayDisabledKeepsUpstreamOrder(t *testing.T) {
+	forEachPRRoute(t, func(t *testing.T, route string) {
+		h := newPRHarness(t, route, prOptions{maxRetries: 3}, func(_ int, account int64, emit func(string)) {
+			emitAll(emit, prRateLimits(account), prCreated("resp_ok"), prLateMetadata, prInProgress("resp_ok"), prDelta("text-ok"), prCompleted("resp_ok"))
+		})
+		assertFrameOrder(t, h.request(context.Background(), "", nil),
+			"codex.rate_limits", "response.created", "late-metadata", "response.in_progress", "text-ok", "response.completed")
+	})
+}
+
+// 生命周期帧超过缓冲上限会提前写出：响应 ID 已给出去，不能再换一次尝试。
+func TestPreflightRelayOverflowedLifecycleStopsRetry(t *testing.T) {
+	big := strings.Repeat("x", 600<<10)
+	forEachPRRoute(t, func(t *testing.T, route string) {
+		for _, coalesce := range []bool{false, true} {
+			t.Run("coalesce="+strconv.FormatBool(coalesce), func(t *testing.T) {
+				h := newPRHarness(t, route, prOptions{passthrough: true, coalesce: coalesce, maxRetries: 3}, func(_ int, account int64, emit func(string)) {
+					emitAll(emit, prRateLimits(account), prCreated("resp_first"+big), prInProgress("resp_first"+big), prOverload())
+				})
+				got := h.request(context.Background(), "", nil)
+				if calls := len(h.snapshot()); calls != 1 || got.count(`"type":"response.created"`) != 1 {
+					t.Fatalf("calls=%d created=%d, want 1 and 1", calls, got.count(`"type":"response.created"`))
+				}
+			})
+		}
+	})
+}
+
+// assertFrameOrder 要求每个标记恰好出现一次，且按给定顺序到达。
+func assertFrameOrder(t *testing.T, got prResult, markers ...string) {
+	t.Helper()
+	last := -1
+	for _, marker := range markers {
+		at := strings.Index(got.text(), marker)
+		if got.count(marker) != 1 || at <= last {
+			t.Fatalf("%q count=%d at=%d after=%d:\n%s", marker, got.count(marker), at, last, got.text())
+		}
+		last = at
+	}
 }
 
 // 重试耗尽：客户端只看到一份元数据和一个失败终态，且降载码已改写成可重试码。

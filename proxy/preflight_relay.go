@@ -100,7 +100,9 @@ type preflightAttempt struct {
 	// bodyQueued 表示已有元数据以外的帧交给写入器。合并刷新和输出过滤会先扣住字节，
 	// 不能只凭“还没写出”就认为下游不会看到它。
 	bodyQueued bool
-	turnState  bool
+	// metadataQueued 表示本次尝试已有元数据先于生命周期帧交给写入器。
+	metadataQueued bool
+	turnState      bool
 }
 
 func (p *preflightRelay) newAttempt() *preflightAttempt {
@@ -110,6 +112,16 @@ func (p *preflightRelay) newAttempt() *preflightAttempt {
 // drops 报告这一帧是否为重试尝试里不再转发的元数据。
 func (a *preflightAttempt) drops(eventType string) bool {
 	return a.drop && isCodexPreflightSSEEvent(eventType)
+}
+
+// forwardsAlone 报告这一帧元数据是否单独立即写出；held 表示首包前缓冲里还扣着
+// response.created 等生命周期帧。上游常在 created 之后再推一帧元数据，若把 created
+// 一起带出去，随后的过载就不能再重试，所以让元数据越过它们。
+//
+// 只有元数据已经排在 created 前面时才越过：created 是第一帧时保持上游顺序，
+// 因为有的客户端要求首帧就是 response.created。
+func (a *preflightAttempt) forwardsAlone(eventType string, passthrough, held bool) bool {
+	return passthrough && isCodexPreflightSSEEvent(eventType) && (!held || a.metadataQueued)
 }
 
 // observe 记住尚未写出的元数据是否带有 turn-state。
@@ -127,17 +139,18 @@ func (a *preflightAttempt) markSent(account *auth.Account) {
 }
 
 // delivered 归类一次写入，返回下游是否应视为已收到正文。metadata 表示本次只交出了
-// 一帧透传的元数据；deferred 表示该帧仍可能留在首包前缓冲里；wrote 表示确有字节写出。
+// 一帧透传的元数据；held 表示该帧仍扣在首包前缓冲里；wrote 表示确有字节写出。
 // 元数据从未下发时返回值恒等于 wrote，与透传关闭时一致。
-func (a *preflightAttempt) delivered(account *auth.Account, frame []byte, metadata, deferred, wrote bool) bool {
+func (a *preflightAttempt) delivered(account *auth.Account, frame []byte, metadata, held, wrote bool) bool {
 	if metadata && !a.bodyQueued {
+		a.metadataQueued = true
 		a.observe(frame)
 		if wrote {
 			a.markSent(account)
 		}
 		return false
 	}
-	if !deferred || wrote {
+	if !held || wrote {
 		a.bodyQueued = true
 	}
 	return wrote || (a.relay.sent && a.bodyQueued)

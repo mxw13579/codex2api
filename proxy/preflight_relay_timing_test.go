@@ -30,7 +30,8 @@ func TestPreflightPassthroughForwardsEachFrameImmediately(t *testing.T) {
 			}
 			step(prRateLimits(account), "codex.rate_limits")
 			step(prMetadata(account), "codex.response.metadata")
-			emit(prCreated("resp_ok")) // 生命周期帧一直随下一帧写出
+			emit(prCreated("resp_ok")) // 生命周期帧随首个正文/结构帧写出
+			step(prLateMetadata, "late-metadata")
 			step(prItemAdded("item_ok"), "item_ok")
 			step(prDelta("first"), "first")
 			step(prMetadata(account), "codex.response.metadata")

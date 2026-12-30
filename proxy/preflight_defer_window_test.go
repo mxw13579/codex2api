@@ -241,6 +241,21 @@ func TestPreflightDeferWindowFlushesMetadataWhenWindowExpires(t *testing.T) {
 	}
 }
 
+// 窗口到期后 created 才到，再来一帧元数据：元数据单独写出，之后的降载仍可重试。
+func TestPreflightDeferWindowRetriesAfterLateMetadata(t *testing.T) {
+	stall := func(w http.ResponseWriter) {
+		_, _ = io.WriteString(w, pdwRateLimits)
+		w.(http.Flusher).Flush()
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_first\"}}\n\n"+prLateMetadata+pdwOverload)
+	}
+	rec, calls := runPreflightDeferCase(t, "50", stall)
+	body := rec.Body.String()
+	if calls != 2 || strings.Count(body, "late-metadata") != 1 || strings.Contains(body, "resp_first") || !strings.Contains(body, "recovered-ok") {
+		t.Fatalf("calls=%d body=%s", calls, body)
+	}
+}
+
 // 窗口到期时缓冲里已有生命周期帧：响应 ID 已给出去，不能再换一次尝试。
 func TestPreflightDeferWindowDoesNotRetryAfterFlushedLifecycle(t *testing.T) {
 	stall := func(w http.ResponseWriter) {

@@ -5584,12 +5584,16 @@ func (h *Handler) Responses(c *gin.Context) {
 						// 首包前静默换号分支。必须写出时改写降载码为客户端可重试码。
 						shouldDefer := shouldDeferPreContentSSEEvent(eventType, contentTokenSeen, gotTerminal, preflightPassthrough) ||
 							(!contentTokenSeen && !visibleBody && !gotTerminal && isRetryableUpstreamErrorFrame(eventType, data, continuousRetryPolicy))
-						metadata := preflightPassthrough && pendingFirstTokenEvents.Len() == 0 && isCodexPreflightSSEEvent(eventType)
-						wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, sanitizeCapacityShedEventForClient(eventType, data), shouldDefer)
+						metadata := preflightAttempt.forwardsAlone(eventType, preflightPassthrough, pendingFirstTokenEvents.Len() > 0)
+						pending := &pendingFirstTokenEvents
+						if metadata {
+							pending = nil // 越过扣住的生命周期帧，它们继续等正文
+						}
+						wrote, err := writeDeferredSSEData(streamWriter, pending, sanitizeCapacityShedEventForClient(eventType, data), shouldDefer)
 						if err != nil {
 							writeErr = err
 							clientGone = true
-						} else if preflightAttempt.delivered(account, data, metadata, shouldDefer, wrote) {
+						} else if preflightAttempt.delivered(account, data, metadata, pendingFirstTokenEvents.Len() > 0, wrote) {
 							wroteAnyBody = true
 						}
 					}
@@ -6474,6 +6478,8 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				if pendingLifecycle {
 					preflightAttempt.bodyQueued = true
+				} else {
+					preflightAttempt.metadataQueued = true
 				}
 				if streamWriter.deliveredBytes() > before {
 					if pendingLifecycle {
@@ -6725,8 +6731,12 @@ func (h *Handler) Responses(c *gin.Context) {
 						terminalDeliveryBytes = int64(streamWriter.buffer.Len()) + int64(pendingFirstTokenEvents.Len()) +
 							int64(len(sseDataPrefix)) + int64(len(clientData)) + int64(len(sseDataSuffix))
 					}
-					metadata := preflightPassthrough && pendingFirstTokenEvents.Len() == 0 && isCodexPreflightSSEEvent(eventType)
-					wrote, err := writeDeferredSSEData(streamWriter, &pendingFirstTokenEvents, clientData, shouldDefer)
+					metadata := preflightAttempt.forwardsAlone(eventType, preflightPassthrough, pendingFirstTokenEvents.Len() > 0)
+					pending := &pendingFirstTokenEvents
+					if metadata {
+						pending = nil // 越过扣住的生命周期帧，它们继续等正文
+					}
+					wrote, err := writeDeferredSSEData(streamWriter, pending, clientData, shouldDefer)
 					if err == nil && safeTerminal {
 						// Still in the !clientGone forward branch, not the usage drain.
 						// Flush also drains coalesced failure/success terminal bytes; the
@@ -6744,7 +6754,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					if err != nil {
 						writeErr = err
 						clientGone = true
-					} else if preflightAttempt.delivered(account, data, metadata, shouldDefer, wrote) {
+					} else if preflightAttempt.delivered(account, data, metadata, pendingFirstTokenEvents.Len() > 0, wrote) {
 						wroteAnyBody = true
 						if stagedTurnState {
 							noteCodexTurnStateProvenance(affinityKey, account)

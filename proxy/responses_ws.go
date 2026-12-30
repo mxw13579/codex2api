@@ -1704,8 +1704,8 @@ func (h *Handler) streamResponsesWSUpstream(
 					abortedForErrorClose = true
 					return false
 				}
-				metadata := preflightPassthrough && isCodexPreflightSSEEvent(eventType)
-				if len(pendingFirstTokenMessages) > 0 && !flushPendingFirstTokenMessages() {
+				metadata := preflightAttempt.forwardsAlone(eventType, preflightPassthrough, len(pendingFirstTokenMessages) > 0)
+				if !metadata && len(pendingFirstTokenMessages) > 0 && !flushPendingFirstTokenMessages() {
 					return false
 				}
 				release, filterErr := outputBuffer.Push(clientData)

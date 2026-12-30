@@ -48,6 +48,13 @@ func prCreated(id string) string {
 	return prFrame(`{"type":"response.created","response":{"id":"` + id + `","status":"in_progress"}}`)
 }
 
+func prInProgress(id string) string {
+	return prFrame(`{"type":"response.in_progress","response":{"id":"` + id + `","status":"in_progress"}}`)
+}
+
+// prLateMetadata 是 created 之后才到的元数据，与 prMetadata 区分以便计数。
+var prLateMetadata = prFrame(`{"type":"response.metadata","marker":"late-metadata"}`)
+
 func prItemAdded(id string) string {
 	return prFrame(`{"type":"response.output_item.added","output_index":0,"item":{"id":"` + id + `","type":"message","role":"assistant","status":"in_progress","content":[]}}`)
 }
