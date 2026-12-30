@@ -587,7 +587,9 @@ type WsResponse struct {
 	// connBroken 时才归还连接复用；其余情况(下游断开、ctx 取消、上游关闭、
 	// 握手失败后未读流等)上游可能仍在该连接上推送残留帧，归还复用会把上一个
 	// 请求的响应串给下一个用户(issue #308)，必须销毁。受 mu 保护。
-	streamCompleted       bool
+	streamCompleted bool
+	// responseCreated 标记已读到本请求的 response.created，只在读流协程里访问。
+	responseCreated       bool
 	mu                    sync.Mutex
 	interruptResponseID   string
 	interruptTerminalID   string
@@ -657,6 +659,15 @@ func (r *WsResponse) handleMessage(payload []byte, callback func(data []byte) bo
 	eventType := gjson.GetBytes(payload, "type").String()
 	terminal := false
 	switch eventType {
+	case "response.created":
+		r.responseCreated = true
+	case websocketTimingEvent:
+		// 上游在响应结束后 1~2 秒才补发上一轮的计时帧，下一轮可能已经占用连接。
+		// 本轮的计时帧不会早于 response.created；转发上一轮的会被当成本轮正文，
+		// 使随后的过载无法重试。
+		if !r.responseCreated {
+			return nil
+		}
 	case "response.completed", "response.incomplete", "response.done":
 		payload = normalizeCompletionEvent(payload)
 		eventType = gjson.GetBytes(payload, "type").String()
@@ -677,7 +688,8 @@ func (r *WsResponse) handleMessage(payload []byte, callback func(data []byte) bo
 		// 连接级寿命限制错误：针对连接而非单个请求，这条连接上的后续
 		// response.create 一律失败，而 Ping 探活仍会成功；归还池会持续毒害
 		// 后续请求（含续链亲和定向回来的），必须标记销毁 (issue #346)。
-		if isConnLimitErrorFrame(payload) {
+		// 响应尚未真正收尾的错误同样不能归还：迟到的帧会算到下一个请求头上。
+		if isConnLimitErrorFrame(payload) || r.owesResponseFailed(payload) {
 			r.markConnBroken()
 		}
 		// 把错误内容作为 SSE 数据写给下游，让客户端看到完整错误 JSON。
@@ -773,11 +785,38 @@ func (r *WsResponse) buildErrorEvent(payload []byte) ([]byte, bool) {
 // (websocket_connection_limit_reached)：该错误按连接而非按请求生效，
 // 复用此连接必然继续失败。
 func isConnLimitErrorFrame(payload []byte) bool {
-	code := gjson.GetBytes(payload, "error.code").String()
-	if code == "" {
-		code = gjson.GetBytes(payload, "code").String()
+	return errorFrameCode(payload) == "websocket_connection_limit_reached"
+}
+
+func errorFrameCode(payload []byte) string {
+	if code := gjson.GetBytes(payload, "error.code").String(); code != "" {
+		return code
 	}
-	return code == "websocket_connection_limit_reached"
+	return gjson.GetBytes(payload, "code").String()
+}
+
+// websocketTimingEvent 是上游在每个响应收尾时发送的计时帧，不含模型产出。
+const websocketTimingEvent = "responsesapi.websocket_timing"
+
+// owesResponseFailed 判断 error 帧之后上游是否还会补发 response.failed。
+//
+// 响应开始后的错误和服务端错误（过载等）都是先 error、再 response.failed。读流在
+// error 处就结束，若立刻归还连接，同会话的重试会抢在后一帧之前占用它，被上一次的
+// 失败误伤；它自己的响应随后又会串给再下一个请求。响应开始前就被拒绝的请求
+// （如加密内容校验失败）只有 error 一帧，连接仍然干净，保留以免丢失续链上下文。
+func (r *WsResponse) owesResponseFailed(payload []byte) bool {
+	if r.responseCreated {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(errorFrameCode(payload))) {
+	case "server_is_overloaded", "slow_down":
+		return true
+	}
+	status := gjson.GetBytes(payload, "status").Int()
+	if status == 0 {
+		status = gjson.GetBytes(payload, "status_code").Int()
+	}
+	return status >= http.StatusInternalServerError
 }
 
 // normalizeCompletionEvent 标准化完成事件类型
@@ -836,6 +875,7 @@ func (r *WsResponse) Close() error {
 
 	// 根据读流的结束方式决定连接去向：
 	//   - 读到终止边界(completed/failed/error 帧)且无异常：归还连接池继续复用。
+	//     error 帧之后还欠一帧 response.failed 的除外，见 owesResponseFailed。
 	//   - 其余任何情况一律销毁并移出连接池：
 	//     * 上游 WS 异常(close 1006/1009/1011、read error) → 坏连接复用会断流且 fd 滞留 CLOSE_WAIT；
 	//     * 下游写入失败 / ctx 取消 / 上游正常关闭 / 握手失败后未读流 → 流没消费到边界，

@@ -165,6 +165,8 @@ backup/               数据库备份与配置备份
 
 **后续方案（`proxy/preflight_relay.go`，不依赖上述窗口）：** 透传开启时元数据照常立即下发，但不再算作“已写正文”，正文前的过载/断流仍按原预算重试；元数据每个请求只下发一次，后续尝试的元数据丢弃，`X-Codex-Turn-State` 归属保留在首个账号。覆盖 HTTP、中转和 WS 客户端三个入口。`response.created` 等带响应 ID 的帧一旦写出就不再重试；因此 `created` 扣住期间又到的元数据会单独先写出，不把 `created` 带出去（1.0.64 缺这一步，线上 `/v1/responses` 的过载仍有约 94% 未重试）。`created` 是第一帧时保持上游顺序，这种情况仍不能重试；重试耗尽仍只能是 200 + 流内失败。
 
+**过载后的 WS 连接不再复用（`proxy/wsrelay/executor.go` 的 `owesResponseFailed`）：** 上游报过载时先发 `error`，随后才补 `response.failed`（线上 91% 的过载能对应到这一帧）。读流在 `error` 处结束，若归还连接，同账号的快速重试会收到上一次的迟到帧而被误判失败。因此响应开始后的错误、过载和 5xx 都销毁连接；响应开始前就被拒绝的请求（如加密内容 400）没有后续帧，连接照常复用。上一轮迟到的 `responsesapi.websocket_timing` 出现在本轮 `response.created` 之前时直接丢弃，不转发。与透传开关无关。
+
 ## 5. 已上线：ultrafast 仅 ProMax，fast/默认不变
 
 `1.0.16` 已实现并通过蓝绿部署完成，见最新发布补记与 `ULTRAFAST_PROMAX_ROUTING_PLAN.md`。
