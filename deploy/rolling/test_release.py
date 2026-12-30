@@ -81,6 +81,10 @@ def snapshot(source=None):
     )
 
 
+def meminfo(total_gib, available_gib):
+    return f"MemTotal:       {total_gib * 1024**2} kB\nMemFree: 1024 kB\nMemAvailable:   {available_gib * 1024**2} kB\n"
+
+
 def counters(status, sessions=0, queued=0):
     return {"status": status, "sessions": sessions, "queued": queued}
 
@@ -132,6 +136,9 @@ class IsolatedReleaseTest(unittest.TestCase):
         ))
         self.output = self.patch(release, "print", create=True)
         self.docker = self.patch(release, "run", side_effect=self.fake_docker)
+        self.meminfo = self.patch(release, "MEMINFO").read_text
+        self.meminfo.return_value = meminfo(20, 12)
+        self.usage = {slot: "6GiB / 20GiB" for slot in release.SLOTS}
         self.containers = {
             slot: {"Running": True, "Health": {"Status": "healthy"}, "StartedAt": "fixture-start"}
             for slot in release.SLOTS
@@ -190,6 +197,10 @@ class IsolatedReleaseTest(unittest.TestCase):
                     return json.dumps([{"State": self.containers[slot], "Image": self.running_images[slot],
                                         "Id": slot + "-fixture", "NetworkSettings": {"Networks": {
                                             PROJECT + "-ingress": {"IPAddress": self.ips[slot]}}}}])
+        elif arguments[:5] == ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}"]:
+            for slot, usage in self.usage.items():
+                if arguments[5:] == [PROJECT + "-" + slot]:
+                    return usage + "\n"
         elif arguments == ["docker", "container", "ls", "--all", "--quiet", "--filter",
                            f"name=^/{PROJECT}-edge$"]:
             self.events.append(("edge_lookup", PROJECT + "-edge"))
@@ -793,6 +804,51 @@ class GuardReleaseTests(IsolatedReleaseTest):
         self.assertFalse(any(k == "proxy" and v.startswith("set server") for k, v in self.events))
         self.assertEqual((self.root / "proxy/haproxy.cfg").read_text(), release.haproxy_config(state, "blue"))
 
+    def test_low_host_memory_blocks_stage_and_deploy_before_candidate_changes(self):
+        self.meminfo.return_value = meminfo(120, 24)
+        self.usage["blue"] = "60GiB / 120GiB"
+        before = self.disk_state()
+        for action in ("stage", "deploy"):
+            with self.subTest(action=action), self.assertRaises(release.ReleaseError) as raised:
+                self.cli(action, CANDIDATE_REFERENCE)
+            self.assertIn("MemAvailable=24.00 GiB, need 72.00 GiB", str(raised.exception))
+            self.assertIn("active blue working set 60.00 GiB + reserve 12.00 GiB", str(raised.exception))
+            self.assertEqual(self.app.state, before)
+            self.assertEqual(self.disk_state(), before)
+            self.assertEqual(self.compose_actions(), [])
+            self.assert_unswitched()
+
+    def test_promote_resamples_active_working_set_and_preserves_stage_on_refusal(self):
+        self.meminfo.return_value = meminfo(20, 8)
+        self.usage["blue"] = "6144MiB / 10GiB"  # Exactly enough, even with little MemFree.
+        self.cli("stage", CANDIDATE_REFERENCE)
+        staged = self.disk_state()
+        self.usage["blue"] = "6.25GiB / 10GiB"
+        with self.assertRaisesRegex(release.ReleaseError, r"need 8\.25 GiB"):
+            self.cli("promote")
+        self.assertEqual(self.disk_state(), staged)
+        self.assert_unswitched()
+        self.assertEqual(self.cli("discard"), 0)
+
+    def test_deploy_rechecks_available_memory_after_candidate_start(self):
+        self.meminfo.side_effect = [meminfo(20, 12), meminfo(20, 7)]
+        with self.assertRaisesRegex(release.ReleaseError, "Insufficient host memory"):
+            self.cli("deploy", CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [("up", "-d", "--no-deps", "green")])
+        self.assert_unswitched()
+
+    def test_missing_or_invalid_memory_data_fails_closed(self):
+        for usage in ("", "0B / 0B", "1unknown / 20GiB"):
+            with self.subTest(usage=usage), mock.patch.dict(self.usage, blue=usage):
+                with self.assertRaisesRegex(release.ReleaseError, "docker stats"):
+                    self.cli("stage", CANDIDATE_REFERENCE)
+        for data in (OSError(), "MemTotal: 123 kB\n", meminfo(10, 12)):
+            self.meminfo.side_effect = [data]
+            with self.subTest(data=data), self.assertRaisesRegex(release.ReleaseError, "MemAvailable"):
+                self.cli("stage", CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [])
+        self.assert_unswitched()
+
     def test_stage_then_promote_rechecks_the_same_candidate_and_never_forces_old_connections(self):
         self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
         self.assert_unswitched()
@@ -1219,6 +1275,16 @@ class DrainSignalTests(IsolatedReleaseTest):
 
 
 class RollbackRecoveryTests(IsolatedReleaseTest):
+    def test_memory_gate_does_not_block_recovery_drain_or_emergency_rollback(self):
+        self.usage.clear()  # No Docker memory measurements available.
+        self.app.state["pending"] = {"target": "green", "previous": "blue"}
+        self.app.persist()
+        self.app.recover(0)
+        self.assertTrue(self.app.drain(0))
+        self.assertTrue(self.app.rollback(0, 0))
+        self.assertEqual(self.disk_state()["active"], "blue")
+        self.meminfo.assert_not_called()
+
     def test_first_failed_deploy_keeps_original_source_as_rollback_target(self):
         self.app.state["slots"]["green"] = {"image": CANDIDATE_IMAGE, "reference": CANDIDATE_REFERENCE}
         self.running_images["green"] = CANDIDATE_IMAGE

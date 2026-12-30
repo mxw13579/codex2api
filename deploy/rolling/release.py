@@ -26,6 +26,8 @@ from contextlib import contextmanager
 SLOTS = ("blue", "green")
 BACKEND = "app"
 MAX_ADMIN_REPLY = 2 * 1024 * 1024
+MEMINFO = Path("/proc/meminfo")
+GIB = 1024 ** 3
 
 
 class ReleaseError(Exception):
@@ -498,6 +500,39 @@ class Release:
         if row["sessions"] or row["queued"] or not row["status"].startswith(("DRAIN", "MAINT")):
             raise ReleaseError(f"{slot} still has connections or accepts traffic; run drain first.")
 
+    def require_memory(self):
+        active = self.state["active"]
+        name = self.state["project"] + "-" + active
+        # On Linux the Docker CLI discounts inactive file cache. Use usage, not the limit.
+        try:
+            usage = run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name], timeout=10)
+        except ReleaseError:
+            raise ReleaseError(f"Memory preflight: cannot read docker stats for active {active}.") from None
+        units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+) / .+", usage.strip())
+        if not match or match[2] not in units or float(match[1]) <= 0:
+            raise ReleaseError(f"Memory preflight: missing or invalid docker stats working set for active {active}.")
+        working_set = float(match[1]) * 1024 ** units.index(match[2])
+
+        try:
+            info = MEMINFO.read_text(encoding="ascii")
+            fields = dict(re.findall(r"^(MemTotal|MemAvailable):[ \t]+([0-9]+) kB$", info, re.M))
+            total = int(fields["MemTotal"]) * 1024
+            available = int(fields["MemAvailable"]) * 1024
+            if not total or available > total:
+                raise ValueError
+        except (OSError, KeyError, ValueError):
+            raise ReleaseError("Memory preflight: cannot read valid MemTotal and MemAvailable from /proc/meminfo.") from None
+
+        # Budget a full traffic-bearing slot without assuming the old one shrinks during drain.
+        reserve = total / 10
+        required = working_set + reserve
+        if available < required:
+            raise ReleaseError(
+                f"Insufficient host memory: MemAvailable={available / GIB:.2f} GiB, need {required / GIB:.2f} GiB "
+                f"(active {active} working set {working_set / GIB:.2f} GiB + reserve {reserve / GIB:.2f} GiB). "
+                "Free memory or add capacity before retrying.")
+
     def start_candidate(self, image, pull, timeout):
         self.require_idle_transaction()
         if not self.state["bootstrapped"]:
@@ -505,7 +540,9 @@ class Release:
         target = self.inactive()
         self.safe_to_replace(target)
         self.guard_key()
-        self.state["slots"][target] = self.resolve_image(image, pull)
+        pinned = self.resolve_image(image, pull)
+        self.require_memory()
+        self.state["slots"][target] = pinned
         self.state["slots"][target]["local_guard"] = True
         self.state.pop("staged", None)
         self.persist()
@@ -563,6 +600,9 @@ class Release:
             if not rollback and staged is not None and staged != verified:
                 raise ReleaseError("Candidate or AC rules changed since stage. Repeat stage and verification.")
             print(f"{target} passed local Guard checks (38 groups, 55 fingerprints, AC mode and rules verified, external review off).")
+        # Recheck after warm-up on deploy/promote, never block rollback or journal recovery.
+        if not rollback and not self.state.get("pending"):
+            self.require_memory()
         self.state["pending"] = {"target": target, "previous": previous}
         if rollback:
             self.state["pending"]["rollback"] = True
