@@ -75,7 +75,8 @@ func pendingAccountDB(t *testing.T, driver string) *DB {
 	schema := fmt.Sprintf("pending_test_%d", time.Now().UnixNano())
 	query := parsed.Query()
 	query.Set("options", "-c search_path="+schema+",public")
-	parsed.RawQuery = query.Encode()
+	// pgx 5.11 起按 libpq 规则解析，查询参数里的 + 不再当作空格。
+	parsed.RawQuery = strings.ReplaceAll(query.Encode(), "+", "%20")
 	db, err := New(driver, parsed.String(), schema)
 	if err != nil {
 		t.Fatal(err)

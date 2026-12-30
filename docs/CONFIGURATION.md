@@ -161,7 +161,7 @@ Antigravity 渠道的首绑 / Fresh 选号默认启用加权避险：候选账�
 | `DATABASE_HOST` | 是 | - | PostgreSQL 主机地址 |
 | `DATABASE_PORT` | 否 | 5432 | PostgreSQL 端口 |
 | `DATABASE_USER` | 是 | - | PostgreSQL 用户名 |
-| `DATABASE_PASSWORD` | 是 | - | PostgreSQL 密码 |
+| `DATABASE_PASSWORD` | 是 | - | PostgreSQL 密码；含反斜杠时每个 `\` 要写成 `\\`，不支持空格 |
 | `DATABASE_NAME` | 是 | - | PostgreSQL 数据库名 |
 | `DATABASE_SCHEMA` | 否 | - | PostgreSQL schema；适合 Supabase 等多项目共享 database 的场景。配置后启动时自动 `CREATE SCHEMA IF NOT EXISTS` 并将所有连接的 `search_path` 指向该 schema。仅允许字母/数字/下划线，长度 ≤63；留空保持默认（通常是 `public`）。|
 | `DATABASE_SSLMODE` | 否 | disable | SSL 模式: disable/require/verify-full |

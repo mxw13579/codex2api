@@ -237,7 +237,7 @@ https://<your-service>.onrender.com/health
 
 - Go 1.26.12+
 - Node.js 22.12+
-- PostgreSQL 14+ (可选，可用 SQLite)
+- PostgreSQL 15+ (可选，可用 SQLite)
 - Redis 7+ (可选，可用内存缓存)
 
 ### 后端开发

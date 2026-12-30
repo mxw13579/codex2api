@@ -27,7 +27,8 @@ func intelligenceDB(t *testing.T) *DB {
 		}
 		q := parsed.Query()
 		q.Set("options", "-c search_path="+schema+",public")
-		parsed.RawQuery = q.Encode()
+		// pgx 5.11 起按 libpq 规则解析，查询参数里的 + 不再当作空格。
+		parsed.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
 		db, e = New("postgres", parsed.String(), schema)
 		if e == nil {
 			t.Cleanup(func() {

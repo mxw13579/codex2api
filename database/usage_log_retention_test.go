@@ -278,7 +278,8 @@ func newIsolatedPostgresTestDB(t *testing.T, prefix string) *DB {
 	if strings.Contains(base, "?") {
 		sep = "&"
 	}
-	dsn := base + sep + "options=" + url.QueryEscape("-c search_path="+schema+",public")
+	// pgx 5.11 起按 libpq 规则解析，查询参数里的 + 不再当作空格。
+	dsn := base + sep + "options=" + strings.ReplaceAll(url.QueryEscape("-c search_path="+schema+",public"), "+", "%20")
 	db, err := New("postgres", dsn, schema)
 	if err != nil {
 		t.Fatal(err)
