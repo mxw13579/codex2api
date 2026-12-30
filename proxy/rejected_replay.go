@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,13 @@ import (
 // A bare message is not proof of a policy decision. In particular, never
 // promote a generic proxy block page to a safety incident.
 func classifyRejectedReplay(status int, body []byte) string {
+	if upstreamCyberPolicyCode(body) != "" {
+		return "policy"
+	}
+	return classifyNonCyberReplay(status, body)
+}
+
+func classifyNonCyberReplay(status int, body []byte) string {
 	e := jsonbody.View(body)
 	if nested := e.Get("error"); nested.IsObject() {
 		e = nested
@@ -43,6 +51,7 @@ func preContentRequestRejection(eventType string, payload []byte) bool {
 }
 
 const rejectedReplayLimit = 16384
+const rejectedReplayNoSessionPrefix = "apikey-nosess:"
 
 type RejectedReplayStats struct {
 	Mode              string `json:"mode"`
@@ -139,13 +148,22 @@ func (h *Handler) checkRejectedReplay(c *gin.Context, endpoint, model string, ws
 			identity, ok = verifiedPromptUserCooldownIdentity(c, policy)
 		}
 	} else {
-		// Never fall back to a shared gateway key alone or to client IP.
 		identity, ok = promptConversationLockFallbackIdentity(c)
 	}
-	if !ok {
+	if ok {
+		q.scope = identity.LockKey
+	} else if !cfg.Enabled {
+		// This bucket scopes exact replays only, never a user or session lock.
+		switch endpoint {
+		case "/v1/chat/completions", "/v1/responses", "/v1/responses/compact":
+			if id := requestAPIKeyID(c); id > 0 {
+				q.scope = rejectedReplayNoSessionPrefix + strconv.FormatInt(id, 10)
+			}
+		}
+	}
+	if q.scope == "" {
 		return false
 	}
-	q.scope = identity.LockKey
 	r.mu.Lock()
 	now := r.now()
 	if r.count > 0 && !now.Before(r.nextSweep) {
@@ -212,6 +230,36 @@ func (r *rejectedReplayCache) fingerprint(c *gin.Context, q *rejectedReplayReque
 	return [sha256.Size]byte(mac.Sum(nil))
 }
 
+func rejectedReplayHasHistory(endpoint string, body []byte) bool {
+	root := jsonbody.View(body)
+	responses := endpoint != "/v1/chat/completions"
+	field := "messages"
+	if responses {
+		if strings.TrimSpace(root.Get("previous_response_id").Str) != "" {
+			return true
+		}
+		field = "input"
+	}
+	items := root.Get(field)
+	if !items.IsArray() {
+		return false
+	}
+	found := false
+	items.ForEach(func(_, item gjson.Result) bool {
+		if !item.IsObject() {
+			return true
+		}
+		role := item.Get("role").Str
+		found = role == "assistant" || role == "tool"
+		if responses && !found {
+			typ := item.Get("type").Str
+			found = typ == "function_call" || typ == "function_call_output"
+		}
+		return !found
+	})
+	return found
+}
+
 func (r *rejectedReplayCache) record(c *gin.Context, kind string) {
 	state := promptRequestSecurityState(c)
 	q := state.replay
@@ -219,6 +267,11 @@ func (r *rejectedReplayCache) record(c *gin.Context, kind string) {
 		return
 	}
 	state.replay = nil // at most one observation per logical request, not per frame
+	// Check history only on refusal: a lookup can only match a full request
+	// that already passed this test, even when the key is shared.
+	if strings.HasPrefix(q.scope, rejectedReplayNoSessionPrefix) && !rejectedReplayHasHistory(q.endpoint, state.sessionBody) {
+		q.scope = ""
+	}
 	if q.scope != "" && q.key == [sha256.Size]byte{} {
 		q.key = r.fingerprint(c, q)
 	}

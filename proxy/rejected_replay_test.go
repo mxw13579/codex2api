@@ -25,7 +25,7 @@ const replayBody = `{"model":"gpt-5.5","input":"synthetic test"}`
 
 func TestRejectedReplayRetryBoundaries(t *testing.T) {
 	policy := database.ContinuousRetryPolicy{Enabled: true, CatchAll: true}
-	for _, raw := range []string{replayBlocked, replayPolicy, `{"error":{"type":"content_policy_violation"}}`} {
+	for _, raw := range []string{replayBlocked, replayPolicy, `{"error":{"type":"content_policy_violation"}}`, `{"error":{"code":"cyber_policy"}}`, `{"error":{"codex_error_info":"cyber_policy"}}`} {
 		body := []byte(raw)
 		var g, r int
 		err := continuousRetryTestHTTPError{status: 400, body: body}
@@ -61,7 +61,11 @@ func TestRejectedReplayRetryBoundaries(t *testing.T) {
 }
 
 func replayContext(body, session string, key int64) *gin.Context {
-	c, _ := promptLockUnsigned("/v1/responses", session, "", key, []byte(body))
+	return replayContextAt("/v1/responses", body, session, key)
+}
+
+func replayContextAt(endpoint, body, session string, key int64) *gin.Context {
+	c, _ := promptLockUnsigned(endpoint, session, "", key, []byte(body))
 	capturePromptConversationSessionBody(c, []byte(body), false)
 	return c
 }
@@ -101,10 +105,13 @@ func TestRejectedReplayIsolationAndExpiry(t *testing.T) {
 	if check(turn) {
 		t.Fatal("changed turn state was blocked")
 	}
+	if check(replayContext(body, "", 1)) {
+		t.Fatal("session refusal leaked to sessionless history")
+	}
 	for range 2 {
-		c := replayContext(body, "", 1)
+		c := replayContext(replayBody, "", 1)
 		if check(c) {
-			t.Fatal("key-only request blocked")
+			t.Fatal("sessionless single turn blocked")
 		}
 		h.rejectedReplays.record(c, "policy")
 	}
@@ -119,6 +126,87 @@ func TestRejectedReplayIsolationAndExpiry(t *testing.T) {
 	}
 	if stats := h.RejectedReplayStats(); stats.UnscopedRefusals != 2 || stats.LocalBlocks != 1 {
 		t.Fatalf("stats %+v", stats)
+	}
+}
+
+func TestRejectedReplaySessionlessChatCYB(t *testing.T) {
+	h := newReplayBlockHandler(t)
+	now := time.Unix(100, 0)
+	h.rejectedReplays.now = func() time.Time { return now }
+	const endpoint = "/v1/chat/completions"
+	const body = `{"model":"gpt-5.5","request_id":"r1","messages":[
+		{"role":"user","content":"prior"},
+		{"role":"assistant","tool_calls":[{"id":"k","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"k","content":"result"},
+		{"role":"user","content":"继续"}]}`
+	check := func(c *gin.Context) bool { return h.checkRejectedReplay(c, endpoint, "gpt-5.5", false) }
+	first := replayContextAt(endpoint, body, "", 1)
+	if check(first) {
+		t.Fatal("blocked first chat request")
+	}
+	h.logUpstreamCyberPolicy(first, endpoint, "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`), upstreamCyberPolicyAttempt{StatusCode: 400})
+	for _, field := range []string{"prior", "lookup", "result"} {
+		if check(replayContextAt(endpoint, strings.Replace(body, field, "changed", 1), "", 1)) {
+			t.Errorf("ignored chat history change to %s", field)
+		}
+	}
+	if check(replayContextAt(endpoint, body, "", 2)) || check(replayContextAt(endpoint, body, "session-local-user-one", 1)) {
+		t.Fatal("sessionless refusal leaked to another key or session")
+	}
+	now = now.Add(10*time.Minute - time.Second)
+	retry := strings.Replace(body, `"request_id":"r1"`, `"request_id":"r2","event_id":"e","stream_id":"s","trace_id":"t","timestamp":123`, 1)
+	if !check(replayContextAt(endpoint, retry, "", 1)) {
+		t.Fatal("CYB replay with fresh tracking fields was not blocked")
+	}
+	now = now.Add(time.Second)
+	if check(replayContextAt(endpoint, body, "", 1)) {
+		t.Fatal("chat replay hit extended the 10-minute TTL")
+	}
+}
+
+func TestRejectedReplayHistoryAndScope(t *testing.T) {
+	h := newReplayBlockHandler(t)
+	h.store = auth.NewStore(nil, nil, &database.SystemSettings{MaxConcurrency: 1})
+	t.Cleanup(h.store.Stop)
+	h.store.ReplacePromptFilterNewAPIBindings([]*database.PromptFilterNewAPIBinding{{
+		APIKeyID: 101, PlatformCode: "gateway-a", Secret: "fixture-secret", Enabled: true,
+	}})
+	const responses = "/v1/responses"
+	const output = `{"input":[{"type":"function_call_output","call_id":"k","output":"result"},{"role":"user","content":"继续"}]}`
+	long := strings.Repeat("synthetic", 1024)
+	single := fmt.Sprintf(`{"tools":[{"type":"function","function":{"name":"lookup","description":%q}}],"messages":[{"role":"system","content":%q},{"role":"user","content":"继续"}]}`, long, long)
+	for _, tc := range []struct {
+		name, endpoint, body, session string
+		key                           int64
+		block                         bool
+	}{
+		{"tool output", responses, output, "", 1, true},
+		{"compact tool call", "/v1/responses/compact", `{"input":[{"type":"function_call","call_id":"k","name":"lookup","arguments":"{}"}]}`, "", 1, true},
+		{"previous response", responses, `{"previous_response_id":"resp_prior","input":"继续"}`, "", 1, true},
+		{"blank previous response", responses, `{"previous_response_id":" ","input":"继续"}`, "", 1, false},
+		{"long single turn", "/v1/chat/completions", single, "", 1, false},
+		{"missing key", responses, output, "", 0, false},
+		{"unbound session", responses, replayBody, "session-local-user-one", 1, true},
+		{"invalid signature", responses, output, "", 101, false},
+		{"invalid signature with session", responses, output, "session-local-user-one", 101, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := func() *gin.Context {
+				c := replayContextAt(tc.endpoint, tc.body, tc.session, tc.key)
+				if tc.key == 101 {
+					c.Request.Header.Set("X-NewAPI-Signature", "invalid")
+				}
+				return c
+			}
+			first := request()
+			if h.checkRejectedReplay(first, tc.endpoint, "gpt-5.5", false) {
+				t.Fatal("blocked first request")
+			}
+			h.rejectedReplays.record(first, "policy")
+			if got := h.checkRejectedReplay(request(), tc.endpoint, "gpt-5.5", false); got != tc.block {
+				t.Fatalf("replay blocked=%v, want %v", got, tc.block)
+			}
+		})
 	}
 }
 

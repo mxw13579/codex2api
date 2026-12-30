@@ -479,14 +479,16 @@ func applyVerifiedNewAPIAuditMeta(policyContext verifiedNewAPIPolicyContext, inp
 func (h *Handler) logUpstreamCyberPolicy(c *gin.Context, endpoint string, model string, body []byte, attempts ...upstreamCyberPolicyAttempt) (string, bool) {
 	errorCode := upstreamCyberPolicyCode(body)
 	if errorCode == "" {
-		// The same terminal hook sees HTTP errors and unwrapped SSE/WS failures.
-		// Exact replay suppression is not a CYB incident or a user strike.
+		// Exact replay suppression alone is not a CYB incident or a user strike.
 		if h.rejectedReplays != nil && len(attempts) > 0 {
-			if kind := classifyRejectedReplay(attempts[0].StatusCode, body); kind != "" {
+			if kind := classifyNonCyberReplay(attempts[0].StatusCode, body); kind != "" {
 				h.rejectedReplays.record(c, kind)
 			}
 		}
 		return "", false
+	}
+	if h.rejectedReplays != nil {
+		h.rejectedReplays.record(c, "policy")
 	}
 	attempt := upstreamCyberPolicyAttempt{}
 	if len(attempts) > 0 {
@@ -505,9 +507,8 @@ func (h *Handler) logUpstreamCyberPolicy(c *gin.Context, endpoint string, model 
 		metadata.ConversationLocked = h.lockPromptConversationAfterUpstreamCYB(c, endpoint, model, incidentID, metadata)
 		c.Set(newAPIUpstreamCyberDecisionContextKey, metadata)
 	} else {
-		// Without a verified NewAPI identity, do not apply a Key-wide strike or
-		// cooldown, and nothing keyed by prompt content or client IP: only the
-		// conversation the client identifies itself is counted and locked.
+		// Exact replay suppression is separate from enforcement. Only a
+		// client-supplied session can receive an unsigned conversation lock.
 		h.lockPromptConversationAfterUnsignedUpstreamCYB(c, endpoint, model, incidentID)
 	}
 	return incidentID, accepted

@@ -147,8 +147,7 @@ func upstreamRequestRejected(status int, payload []byte) bool {
 	if len(payload) == 0 {
 		return false
 	}
-	body := responseFailedErrorBody(payload)
-	return upstreamCyberPolicyCode(body) != "" || classifyRejectedReplay(status, body) != ""
+	return classifyRejectedReplay(status, responseFailedErrorBody(payload)) != ""
 }
 
 func streamRequestRejected(outcome streamOutcome, payload []byte) bool {

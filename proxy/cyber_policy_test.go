@@ -3,10 +3,12 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -15,6 +17,7 @@ import (
 	"github.com/codex2api/database"
 	"github.com/codex2api/security/promptfilter"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/tidwall/gjson"
 )
 
@@ -98,6 +101,79 @@ func TestExplicitCyberPolicyReturnsChineseBanWarningOnlyForCYB(t *testing.T) {
 	ordinary := responsesWSUpstreamAPIError(http.StatusBadRequest, messageOnly)
 	if ordinary.Message == upstreamCyberPolicyUserMessage {
 		t.Fatal("ordinary upstream error received the CYB ban warning")
+	}
+}
+
+func TestUpstreamCyberPolicyRejectedReplay(t *testing.T) {
+	const fields = `"model":"gpt-5.5","input":[{"role":"user","content":"Pick a color"},{"role":"assistant","content":"Blue"},{"role":"user","content":"Pick another"}]`
+	const refusal = `"error":{"code":"cyber_policy","message":"synthetic refusal"}`
+	for _, transport := range []string{"http", "sse", "websocket"} {
+		t.Run(transport, func(t *testing.T) {
+			var calls atomic.Int32
+			h, _ := newBadRequestEndpointFixture(t, database.BadRequestRetryPolicy{}, false, 1, func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if transport == "sse" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, `data: {"type":"error","error":{"codex_error_info":"cyber_policy"}}`+"\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{`+refusal+`}`)
+			})
+			h.db = newPromptLockTestDB(t, filepath.Join(t.TempDir(), "cyber-replay.db"))
+			settings := CurrentRuntimeSettings()
+			settings.CodexSafePreflightRetry = false
+			settings.ContinuousRetryPolicy.RejectedReplayMode = "block"
+			ApplyRuntimeSettings(settings)
+
+			request := func() (int, []byte) {
+				if transport == "http" {
+					body := []byte(`{` + strings.Replace(fields, `"input"`, `"messages"`, 1) + `}`)
+					c, w := promptLockUnsigned("/v1/chat/completions", "", "", 3, body)
+					h.ChatCompletions(c)
+					return w.Code, w.Body.Bytes()
+				}
+				body := []byte(`{` + fields + `,"stream":true}`)
+				c, w := promptLockUnsigned("/v1/responses", "", "", 3, body)
+				h.Responses(c)
+				return w.Code, w.Body.Bytes()
+			}
+			if transport == "websocket" {
+				WebsocketExecuteFunc = func(context.Context, *auth.Account, []byte, string, string, string, *DeviceProfileConfig, http.Header, string) (*http.Response, error) {
+					calls.Add(1)
+					wire := `data: {"type":"response.failed","response":{"status":"failed",` + refusal + "}}\n\n"
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(wire))}, nil
+				}
+				// A pre-content CYB failure can close the connection. Replay on a fresh upgrade.
+				request = func() (int, []byte) {
+					conn, stop := dialBadRequestEndpointWS(t, h, t.Context(), func(c *gin.Context) { c.Set(contextAPIKeyID, int64(3)) })
+					defer stop()
+					conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create",`+fields+`}`)); err != nil {
+						t.Fatal(err)
+					}
+					frame := readResponsesWSTerminalEvent(t, conn)
+					return int(gjson.GetBytes(frame, "status").Int()), frame
+				}
+			}
+
+			status, first := request()
+			stats := h.RejectedReplayStats()
+			if (transport != "websocket" && status != 400) || gjson.GetBytes(first, "error.message").Str != upstreamCyberPolicyUserMessage || calls.Load() != 1 || stats.PolicyRefusals != 1 || stats.LocalBlocks != 0 {
+				t.Fatalf("first refusal: status=%d calls=%d stats=%+v", status, calls.Load(), stats)
+			}
+			status, replay := request()
+			stats = h.RejectedReplayStats()
+			if status != 400 || gjson.GetBytes(replay, "error.code").Str != "repeated_request_rejected" || calls.Load() != 1 || stats.PolicyRefusals != 1 || stats.LocalBlocks != 1 {
+				t.Fatalf("replay: status=%d calls=%d stats=%+v", status, calls.Load(), stats)
+			}
+			waitPromptFilterAuditIdle(t, h.db)
+			incidents, total, err := h.db.ListPromptPolicyIncidentsPage(t.Context(), database.PromptPolicyIncidentQuery{Page: 1, PageSize: 2})
+			if err != nil || total != 1 || len(incidents) != 1 || incidents[0].UpstreamErrorCode != "cyber_policy" || incidents[0].Transport != transport {
+				t.Fatalf("expected one %s cyber_policy incident: total=%d err=%v", transport, total, err)
+			}
+		})
 	}
 }
 

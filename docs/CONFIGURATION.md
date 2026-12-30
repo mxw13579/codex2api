@@ -470,7 +470,7 @@ Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search
 
 `catch_all` 是默认关闭的超级模式。开启后不再依赖已知类别或错误码清单；除下述请求级拒绝、明确的上游 `cyber_policy` 和已识别的无效输入图片终态外，任何真实上游 HTTP、传输、流读取、`error`、`response.failed` 或未知失败都会进入持续重试，包括永久额度、余额、鉴权、无效请求和其他结构化安全策略错误。明确的上游 `cyber_policy` 始终终止当前请求，不换号、不重放。文本推理只接受上游 HTTP `200` 及协议正常终态；其他状态、失败终态及无终态 EOF 都会丢弃整次尝试并继续。管理界面的超级开关会在一次保存中同时设置 `enabled=true` 和 `catch_all=true`；关闭总开关会同步清除 `catch_all`，避免隐藏启用。
 
-**请求级拒绝与精确重放冷却**：结构化 `invalid_prompt`、`content_policy_violation`，以及 HTTP 400（含流内等效状态）且 code/type/message 为 `invalid_response` / `invalid_request_error` / `Request blocked.` 的错误，不再触发网关内部换号重试，`catch_all` 也不能覆盖。普通 400、单独的拒绝文案、上下文超长、加密历史修复、限流与网络错误沿用原策略。`Request blocked.` 不作为违规判定。
+**请求级拒绝与精确重放冷却**：结构化 `cyber_policy`、`invalid_prompt`、`content_policy_violation`，以及 HTTP 400（含流内等效状态）且 code/type/message 为 `invalid_response` / `invalid_request_error` / `Request blocked.` 的错误，不再触发网关内部换号重试，`catch_all` 也不能覆盖。普通 400、单独的拒绝文案、上下文超长、加密历史修复、限流与网络错误沿用原策略。`Request blocked.` 不作为违规判定。
 
 在管理后台「通用设置 → 流量与调度 → 流量保护 → 重复被拒请求处理」切换**跨请求**处理模式（`rejected_replay_mode`）。选择后自动保存，对当前实例后续请求及 WebSocket 新轮次生效，无需重启，也不依赖持续重试开关：
 
@@ -478,7 +478,9 @@ Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search
 - `block`：同一指纹遇明确策略拒绝后冷却 10 分钟；通用拒绝需在 60 秒内出现两次才冷却 3 分钟，期间复核成功会清除首次命中。命中冷却不续期，在借用上游账号前返回 HTTP 400 `repeated_request_rejected` 或等价 WebSocket 错误帧，不新增 CYB 处罚或上游用量。
 - `off`：关闭跨请求统计与冷却。
 
-适用于 Responses（HTTP / WebSocket）、Responses Compact 与 Chat Completions 的请求入口。已绑定 New API 使用验签后的平台和用户；未绑定时只使用下游 Key ID 与客户端会话标识的组合，身份不足不拦截。指纹含入口、映射模型、轮次状态及原始请求字段（忽略顶层 `request_id`、`event_id`、`stream_id`、`trace_id`、`timestamp`），保留指令、历史、工具、媒体；字段顺序或值的序列化变化可能不命中。只在实例内保存摘要及过期状态，最多 16,384 条；满时跳过新增。重启或蓝绿切换不继承，已并发发出的请求不撤回。
+适用于 Responses（HTTP / WebSocket）、Responses Compact 与 Chat Completions。已绑定 New API 使用验签后的平台和用户，验签失败不降级。未绑定时优先使用下游 Key ID 与客户端会话标识的组合。无有效会话标识时，只有具备下游 Key ID 且携带历史的请求才按 Key ID 和完整请求指纹抑制重放。历史指 `messages` / `input` 中的 `assistant` 或 `tool` 消息、Responses 的 `function_call` / `function_call_output` 或非空 `previous_response_id`。仅有系统提示词、工具定义或较长的单轮输入不算历史。共享同一 Key 的不同用户提交完全相同的历史请求时仍可能互相命中，建议透传稳定的会话标识；此机制不会按整个 Key 锁定或处罚。
+
+指纹含入口、映射模型、轮次状态及原始请求字段（忽略顶层 `request_id`、`event_id`、`stream_id`、`trace_id`、`timestamp`），保留指令、历史、工具、媒体；字段顺序或值的序列化变化可能不命中。只在实例内保存摘要及过期状态，最多 16,384 条；满时跳过新增。重启或蓝绿切换不继承，已并发发出的请求不撤回。
 
 无效输入图片终态只匹配结构化 `invalid_request_error` / `invalid_value` / `param=input`，且消息为 `The image data you provided does not represent a valid image.`（可带 `Please check your input and try again.`）。HTTP、流内错误和 Images 均停止重试，即使显式选择400、该错误码或超级模式也不例外。其他 `invalid_value`、通用400和瞬态错误沿用既有策略；网关不会删除或修复请求里的图片。
 
