@@ -2186,6 +2186,24 @@ func responsesContinuationRelayFilter(inner auth.AccountFilter) auth.AccountFilt
 	}
 }
 
+// The handler keeps the outbound body for retries, but only needs the original
+// input and lookup diagnostics after preparation. Strip can rewrite input itself
+// (Lite additional_tools); never cache the stripped history in that case.
+func (p *responsesBodyPreparation) takeHTTPBody(c *gin.Context) []byte {
+	body := applyImageGenerationStripPolicy(c, p.Body)
+	if !sameRequestBodySlice(body, p.Body) {
+		if input := jsonbody.GetView(body, "input").Raw; input == p.ExpandedInputRaw {
+			p.ExpandedInputRaw = input
+		} else {
+			p.ExpandedInputRaw = strings.Clone(p.ExpandedInputRaw)
+		}
+		requestBodyFieldsFromGin(c).Release()
+	}
+	p.Body = nil
+	p.CacheLookup.Items = nil
+	return body
+}
+
 func responseCachePreparationFailure(prepared responsesBodyPreparation) (status int, reason string, unavailable bool) {
 	if prepared.PreviousResponseID == "" {
 		return 0, "", false
@@ -4458,13 +4476,9 @@ func (h *Handler) Responses(c *gin.Context) {
 	}
 	finishSearchContextCommit := func() {}
 	defer func() { finishSearchContextCommit() }()
-	codexBody, expandedInputRaw := bodyPreparation.Body, bodyPreparation.ExpandedInputRaw
-	// 之后只用 codexBody。bodyPreparation 被下方闭包持有到请求结束，不清掉会让 codexBody
-	// 首次改写前的整份正文一直留在内存里。
-	bodyPreparation.Body = nil
+	codexBody := bodyPreparation.takeHTTPBody(c)
+	expandedInputRaw := bodyPreparation.ExpandedInputRaw
 	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
-	// strip 策略：剥离网关注入及客户端携带的图片工具能力声明，作为普通文本请求继续（issue #411）。
-	codexBody = applyImageGenerationStripPolicy(c, codexBody)
 	var openAIResponsesBody []byte
 	resetOpenAIResponsesBody := func() {
 		openAIResponsesBody = nil

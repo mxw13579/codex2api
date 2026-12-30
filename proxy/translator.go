@@ -2567,7 +2567,8 @@ func PrepareResponsesBody(rawBody []byte) ([]byte, string) {
 // 展开限定在 owner 的缓存命名空间内（owner 见 responseCacheOwner）。
 func PrepareResponsesBodyForOwner(rawBody []byte, owner string) ([]byte, string) {
 	prepared := prepareResponsesBodyForOwnerDetailed(rawBody, owner)
-	return prepared.Body, prepared.ExpandedInputRaw
+	// Public callers may mutate the returned body. Keep their input independent.
+	return prepared.Body, strings.Clone(prepared.ExpandedInputRaw)
 }
 
 type responsesBodyPreparation struct {
@@ -2623,9 +2624,10 @@ func prepareResponsesBodyForOwnerDetailedWithIntent(fields *jsonbody.Fields, raw
 // PrepareResponsesWebSocketBody keeps upstream response storage linkage for
 // native Responses WebSocket sessions.
 func PrepareResponsesWebSocketBody(rawBody []byte) ([]byte, string) {
-	return prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
+	body, input := prepareResponsesBodyWithOptions(rawBody, responsesBodyPrepareOptions{
 		preservePreviousResponseID: true,
 	})
+	return body, strings.Clone(input)
 }
 
 // The native turn only needs the outbound body. Preserve the public preparation
@@ -2870,9 +2872,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	if opts.skipExpandedInput {
 		return result, ""
 	}
-	// Reuse the serialized input, including any final compaction adjustment.
-	// Serializing the same input tree separately doubles work on long histories.
-	return result, gjson.GetBytes(result, "input").Raw
+	// Internal callers keep this body immutable for the whole turn. Borrow the
+	// serialized history; only the public APIs need a detached, mutable body.
+	return result, jsonbody.GetView(result, "input").Raw
 }
 
 // PrepareOpenAIResponsesBody keeps native OpenAI Responses requests compatible
@@ -2942,7 +2944,7 @@ func PrepareCompactResponsesBody(rawBody []byte) ([]byte, string) {
 // previous_response_id 展开限定在 owner 的缓存命名空间内。
 func PrepareCompactResponsesBodyForOwner(rawBody []byte, owner string) ([]byte, string) {
 	prepared := prepareCompactResponsesBodyForOwnerDetailed(rawBody, owner)
-	return prepared.Body, prepared.ExpandedInputRaw
+	return prepared.Body, strings.Clone(prepared.ExpandedInputRaw)
 }
 
 func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string) responsesBodyPreparation {
@@ -2954,6 +2956,11 @@ func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string) r
 	// (Unknown parameter: 'client_metadata')——body-signal 压缩提升会把普通
 	// 请求形状的 body 送进本函数,须在此剥除。
 	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "client_metadata")
+	// Rebase the borrowed history onto the final compact body, not the larger
+	// pre-cleanup buffer. Only top-level envelope members were removed.
+	if prepared.ExpandedInputRaw != "" {
+		prepared.ExpandedInputRaw = jsonbody.GetView(prepared.Body, "input").Raw
+	}
 	return prepared
 }
 

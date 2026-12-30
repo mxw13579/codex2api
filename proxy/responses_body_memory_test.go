@@ -5,9 +5,79 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unsafe"
 
+	"github.com/codex2api/database"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
+
+func TestHTTPBodyMemoryKeepsOnlyReplayInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, carrier string
+	}{
+		{"allow", "allow", ""},
+		{"strip envelope", "strip", ""},
+		{"strip carrier", "strip", `,{"type":"additional_tools","tools":[{"type":"image_generation"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"` + strings.Repeat("a", 65536) + `"}` + tc.carrier + `],"tools":[{"type":"image_generation"}]}`)
+			c := newImageLimitCtx(t, "/v1/responses", "", database.APIKeyLimits{ImageGenerationPolicy: tc.policy})
+			installRequestBodyFields(c)
+			p := prepareResponsesBodyForOwnerDetailed(raw, "key:1")
+			p.CacheLookup.Items = []json.RawMessage{json.RawMessage(`{}`)}
+			wantInput := gjson.GetBytes(p.Body, "input").Raw
+			wantBody := p.Body
+			if tc.policy == "strip" {
+				wantBody = legacyStripResponsesImageGenerationCapabilities(p.Body)
+			}
+			body := p.takeHTTPBody(c)
+			if p.Body != nil || p.CacheLookup.Items != nil || p.ExpandedInputRaw != wantInput || !bytes.Equal(body, wantBody) {
+				t.Fatal("retained stale preparation or changed replay/transport bytes")
+			}
+			input := gjson.GetBytes(body, "input")
+			if (unsafe.StringData(p.ExpandedInputRaw) == &body[input.Index]) != (tc.carrier == "") {
+				t.Fatal("unchanged history should borrow the outbound body; edited history must remain independent")
+			}
+		})
+	}
+}
+
+func TestResponsesBodyMemoryPublicResultIsDetached(t *testing.T) {
+	for _, prepare := range []func([]byte) ([]byte, string){PrepareResponsesBody, PrepareResponsesWebSocketBody, PrepareCompactResponsesBody} {
+		body, input := prepare([]byte(`{"input":"unchanged"}`))
+		want := gjson.GetBytes(body, "input").Raw
+		clear(body)
+		if input != want || input == "" {
+			t.Fatal("public replay input aliased a mutable result")
+		}
+	}
+}
+
+// Measure preparation and strip together, not just the isolated JSON edit.
+func BenchmarkHTTPBodyMemory(b *testing.B) {
+	raw := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}],"tools":[{"type":"image_generation"},{"type":"function","name":"read"}]}`)
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 1, Limits: database.APIKeyLimits{ImageGenerationPolicy: "strip"}})
+	for _, mode := range []string{"Before", "After"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p := prepareResponsesBodyForOwnerDetailed(raw, "key:1")
+				var body []byte
+				if mode == "Before" {
+					p.ExpandedInputRaw = strings.Clone(p.ExpandedInputRaw) // Previously detached by gjson.GetBytes.
+					body = legacyStripResponsesImageGenerationCapabilities(p.Body)
+				} else {
+					body = p.takeHTTPBody(c)
+				}
+				if len(body) < 1<<20 || len(p.ExpandedInputRaw) < 1<<20 {
+					b.Fatal("lost history")
+				}
+			}
+		})
+	}
+}
 
 func TestResponsesWebSocketTurnPreparationPreservesBodyAndIntent(t *testing.T) {
 	for _, raw := range []string{
