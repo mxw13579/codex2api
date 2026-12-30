@@ -4196,6 +4196,12 @@ type TokenDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
+// CompletionTokenDetails 是 Chat Completions 标准的 completion_tokens_details。
+// 不带 omitempty：上游明确报 0 时也要写出 0，与“没报”区分开。
+type CompletionTokenDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
 type UsageInfo struct {
 	ImageInputTokens       int `json:"image_input_tokens,omitempty"`
 	ImageOutputTokens      int `json:"image_output_tokens,omitempty"`
@@ -4215,6 +4221,9 @@ type UsageInfo struct {
 	anthropicTotalApplied bool
 	PromptTokensDetails   *TokenDetails `json:"prompt_tokens_details,omitempty"`
 	InputTokensDetails    *TokenDetails `json:"input_tokens_details,omitempty"`
+	// CompletionTokensDetails 只在上游报了推理用量时填写，仅供 Chat 响应输出；
+	// 入库和计费仍读 ReasoningTokens。
+	CompletionTokensDetails *CompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 
 func newUsageInfo(inputTokens, outputTokens, reasoningTokens, cachedTokens int) *UsageInfo {
@@ -4919,9 +4928,12 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	}
 	inputTokens := int(usage.Get("input_tokens").Int())
 	outputTokens := int(usage.Get("output_tokens").Int())
-	reasoningTokens := int(usage.Get("output_tokens_details.reasoning_tokens").Int())
+	reasoning := usage.Get("output_tokens_details.reasoning_tokens")
 	cachedTokens := int(usage.Get("input_tokens_details.cached_tokens").Int())
-	result := newUsageInfo(inputTokens, outputTokens, reasoningTokens, cachedTokens)
+	result := newUsageInfo(inputTokens, outputTokens, int(reasoning.Int()), cachedTokens)
+	if reasoning.Type == gjson.Number && reasoning.Num >= 0 {
+		result.CompletionTokensDetails = &CompletionTokenDetails{ReasoningTokens: result.ReasoningTokens}
+	}
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
