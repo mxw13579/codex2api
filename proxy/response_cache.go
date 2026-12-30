@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
@@ -412,17 +413,17 @@ func responseCacheWriteAllowed(owner string) bool {
 // setResponseCache 存储响应上下文（按 owner 命名空间隔离）。
 // on_demand 写入策略下，未续链过的 owner 直接跳过（本地与 Redis 一并跳过）。
 func setResponseCache(owner, responseID string, items []json.RawMessage) {
-	setResponseCacheAs(owner, responseID, items, responseCacheAdmitCompletedWrite)
+	setResponseCacheAs(owner, responseID, items, responseCacheAdmitCompletedWrite, false)
 }
 
-// setResponseCacheAs is setResponseCache with the completed-write kind the
-// admission counts under its own lock.
-func setResponseCacheAs(owner, responseID string, items []json.RawMessage, admission responseCacheAdmission) {
+// owned transfers only independently allocated, immutable item bodies. The
+// sequence is always borrowed; neither L1 nor an async writer may retain it.
+func setResponseCacheAs(owner, responseID string, items []json.RawMessage, admission responseCacheAdmission, owned bool) {
 	if skipResponseCacheWrite(owner) {
 		return
 	}
 	storeKey := responseCacheStoreKey(owner, responseID)
-	runtimeItems, _, _, serial := admitResponseCacheAs(storeKey, items, admission)
+	runtimeItems, _, _, serial := admitResponseCacheAs(storeKey, items, admission, owned)
 
 	respCache.mu.RLock()
 	runtimeCache := respCache.runtimeCache
@@ -455,16 +456,16 @@ func admitResponseCache(storeKey string, items []json.RawMessage) ([]json.RawMes
 // capacity. Waiting writers must not pin bodies already evicted from L1.
 // This form admits items a lookup hydrated from the shared backend.
 func admitResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
-	return admitResponseCacheAs(storeKey, items, responseCacheAdmitPromotion)
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitPromotion, false)
 }
 
 // admitCompletedResponseCacheWithTicket admits the snapshot of a completed
 // response; it is counted in CompletedWrites/CompletedWriteBytes.
 func admitCompletedResponseCacheWithTicket(storeKey string, items []json.RawMessage) ([]json.RawMessage, bool, bool, uint64) {
-	return admitResponseCacheAs(storeKey, items, responseCacheAdmitCompletedWrite)
+	return admitResponseCacheAs(storeKey, items, responseCacheAdmitCompletedWrite, false)
 }
 
-func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission responseCacheAdmission) ([]json.RawMessage, bool, bool, uint64) {
+func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission responseCacheAdmission, owned bool) ([]json.RawMessage, bool, bool, uint64) {
 	respCache.mu.Lock()
 	defer respCache.mu.Unlock()
 	respCache.entrySerial++
@@ -534,7 +535,7 @@ func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission re
 		respCache.removeEntryLocked(oldest, reason)
 	}
 
-	retainedItems, blobs := respCache.retainResponseContextItemsLocked(items, hashes, normalized)
+	retainedItems, blobs := respCache.retainResponseContextItemsLocked(items, hashes, normalized, owned)
 	entry := &responseCacheEntry{
 		key:        storeKey,
 		serial:     serial,
@@ -589,16 +590,20 @@ func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.Ra
 			hashes[i] = key
 			continue
 		}
-		next, err := cache.NormalizeResponseContextItems([]json.RawMessage{item})
-		if err != nil {
-			return items, nil, false
-		} // Preserve legacy all-or-nothing normalization.
-		if !bytes.Equal(item, next[0]) {
+		next := normalizeResponseCacheEscapes(item)
+		if next == nil {
+			canonical, err := cache.NormalizeResponseContextItems([]json.RawMessage{item})
+			if err != nil {
+				return items, nil, false // All-or-nothing, including earlier fast-path items.
+			}
+			next = canonical[0]
+		}
+		if !bytes.Equal(item, next) {
 			if normalized == nil {
 				normalized = append([]json.RawMessage(nil), items...)
 			}
-			normalized[i] = next[0]
-			key = sha256.Sum256(next[0])
+			normalized[i] = next
+			key = sha256.Sum256(next)
 		}
 		hashes[i] = key
 	}
@@ -608,7 +613,66 @@ func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.Ra
 	return items, hashes, true
 }
 
-func (c *responseCacheState) retainResponseContextItemsLocked(items []json.RawMessage, hashes [][sha256.Size]byte, normalized bool) ([]json.RawMessage, []*sharedResponseContextItem) {
+// json.Marshal escapes HTML and JSONP separators even in an otherwise
+// canonical history. For valid UTF-8 JSON with only these and the standard
+// short escapes, this is exactly cache.NormalizeResponseContextItems without
+// decoding and re-encoding every string. nil delegates all other forms to it.
+func normalizeResponseCacheEscapes(item json.RawMessage) json.RawMessage {
+	if !bytes.Contains(item, []byte(`\u`)) || !utf8.Valid(item) || !json.Valid(item) {
+		return nil
+	}
+	var out json.RawMessage
+	start := 0
+	for pos := 0; pos < len(item); {
+		off := bytes.IndexByte(item[pos:], '\\')
+		if off < 0 {
+			break
+		}
+		pos += off
+		switch item[pos+1] {
+		case '/':
+			return nil // The canonical encoder also removes escaped slashes.
+		case 'u':
+		default:
+			pos += 2 // Skip the entire escape, including a literal backslash.
+			continue
+		}
+		var replacement string
+		switch string(item[pos+2 : pos+6]) {
+		case "003c":
+			replacement = "<"
+		case "003e":
+			replacement = ">"
+		case "0026":
+			replacement = "&"
+		case "2028":
+			replacement = "\u2028"
+		case "2029":
+			replacement = "\u2029"
+		default:
+			return nil
+		}
+		if out == nil {
+			// Each supported \u00xx loses five bytes. Count only when no
+			// literal backslash can masquerade as the start of an escape.
+			size := len(item)
+			if !bytes.Contains(item, []byte(`\\`)) {
+				size -= 5 * bytes.Count(item, []byte(`\u00`))
+			}
+			out = make(json.RawMessage, 0, size)
+		}
+		out = append(out, item[start:pos]...)
+		out = append(out, replacement...)
+		pos += 6
+		start = pos
+	}
+	if out == nil {
+		return item
+	}
+	return append(out, item[start:]...)
+}
+
+func (c *responseCacheState) retainResponseContextItemsLocked(items []json.RawMessage, hashes [][sha256.Size]byte, normalized, owned bool) ([]json.RawMessage, []*sharedResponseContextItem) {
 	if c.sharedItems == nil {
 		c.sharedItems = make(map[[sha256.Size]byte]*sharedResponseContextItem)
 	}
@@ -623,7 +687,14 @@ func (c *responseCacheState) retainResponseContextItemsLocked(items []json.RawMe
 		}
 		blob := c.sharedItems[key]
 		if blob == nil || !bytes.Equal(blob.body, item) {
-			blob = &sharedResponseContextItem{key: key, body: append(json.RawMessage(nil), item...)}
+			// A normalization buffer can be sized for the much larger escaped
+			// input. Compact it even on transfer; capacity alone never proves
+			// ownership (a caller may supply a capped subslice).
+			body := item
+			if !owned || cap(item)-len(item) > len(item)/8 {
+				body = append(json.RawMessage(nil), item...)
+			}
+			blob = &sharedResponseContextItem{key: key, body: body}
 			// A hash collision must never alias unrelated content or replace a
 			// live intern entry. The colliding item stays privately owned.
 			if c.sharedItems[key] == nil {
@@ -1123,8 +1194,8 @@ func expandPreviousResponse(codexBody []byte, owner string) ([]byte, string) {
 		return codexBody, prevID
 	}
 
-	cached := getResponseCache(owner, prevID)
-	if cached == nil {
+	result := getResponseCacheForReplay(owner, prevID)
+	if result.Kind != responseCacheLookupHit {
 		// 缓存未命中（首次请求 / 过期 / 其他实例），无法展开，按原样继续。
 		// 若 input 仅含 function_call_output 又拿不到对应的 function_call，
 		// 上游通常会返回 "No tool call found for function call output" 400，
@@ -1136,8 +1207,9 @@ func expandPreviousResponse(codexBody []byte, owner string) ([]byte, string) {
 	}
 
 	// 构建新 input: 缓存的历史 items + 当前 input items
-	var merged []json.RawMessage
-	merged = append(merged, cached...)
+	// A backend hit may still have spare capacity in its result slice.
+	historyLen := len(result.Items)
+	merged := result.Items[:historyLen:historyLen]
 	if currentInput.IsArray() {
 		currentInput.ForEach(func(_, v gjson.Result) bool {
 			merged = append(merged, json.RawMessage(v.Raw))
@@ -1152,7 +1224,7 @@ func expandPreviousResponse(codexBody []byte, owner string) ([]byte, string) {
 	}
 
 	codexBody, _ = sjson.SetRawBytes(codexBody, "input", mergedJSON)
-	log.Printf("已展开 previous_response_id=%s，注入 %d 条历史 items", prevID, len(cached))
+	log.Printf("已展开 previous_response_id=%s，注入 %d 条历史 items", prevID, historyLen)
 	return codexBody, prevID
 }
 
@@ -1237,7 +1309,7 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 
 	// 添加展开后的请求 input items。先成对移除参数被截断的普通
 	// function_call/function_call_output，避免缓存把毒历史延长到下一轮。
-	inputItems := gjson.ParseBytes(sanitizeResponseCacheInput(input()))
+	inputItems := jsonbody.View(sanitizeResponseCacheInput(input()))
 	if inputItems.IsArray() {
 		inputItems.ForEach(func(_, v gjson.Result) bool {
 			if item, ok := replayableCachedInputItem(v); ok {
@@ -1252,7 +1324,7 @@ func cacheCompletedResponseWithLazyInput(owner string, input func() []byte, resp
 	items = append(items, replayableOutput...)
 
 	if len(items) > 0 {
-		setResponseCache(owner, respID, items)
+		setResponseCacheAs(owner, respID, items, responseCacheAdmitCompletedWrite, true)
 	}
 }
 
@@ -1263,7 +1335,7 @@ func collectReplayableCachedOutput(completedData []byte, outputItems []json.RawM
 	// 仅在响应包含可安全回放的 Codex 工具调用时才缓存（普通对话无需
 	// previous_response_id 展开）。image_generation_call / web_search_call
 	// 虽然也是 *_call 结尾，但不属于 call_id 工具续链体系。
-	output := gjson.GetBytes(completedData, "response.output")
+	output := jsonbody.GetView(completedData, "response.output")
 	if !output.IsArray() && len(outputItems) == 0 {
 		return nil
 	}
@@ -1276,7 +1348,7 @@ func collectReplayableCachedOutput(completedData []byte, outputItems []json.RawM
 	})
 	if len(replayableOutput) == 0 {
 		for _, raw := range outputItems {
-			if replayable, ok := replayableCachedOutputItem(gjson.ParseBytes(raw)); ok {
+			if replayable, ok := replayableCachedOutputItem(jsonbody.View(raw)); ok {
 				replayableOutput = append(replayableOutput, replayable)
 			}
 		}
@@ -1314,7 +1386,7 @@ func cacheCompletedResponseWithPreparedInput(owner, input string, respID string,
 	if !ok {
 		admission = responseCacheAdmitPreparedInputFallback
 		items = nil
-		inputItems := gjson.ParseBytes(sanitizeResponseCacheInput([]byte(input)))
+		inputItems := jsonbody.View(sanitizeResponseCacheInput([]byte(input)))
 		if inputItems.IsArray() {
 			inputItems.ForEach(func(_, v gjson.Result) bool {
 				if item, ok := replayableCachedInputItem(v); ok {
@@ -1327,7 +1399,7 @@ func cacheCompletedResponseWithPreparedInput(owner, input string, respID string,
 	items = append(items, replayableOutput...)
 
 	if len(items) > 0 {
-		setResponseCacheAs(owner, respID, items, admission)
+		setResponseCacheAs(owner, respID, items, admission, true)
 	}
 }
 
@@ -1491,6 +1563,8 @@ func sanitizeResponseCacheInput(raw []byte) []byte {
 	return sanitized
 }
 
+// Item bodies must be detached from the parser view: a completed write can
+// transfer them to L1, but never the input or completed-response buffer.
 func replayableCachedInputItem(item gjson.Result) (json.RawMessage, bool) {
 	if item.Get("type").String() == "reasoning" && item.Get("encrypted_content").Exists() {
 		return nil, false
@@ -1514,10 +1588,10 @@ func replayableCachedOutputItem(item gjson.Result) (json.RawMessage, bool) {
 }
 
 func normalizeReplayableCachedFunctionCall(raw json.RawMessage) (json.RawMessage, bool) {
-	if gjson.GetBytes(raw, "type").String() != "function_call" {
+	if jsonbody.GetView(raw, "type").String() != "function_call" {
 		return raw, true
 	}
-	argumentValue := gjson.GetBytes(raw, "arguments")
+	argumentValue := jsonbody.GetView(raw, "arguments")
 	arguments := ""
 	if argumentValue.Exists() && argumentValue.Type != gjson.Null {
 		if argumentValue.Type == gjson.String {
@@ -1547,7 +1621,7 @@ func stripResponseItemID(raw json.RawMessage) (json.RawMessage, bool) {
 	// first of several duplicates, and reports an explicit null as present.
 	// Whatever gjson misses was returned unchanged before as well; whatever
 	// it finds still takes the original path.
-	if !gjson.GetBytes(raw, "id").Exists() {
+	if !jsonbody.GetView(raw, "id").Exists() {
 		return raw, true
 	}
 	var item map[string]any
