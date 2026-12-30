@@ -4,6 +4,7 @@
 package jsonbody
 
 import (
+	"encoding/json"
 	"unsafe"
 
 	"github.com/codex2api/internal/jsondepth"
@@ -121,8 +122,9 @@ func View(body []byte) gjson.Result {
 	return gjson.Parse(viewString(body))
 }
 
-// GetView is gjson.GetBytes without copying the result. The same aliasing
-// rules as View apply.
+// GetView is gjson.GetBytes without copying the result. As with View, callers
+// must copy results that escape the body lifetime. A request-scoped raw string
+// can share an immutable, privately owned body until the end of that request.
 func GetView(body []byte, path string) gjson.Result {
 	return gjson.Get(viewString(body), path)
 }
@@ -163,6 +165,16 @@ func viewString(body []byte) string {
 func holdsRaw(body []byte, path, raw string) bool {
 	current := gjson.GetBytes(body, path)
 	return current.Index > 0 && current.Raw == raw
+}
+
+// QuoteString matches sjson's string encoding, including its ASCII fast path
+// which leaves <, > and & unescaped.
+func QuoteString(value string) string {
+	if !needsJSONEscape(value) {
+		return `"` + value + `"`
+	}
+	raw, _ := json.Marshal(value)
+	return string(raw)
 }
 
 // needsJSONEscape mirrors sjson's mustMarshalString: values that need it are
