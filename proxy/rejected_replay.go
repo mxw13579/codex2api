@@ -67,7 +67,7 @@ type RejectedReplayStats struct {
 
 type rejectedReplayEntry struct {
 	until   time.Time
-	pending bool // first generic block: permit one more upstream check
+	pending bool // first unconfirmed refusal: permit one more upstream check
 }
 
 type rejectedReplayRequest struct {
@@ -253,7 +253,13 @@ func rejectedReplayHasHistory(endpoint string, body []byte) bool {
 		found = role == "assistant" || role == "tool"
 		if responses && !found {
 			typ := item.Get("type").Str
-			found = typ == "function_call" || typ == "function_call_output"
+			switch typ {
+			case "reasoning", "compaction", "context_compaction", "compaction_summary", "tool_search_output":
+				found = true
+			default:
+				_, call, output := responseContextPairType(typ)
+				found = call || output
+			}
 		}
 		return !found
 	})
@@ -306,8 +312,11 @@ func (r *rejectedReplayCache) record(c *gin.Context, kind string) {
 		}
 		r.count++
 	}
+	// Without a session the scope is a whole API key, which a gateway may share
+	// between unrelated users. One refusal must not cool everyone's request.
+	noSession := strings.HasPrefix(q.scope, rejectedReplayNoSessionPrefix)
 	switch {
-	case kind == "policy":
+	case kind == "policy" && !noSession:
 		group[q.key] = rejectedReplayEntry{until: now.Add(10 * time.Minute)}
 	case old.pending && now.Before(old.until):
 		group[q.key] = rejectedReplayEntry{until: now.Add(3 * time.Minute)}

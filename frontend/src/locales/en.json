@@ -4924,7 +4924,7 @@
     "maxRateLimitRetries": "429 Retry Switches",
     "maxRateLimitRetriesRange": "Maximum retries after a 429 rate limit (0~100); higher values increase wait time and upstream requests. Continuous retry is controlled separately below",
     "rejectedReplayMode": "Repeated rejected requests",
-    "rejectedReplayHelp": "Matches identical requests from the same user or session. The cooldown is 10 minutes after an explicit policy refusal, or 3 minutes after two Request blocked. errors within 60 seconds. Independent of continuous upstream retry.",
+    "rejectedReplayHelp": "Matches identical requests only. With a session ID, requests match within that session (or within the user when New API is bound): the cooldown is 10 minutes after an explicit policy refusal, or 3 minutes after two Request blocked. errors within 60 seconds. Without a session ID, multi-turn requests match across the whole API key: the cooldown is 3 minutes, and only after two refusals within 60 seconds. Independent of continuous upstream retry.",
     "rejectedReplay": { "off": "Off", "observe": "Observe", "block": "Block" },
     "rejectedReplayHint": {
       "off": "Do not track or block repeat requests. Explicit refusals still stop internal retries.",

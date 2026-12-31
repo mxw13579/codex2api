@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -163,15 +164,70 @@ func TestUpstreamCyberPolicyRejectedReplay(t *testing.T) {
 			if (transport != "websocket" && status != 400) || gjson.GetBytes(first, "error.message").Str != upstreamCyberPolicyUserMessage || calls.Load() != 1 || stats.PolicyRefusals != 1 || stats.LocalBlocks != 0 {
 				t.Fatalf("first refusal: status=%d calls=%d stats=%+v", status, calls.Load(), stats)
 			}
+			// Without a session the first refusal is only pending: the replay
+			// reaches the upstream, and its refusal starts the cooldown.
+			status, second := request()
+			stats = h.RejectedReplayStats()
+			if (transport != "websocket" && status != 400) || gjson.GetBytes(second, "error.message").Str != upstreamCyberPolicyUserMessage || calls.Load() != 2 || stats.PolicyRefusals != 2 || stats.RepeatedRefusals != 1 || stats.LocalBlocks != 0 {
+				t.Fatalf("second refusal: status=%d calls=%d stats=%+v", status, calls.Load(), stats)
+			}
 			status, replay := request()
 			stats = h.RejectedReplayStats()
-			if status != 400 || gjson.GetBytes(replay, "error.code").Str != "repeated_request_rejected" || calls.Load() != 1 || stats.PolicyRefusals != 1 || stats.LocalBlocks != 1 {
+			if status != 400 || gjson.GetBytes(replay, "error.code").Str != "repeated_request_rejected" || calls.Load() != 2 || stats.PolicyRefusals != 2 || stats.LocalBlocks != 1 {
 				t.Fatalf("replay: status=%d calls=%d stats=%+v", status, calls.Load(), stats)
 			}
 			waitPromptFilterAuditIdle(t, h.db)
 			incidents, total, err := h.db.ListPromptPolicyIncidentsPage(t.Context(), database.PromptPolicyIncidentQuery{Page: 1, PageSize: 2})
-			if err != nil || total != 1 || len(incidents) != 1 || incidents[0].UpstreamErrorCode != "cyber_policy" || incidents[0].Transport != transport {
-				t.Fatalf("expected one %s cyber_policy incident: total=%d err=%v", transport, total, err)
+			if err != nil || total != 2 || len(incidents) != 2 {
+				t.Fatalf("expected one %s incident per upstream refusal: total=%d err=%v", transport, total, err)
+			}
+			for _, incident := range incidents {
+				if incident.UpstreamErrorCode != "cyber_policy" || incident.Transport != transport {
+					t.Fatalf("unexpected %s incident: %+v", transport, incident)
+				}
+			}
+		})
+	}
+}
+
+// A served replay must clear the pending refusal through the real handlers, so
+// a later isolated refusal starts counting again instead of blocking the key.
+func TestUpstreamCyberPolicySessionlessSuccessClearsPending(t *testing.T) {
+	const fields = `"model":"gpt-5.5","stream":true,"%s":[{"role":"user","content":"Pick a color"},{"role":"assistant","content":"Blue"},{"role":"user","content":"Pick another"}]}`
+	for _, endpoint := range []string{"/v1/chat/completions", "/v1/responses"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var calls atomic.Int32
+			h, _ := newBadRequestEndpointFixture(t, database.BadRequestRetryPolicy{}, false, 1, func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 2 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					io.WriteString(w, devPromptChainSSE("resp_replay_pass"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"code":"cyber_policy","message":"synthetic refusal"}}`)
+			})
+			h.db = newPromptLockTestDB(t, filepath.Join(t.TempDir(), "cyber-pending.db"))
+			settings := CurrentRuntimeSettings()
+			settings.CodexSafePreflightRetry = false
+			settings.ContinuousRetryPolicy.RejectedReplayMode = "block"
+			ApplyRuntimeSettings(settings)
+			for i, want := range []struct {
+				status int
+				calls  int32
+			}{{400, 1}, {200, 2}, {400, 3}, {400, 4}, {400, 4}} {
+				field, serve := "messages", h.ChatCompletions
+				if endpoint == "/v1/responses" {
+					field, serve = "input", h.Responses
+				}
+				c, w := promptLockUnsigned(endpoint, "", "", 3, []byte("{"+fmt.Sprintf(fields, field)))
+				serve(c)
+				if w.Code != want.status || calls.Load() != want.calls {
+					t.Fatalf("request %d: status=%d calls=%d, want %+v; stats=%+v", i, w.Code, calls.Load(), want, h.RejectedReplayStats())
+				}
+			}
+			if s := h.RejectedReplayStats(); s.PolicyRefusals != 3 || s.RepeatedRefusals != 1 || s.LocalBlocks != 1 || s.WouldBlockSuccess != 0 {
+				t.Fatalf("stats %+v", s)
 			}
 		})
 	}

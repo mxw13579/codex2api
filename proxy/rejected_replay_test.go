@@ -144,7 +144,15 @@ func TestRejectedReplaySessionlessChatCYB(t *testing.T) {
 	if check(first) {
 		t.Fatal("blocked first chat request")
 	}
-	h.logUpstreamCyberPolicy(first, endpoint, "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`), upstreamCyberPolicyAttempt{StatusCode: 400})
+	refuse := func(c *gin.Context) {
+		h.logUpstreamCyberPolicy(c, endpoint, "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`), upstreamCyberPolicyAttempt{StatusCode: 400})
+	}
+	refuse(first)
+	second := replayContextAt(endpoint, body, "", 1)
+	if check(second) {
+		t.Fatal("one sessionless CYB refusal blocked the whole key")
+	}
+	refuse(second)
 	for _, field := range []string{"prior", "lookup", "result"} {
 		if check(replayContextAt(endpoint, strings.Replace(body, field, "changed", 1), "", 1)) {
 			t.Errorf("ignored chat history change to %s", field)
@@ -153,14 +161,14 @@ func TestRejectedReplaySessionlessChatCYB(t *testing.T) {
 	if check(replayContextAt(endpoint, body, "", 2)) || check(replayContextAt(endpoint, body, "session-local-user-one", 1)) {
 		t.Fatal("sessionless refusal leaked to another key or session")
 	}
-	now = now.Add(10*time.Minute - time.Second)
+	now = now.Add(3*time.Minute - time.Second)
 	retry := strings.Replace(body, `"request_id":"r1"`, `"request_id":"r2","event_id":"e","stream_id":"s","trace_id":"t","timestamp":123`, 1)
 	if !check(replayContextAt(endpoint, retry, "", 1)) {
 		t.Fatal("CYB replay with fresh tracking fields was not blocked")
 	}
 	now = now.Add(time.Second)
 	if check(replayContextAt(endpoint, body, "", 1)) {
-		t.Fatal("chat replay hit extended the 10-minute TTL")
+		t.Fatal("chat replay hit extended the 3-minute TTL")
 	}
 }
 
@@ -173,22 +181,33 @@ func TestRejectedReplayHistoryAndScope(t *testing.T) {
 	}})
 	const responses = "/v1/responses"
 	const output = `{"input":[{"type":"function_call_output","call_id":"k","output":"result"},{"role":"user","content":"继续"}]}`
+	item := func(raw string) string { return `{"input":[` + raw + `,{"role":"user","content":"继续"}]}` }
 	long := strings.Repeat("synthetic", 1024)
 	single := fmt.Sprintf(`{"tools":[{"type":"function","function":{"name":"lookup","description":%q}}],"messages":[{"role":"system","content":%q},{"role":"user","content":"继续"}]}`, long, long)
 	for _, tc := range []struct {
 		name, endpoint, body, session string
 		key                           int64
-		block                         bool
+		refusals                      int // needed before a replay is blocked; 0 means never
 	}{
-		{"tool output", responses, output, "", 1, true},
-		{"compact tool call", "/v1/responses/compact", `{"input":[{"type":"function_call","call_id":"k","name":"lookup","arguments":"{}"}]}`, "", 1, true},
-		{"previous response", responses, `{"previous_response_id":"resp_prior","input":"继续"}`, "", 1, true},
-		{"blank previous response", responses, `{"previous_response_id":" ","input":"继续"}`, "", 1, false},
-		{"long single turn", "/v1/chat/completions", single, "", 1, false},
-		{"missing key", responses, output, "", 0, false},
-		{"unbound session", responses, replayBody, "session-local-user-one", 1, true},
-		{"invalid signature", responses, output, "", 101, false},
-		{"invalid signature with session", responses, output, "session-local-user-one", 101, false},
+		{"tool output", responses, output, "", 1, 2},
+		{"compact tool call", "/v1/responses/compact", `{"input":[{"type":"function_call","call_id":"k","name":"lookup","arguments":"{}"}]}`, "", 1, 2},
+		{"previous response", responses, `{"previous_response_id":"resp_prior","input":"继续"}`, "", 1, 2},
+		{"blank previous response", responses, `{"previous_response_id":" ","input":"继续"}`, "", 1, 0},
+		{"long single turn", "/v1/chat/completions", single, "", 1, 0},
+		{"missing key", responses, output, "", 0, 0},
+		{"custom tool call", responses, item(`{"type":"custom_tool_call","call_id":"k","name":"exec","input":"ls"}`), "", 1, 2},
+		{"custom tool output", responses, item(`{"type":"custom_tool_call_output","call_id":"k","output":"result"}`), "", 1, 2},
+		{"local shell output", responses, item(`{"type":"local_shell_call_output","call_id":"k","output":"result"}`), "", 1, 2},
+		{"tool search output", responses, item(`{"type":"tool_search_output","call_id":"k","tools":[]}`), "", 1, 2},
+		{"reasoning", responses, item(`{"type":"reasoning","encrypted_content":"opaque"}`), "", 1, 2},
+		{"compaction", responses, item(`{"type":"compaction","encrypted_content":"opaque"}`), "", 1, 2},
+		{"context compaction", responses, item(`{"type":"context_compaction","encrypted_content":"opaque"}`), "", 1, 2},
+		{"compaction summary", "/v1/responses/compact", item(`{"type":"compaction_summary","encrypted_content":"opaque"}`), "", 1, 2},
+		{"compaction trigger only", responses, item(`{"type":"compaction_trigger"}`), "", 1, 0},
+		{"tool declarations only", responses, item(`{"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"exec"}]}`), "", 1, 0},
+		{"unbound session", responses, replayBody, "session-local-user-one", 1, 1},
+		{"invalid signature", responses, output, "", 101, 0},
+		{"invalid signature with session", responses, output, "session-local-user-one", 101, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := func() *gin.Context {
@@ -198,13 +217,86 @@ func TestRejectedReplayHistoryAndScope(t *testing.T) {
 				}
 				return c
 			}
-			first := request()
-			if h.checkRejectedReplay(first, tc.endpoint, "gpt-5.5", false) {
-				t.Fatal("blocked first request")
+			// One attempt more than any case needs, so the never-blocked ones
+			// also prove that repeated refusals do not add up.
+			for refused := range 3 {
+				c := request()
+				want := tc.refusals > 0 && refused >= tc.refusals
+				if got := h.checkRejectedReplay(c, tc.endpoint, "gpt-5.5", false); got != want {
+					t.Fatalf("after %d refusals blocked=%v, want %v", refused, got, want)
+				} else if got {
+					break
+				}
+				h.rejectedReplays.record(c, "policy")
 			}
-			h.rejectedReplays.record(first, "policy")
-			if got := h.checkRejectedReplay(request(), tc.endpoint, "gpt-5.5", false); got != tc.block {
-				t.Fatalf("replay blocked=%v, want %v", got, tc.block)
+		})
+	}
+}
+
+// Without a session the scope is a whole API key, so a policy refusal must be
+// confirmed by a second one before anyone's identical request is blocked.
+func TestRejectedReplaySessionlessPolicyWindow(t *testing.T) {
+	const history = `{"input":[{"role":"user","content":"prior"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}]}`
+	type step struct {
+		after       time.Duration
+		key         int64
+		block, pass bool // expected local block; otherwise the upstream accepts (pass) or refuses
+	}
+	const session = "session-policy-window"
+	for _, tc := range []struct {
+		name, mode, session string
+		steps               []step
+		want                RejectedReplayStats
+	}{
+		{"second refusal cools for 3 minutes", "block", "", []step{
+			{key: 1}, {after: 59 * time.Second, key: 1},
+			{after: 179 * time.Second, key: 1, block: true},
+			{after: time.Second, key: 1, pass: true}, // the hit did not extend the cooldown
+		}, RejectedReplayStats{PolicyRefusals: 2, RepeatedRefusals: 1, LocalBlocks: 1}},
+		{"window expiry restarts the count", "block", "", []step{
+			{key: 1}, {after: time.Minute, key: 1}, {after: time.Minute, key: 1}, {after: time.Second, key: 1},
+			{after: time.Second, key: 1, block: true},
+		}, RejectedReplayStats{PolicyRefusals: 4, RepeatedRefusals: 1, LocalBlocks: 1}},
+		{"success clears the first refusal", "block", "", []step{
+			{key: 1}, {after: time.Second, key: 1, pass: true},
+			{after: time.Second, key: 1}, {after: time.Second, key: 1},
+			{after: time.Second, key: 1, block: true},
+		}, RejectedReplayStats{PolicyRefusals: 3, RepeatedRefusals: 1, LocalBlocks: 1}},
+		{"keys are independent", "block", "", []step{
+			{key: 1}, {key: 2}, {key: 1}, {key: 1, block: true}, {key: 2}, {key: 2, block: true}, {key: 3, pass: true},
+		}, RejectedReplayStats{PolicyRefusals: 4, RepeatedRefusals: 2, LocalBlocks: 2}},
+		{"session still cools after one refusal", "block", session, []step{
+			{key: 1}, {after: 10*time.Minute - time.Second, key: 1, block: true},
+			{after: time.Second, key: 1, pass: true},
+		}, RejectedReplayStats{PolicyRefusals: 1, LocalBlocks: 1}},
+		{"observe never blocks", "observe", "", []step{
+			{key: 1}, {key: 1, pass: true}, // not a predicted block, so not a false positive either
+			{key: 1}, {key: 1}, {key: 1}, {key: 1, pass: true},
+		}, RejectedReplayStats{PolicyRefusals: 4, RepeatedRefusals: 2, WouldBlock: 2, WouldBlockSuccess: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReplayBlockHandler(t)
+			UpdateRuntimeSettings(func(s RuntimeSettings) RuntimeSettings {
+				s.ContinuousRetryPolicy.RejectedReplayMode = tc.mode
+				return s
+			})
+			now := time.Unix(100, 0)
+			h.rejectedReplays.now = func() time.Time { return now }
+			for i, s := range tc.steps {
+				now = now.Add(s.after)
+				c := replayContext(history, tc.session, s.key)
+				if got := h.checkRejectedReplay(c, "/v1/responses", "gpt-5.5", false); got != s.block {
+					t.Fatalf("step %d blocked=%v, want %v", i, got, s.block)
+				}
+				if s.pass {
+					h.rejectedReplays.success(c)
+				} else if !s.block {
+					h.logUpstreamCyberPolicy(c, "/v1/responses", "gpt-5.5", []byte(`{"error":{"code":"cyber_policy"}}`), upstreamCyberPolicyAttempt{StatusCode: 400})
+				}
+			}
+			tc.want.Mode = tc.mode
+			if got := h.RejectedReplayStats(); got != tc.want {
+				t.Fatalf("stats %+v, want %+v", got, tc.want)
 			}
 		})
 	}

@@ -4914,7 +4914,7 @@
     "maxRateLimitRetries": "429 换号重试次数",
     "maxRateLimitRetriesRange": "429 限流重试次数上限（0~100）；较大值会增加等待时间和上游请求量。持续重试请使用下方独立开关",
     "rejectedReplayMode": "重复被拒请求处理",
-    "rejectedReplayHelp": "只匹配同一用户或会话的相同请求。明确策略拒绝后冷却 10 分钟；60 秒内两次收到 Request blocked. 后冷却 3 分钟。此设置独立于上游错误持续重试。",
+    "rejectedReplayHelp": "只匹配完全相同的请求。有会话标识时按会话匹配（绑定 New API 时按用户）：明确策略拒绝后冷却 10 分钟；60 秒内两次收到 Request blocked. 后冷却 3 分钟。没有会话标识时按整个 Key 匹配，仅限多轮请求：60 秒内被拒两次才冷却 3 分钟。此设置独立于上游错误持续重试。",
     "rejectedReplay": { "off": "关闭", "observe": "仅观察", "block": "拦截" },
     "rejectedReplayHint": {
       "off": "不统计或拦截重复请求。网关仍不会对明确拒绝自动换号重试。",
