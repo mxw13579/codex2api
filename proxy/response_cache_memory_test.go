@@ -42,9 +42,9 @@ func TestResponseCacheMemorySnapshotDetachesViews(t *testing.T) {
 	resetResponseCacheForTest()
 	t.Cleanup(resetResponseCacheForTest)
 	const tool = `{"type":"custom_tool_call","call_id":"c","input":"test"}`
-	// The literal backslash prevents pre-sizing; don't pin the expanded
-	// normalization buffer when it is several times the logical size.
-	input := []byte(`[{"type":"message","content":"\\` + strings.Repeat(`\u003c`, 1<<16) + `"}]`)
+	// Uppercase escapes take the slow path, whose buffer is sized for the
+	// escaped input; don't pin it when it is several times the logical size.
+	input := []byte(`[{"type":"message","content":"\\` + strings.Repeat(`\u003C`, 1<<16) + `"}]`)
 	completed := []byte(`{"response":{"id":"child","output":[` + tool + `]}}`)
 	cacheCompletedResponse("fixture", input, completed)
 	clear(input)

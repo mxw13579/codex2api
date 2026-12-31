@@ -466,12 +466,14 @@ func admitCompletedResponseCacheWithTicket(storeKey string, items []json.RawMess
 }
 
 func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission responseCacheAdmission, owned bool) ([]json.RawMessage, bool, bool, uint64) {
+	native := strings.HasPrefix(storeKey, nativeWSCachePrefix)
+	prepared := respCache.prepareResponseContextItems(items, native)
+
 	respCache.mu.Lock()
 	defer respCache.mu.Unlock()
 	respCache.entrySerial++
 	serial := respCache.entrySerial
 
-	native := strings.HasPrefix(storeKey, nativeWSCachePrefix)
 	if native && (len(items) > respCache.config.maxItems || responseContextLogicalBytes(items) > respCache.config.reconstructMaxBytes) {
 		if admission != responseCacheAdmitPromotion {
 			respCache.recordCompletedWriteLocked(admission, responseContextLogicalBytes(items))
@@ -484,8 +486,7 @@ func admitResponseCacheAs(storeKey string, items []json.RawMessage, admission re
 		respCache.stats.OversizeRejections++
 		return nil, false, true, serial
 	}
-	items = trimResponseContextTail(items, respCache.config.maxItems)
-	items, hashes, normalized := respCache.normalizeResponseContextItemsLocked(items)
+	items, hashes, normalized := respCache.preparedResponseContextItemsLocked(items, prepared)
 	var entryBytes int64
 	for _, item := range items {
 		entryBytes += int64(len(item))
@@ -578,16 +579,78 @@ type sharedResponseContextItem struct {
 	normalized bool
 }
 
+// preparedResponseContextItems is a trimmed and normalized history. It is a
+// pure function of the caller's items and maxItems, so it stays correct however
+// the cache changes before admission takes the lock.
+type preparedResponseContextItems struct {
+	maxItems   int
+	items      []json.RawMessage
+	hashes     [][sha256.Size]byte
+	normalized bool
+}
+
+// prepareResponseContextItems hashes and normalizes a history before admission
+// takes the global write lock, so a large history does not stall every other
+// lookup. nil means admission is expected to reject the native entry unread.
+func (c *responseCacheState) prepareResponseContextItems(items []json.RawMessage, native bool) *preparedResponseContextItems {
+	c.mu.RLock()
+	maxItems, reconstructMaxBytes := c.config.maxItems, c.config.reconstructMaxBytes
+	c.mu.RUnlock()
+	if native && (len(items) > maxItems || responseContextLogicalBytes(items) > reconstructMaxBytes) {
+		return nil
+	}
+	items = trimResponseContextTail(items, maxItems)
+	hashes := hashResponseContextItems(items)
+	c.mu.RLock()
+	interned := c.internedNormalizedBodiesLocked(hashes)
+	c.mu.RUnlock()
+	prepared := &preparedResponseContextItems{maxItems: maxItems}
+	prepared.items, prepared.hashes, prepared.normalized = normalizeHashedResponseContextItems(items, hashes, interned)
+	return prepared
+}
+
+// preparedResponseContextItemsLocked redoes the work under the lock only when a
+// settings change in between made the prepared trim obsolete.
+func (c *responseCacheState) preparedResponseContextItemsLocked(items []json.RawMessage, prepared *preparedResponseContextItems) ([]json.RawMessage, [][sha256.Size]byte, bool) {
+	if prepared != nil && prepared.maxItems == c.config.maxItems {
+		return prepared.items, prepared.hashes, prepared.normalized
+	}
+	return c.normalizeResponseContextItemsLocked(trimResponseContextTail(items, c.config.maxItems))
+}
+
+func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.RawMessage) ([]json.RawMessage, [][sha256.Size]byte, bool) {
+	hashes := hashResponseContextItems(items)
+	return normalizeHashedResponseContextItems(items, hashes, c.internedNormalizedBodiesLocked(hashes))
+}
+
+func hashResponseContextItems(items []json.RawMessage) [][sha256.Size]byte {
+	hashes := make([][sha256.Size]byte, len(items))
+	for i, item := range items {
+		hashes[i] = sha256.Sum256(item)
+	}
+	return hashes
+}
+
+// internedNormalizedBodiesLocked needs at least the read lock. The returned
+// bodies are immutable and remain valid after unlocking, even once evicted.
+func (c *responseCacheState) internedNormalizedBodiesLocked(hashes [][sha256.Size]byte) []json.RawMessage {
+	bodies := make([]json.RawMessage, len(hashes))
+	for i, key := range hashes {
+		if blob := c.sharedItems[key]; blob != nil && blob.normalized {
+			bodies[i] = blob.body
+		}
+	}
+	return bodies
+}
+
 // Previously interned canonical bytes have already passed JSON validation and
 // escape normalization. Rechecking every historical item on every turn would
 // consume the allocation savings in repeated parsing. Only new bytes need it.
-func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.RawMessage) ([]json.RawMessage, [][sha256.Size]byte, bool) {
-	hashes := make([][sha256.Size]byte, len(items))
+// hashes is updated in place for items whose bytes change.
+func normalizeHashedResponseContextItems(items []json.RawMessage, hashes [][sha256.Size]byte, interned []json.RawMessage) ([]json.RawMessage, [][sha256.Size]byte, bool) {
 	var normalized []json.RawMessage
 	for i, item := range items {
-		key := sha256.Sum256(item)
-		if blob := c.sharedItems[key]; blob != nil && blob.normalized && bytes.Equal(blob.body, item) {
-			hashes[i] = key
+		if interned[i] != nil && bytes.Equal(interned[i], item) {
 			continue
 		}
 		next := normalizeResponseCacheEscapes(item)
@@ -603,9 +666,8 @@ func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.Ra
 				normalized = append([]json.RawMessage(nil), items...)
 			}
 			normalized[i] = next
-			key = sha256.Sum256(next)
+			hashes[i] = sha256.Sum256(next)
 		}
-		hashes[i] = key
 	}
 	if normalized != nil {
 		items = normalized
@@ -614,9 +676,10 @@ func (c *responseCacheState) normalizeResponseContextItemsLocked(items []json.Ra
 }
 
 // json.Marshal escapes HTML and JSONP separators even in an otherwise
-// canonical history. For valid UTF-8 JSON with only these and the standard
-// short escapes, this is exactly cache.NormalizeResponseContextItems without
-// decoding and re-encoding every string. nil delegates all other forms to it.
+// canonical history. For valid UTF-8 JSON with only these, the standard short
+// escapes and canonically spelled control characters (terminal color codes),
+// this is exactly cache.NormalizeResponseContextItems without decoding and
+// re-encoding every string. nil delegates all other forms to it.
 func normalizeResponseCacheEscapes(item json.RawMessage) json.RawMessage {
 	if !bytes.Contains(item, []byte(`\u`)) || !utf8.Valid(item) || !json.Valid(item) {
 		return nil
@@ -637,6 +700,10 @@ func normalizeResponseCacheEscapes(item json.RawMessage) json.RawMessage {
 			pos += 2 // Skip the entire escape, including a literal backslash.
 			continue
 		}
+		if isCanonicalControlEscape(item[pos+2 : pos+6]) {
+			pos += 6
+			continue
+		}
 		var replacement string
 		switch string(item[pos+2 : pos+6]) {
 		case "003c":
@@ -653,11 +720,23 @@ func normalizeResponseCacheEscapes(item json.RawMessage) json.RawMessage {
 			return nil
 		}
 		if out == nil {
-			// Each supported \u00xx loses five bytes. Count only when no
-			// literal backslash can masquerade as the start of an escape.
+			// Each replaced \u003c, \u003e or \u0026 loses five bytes; control
+			// escapes keep all six, so counting every \u00 would undersize out.
 			size := len(item)
-			if !bytes.Contains(item, []byte(`\\`)) {
-				size -= 5 * bytes.Count(item, []byte(`\u00`))
+			for rest := item[pos:]; ; {
+				off := bytes.IndexByte(rest, '\\')
+				if off < 0 {
+					break
+				}
+				rest = rest[off:]
+				if rest[1] != 'u' {
+					rest = rest[2:]
+					continue
+				}
+				if rest[2] == '0' && rest[3] == '0' && (rest[4] == '2' || rest[4] == '3') {
+					size -= 5
+				}
+				rest = rest[6:]
 			}
 			out = make(json.RawMessage, 0, size)
 		}
@@ -670,6 +749,23 @@ func normalizeResponseCacheEscapes(item json.RawMessage) json.RawMessage {
 		return item
 	}
 	return append(out, item[start:]...)
+}
+
+// isCanonicalControlEscape reports whether the four digits of a \u escape are
+// how the canonical encoder itself spells a control character: lowercase, and
+// not one of the five that have a short form (\b \t \n \f \r).
+func isCanonicalControlEscape(digits []byte) bool {
+	if digits[0] != '0' || digits[1] != '0' {
+		return false
+	}
+	last := digits[3]
+	switch digits[2] {
+	case '0':
+		return last >= '0' && last <= '7' || last == 'b' || last == 'e' || last == 'f'
+	case '1':
+		return last >= '0' && last <= '9' || last >= 'a' && last <= 'f'
+	}
+	return false
 }
 
 func (c *responseCacheState) retainResponseContextItemsLocked(items []json.RawMessage, hashes [][sha256.Size]byte, normalized, owned bool) ([]json.RawMessage, []*sharedResponseContextItem) {
