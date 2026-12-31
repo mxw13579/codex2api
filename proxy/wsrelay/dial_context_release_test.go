@@ -75,6 +75,7 @@ func TestPooledConnectionReleasesRequestContextOverTLSAndProxies(t *testing.T) {
 			defer upstream.Close()
 			manager := NewManager()
 			defer manager.Stop()
+			manager.dialer.HandshakeTimeout = dialContextTestHandshakeTimeout
 			roots := x509.NewCertPool()
 			roots.AddCert(upstream.Certificate())
 			// 生产拨号器不设 TLSClientConfig（gorilla 用空配置）；这里只补本地服务器的信任根。

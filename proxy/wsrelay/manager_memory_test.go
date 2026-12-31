@@ -146,11 +146,18 @@ func TestResponseBindingsReleasedAfterRealDownstreamCancellation(t *testing.T) {
 
 type dialContextProbeKey struct{}
 
+// dialContextTestHandshakeTimeout replaces the 30s production value in tests that
+// check when a dialing ctx is released. gorilla derives its handshake deadline
+// from that ctx, and the runtime may keep the stopped timer, and through it the
+// ctx, in an idle P's timer heap until the original deadline. That is bounded and
+// not a leak, so requireWeakCleared has to wait longer than this.
+const dialContextTestHandshakeTimeout = 5 * time.Second
+
 // requireWeakCleared collects garbage until ref is cleared. The goroutines of
-// a finished turn may still be exiting, so it retries briefly before failing.
+// a finished turn may still be exiting, so it retries before failing.
 func requireWeakCleared[T any](t *testing.T, label string, ref weak.Pointer[T]) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(3 * dialContextTestHandshakeTimeout)
 	for {
 		runtime.GC()
 		runtime.GC()
@@ -171,6 +178,7 @@ func requireWeakCleared[T any](t *testing.T, label string, ref weak.Pointer[T]) 
 func TestPooledConnectionDoesNotRetainDialContext(t *testing.T) {
 	manager := NewManager()
 	defer manager.Stop()
+	manager.dialer.HandshakeTimeout = dialContextTestHandshakeTimeout
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"X-Handshake-Probe": {"kept"}})
 		if err != nil {

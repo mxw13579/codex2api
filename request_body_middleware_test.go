@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -177,8 +178,13 @@ func TestRequestBodyMiddlewareCompressedImportUsesImportLimit(t *testing.T) {
 // baseline through the entry, where the depth guard's validity record for
 // raw_body seeds the handler's body snapshot; update both together.
 func TestConfigureRequestBodyMiddlewareOrder(t *testing.T) {
+	// Inlining moves a middleware's closure into its caller, so the full name of
+	// the same handler differs per call site ("pkg.Caller.CORSMiddleware.func1").
+	// Only the constructor's own name is stable.
+	closure := regexp.MustCompile(`(\.func\d+|\.\d+)+$`)
 	name := func(handler gin.HandlerFunc) string {
-		return runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name()
+		full := closure.ReplaceAllString(runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name(), "")
+		return full[strings.LastIndexByte(full, '.')+1:]
 	}
 	want := []string{
 		name(api.CORSMiddleware()),

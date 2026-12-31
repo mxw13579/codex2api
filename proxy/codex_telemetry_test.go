@@ -429,12 +429,9 @@ func TestCodexTelemetryDefaultOff(t *testing.T) {
 }
 
 func TestCodexTelemetryJobRoutesThroughResin(t *testing.T) {
-	// The telemetry worker pool is process-global. Jobs queued by earlier
-	// tests may still be draining while this test points the global Resin
-	// config at its own server, so the handler must only capture this
-	// test's request (matched by body) and must never block on the channel:
-	// a blocked handler would stall the client until timeout and then hang
-	// the deferred server.Close forever.
+	// The handler must never block on the channel: a blocked handler would
+	// stall the client until timeout and then hang the deferred server.Close
+	// forever.
 	const marker = `{"codex2api_test":"resin-route"}`
 	requests := make(chan *http.Request, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {

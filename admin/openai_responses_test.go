@@ -17,22 +17,22 @@ import (
 func TestFetchOpenAIResponsesModelIDsSupportsV1BaseURL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" {
-			t.Fatalf("path = %q, want /v1/models", r.URL.Path)
+			t.Errorf("path = %q, want /v1/models", r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer sk-test" {
-			t.Fatalf("Authorization = %q, want Bearer sk-test", got)
+			t.Errorf("Authorization = %q, want Bearer sk-test", got)
 		}
-		if got := r.Header.Get("User-Agent"); !strings.HasPrefix(got, "codex-tui/") {
-			t.Fatalf("User-Agent = %q, want codex-tui prefix", got)
+		if got := r.Header.Get("User-Agent"); !strings.HasPrefix(got, proxy.Originator+"/") {
+			t.Errorf("User-Agent = %q, want %s prefix", got, proxy.Originator)
 		}
-		if got := r.Header.Get("Originator"); got != "codex-tui" {
-			t.Fatalf("Originator = %q, want codex-tui", got)
+		if got := r.Header.Get("Originator"); got != proxy.Originator {
+			t.Errorf("Originator = %q, want %s", got, proxy.Originator)
 		}
 		if got := r.Header.Get("Version"); got == "" {
-			t.Fatal("Version must be set")
+			t.Error("Version must be set")
 		}
 		if got := r.Header.Get("X-Codex-Installation-Id"); got == "" {
-			t.Fatal("X-Codex-Installation-Id must be set")
+			t.Error("X-Codex-Installation-Id must be set")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1"},{"id":"gpt-4.1"},{"id":"gpt-4.1-mini"}]}`))
