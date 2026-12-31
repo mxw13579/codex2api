@@ -115,12 +115,15 @@ func TestChatTokenLimitTranslationPreservesValueAndPrecedence(t *testing.T) {
 				}
 			}
 
-			// Codex intentionally cannot enforce this requested output budget.
+			// Codex accepts the same budget, but only under its Responses name.
 			codex, err := TranslateRequest(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+			if got := gjson.GetBytes(codex, "max_output_tokens"); got.Int() != test.want || got.Exists() != (test.want != 0) {
+				t.Fatalf("Codex max_output_tokens = %q, want %d", got.Raw, test.want)
+			}
+			for _, field := range []string{"max_tokens", "max_completion_tokens"} {
 				if gjson.GetBytes(codex, field).Exists() {
 					t.Fatalf("Codex translation retained unsupported %s", field)
 				}

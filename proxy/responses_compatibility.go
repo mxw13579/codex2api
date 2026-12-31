@@ -22,7 +22,6 @@ const strictResponsesCompatibilityHeader = "X-Codex2API-Strict-Compatibility"
 // Keep this list explicit: adding a field here is a compatibility decision,
 // not a generic JSON sanitizer change.
 var codexRelayResponsesCompatibilityFields = []string{
-	"max_output_tokens",
 	"max_tokens",
 	"max_completion_tokens",
 	"max_tool_calls",

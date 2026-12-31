@@ -17,10 +17,9 @@ import (
 )
 
 // maxOutputTokensCap is the shared local validation bound for Chat Completions
-// max_tokens/max_completion_tokens and Responses max_output_tokens. It does not
-// enforce output length: the Codex translator strips these unsupported controls,
-// leaving the actual output length to the upstream. Other translation paths can
-// preserve the requested value. The 128000 cap accepts SDK defaults above 65536.
+// max_tokens/max_completion_tokens and Responses max_output_tokens. It only
+// rejects absurd values: the requested limit is forwarded, and the upstream
+// enforces it. The 128000 cap accepts SDK defaults above 65536.
 const maxOutputTokensCap = 128000
 
 // ValidationRule represents a validation rule function
@@ -472,9 +471,8 @@ func ChatCompletionValidationRules() map[string][]ValidationRule {
 }
 
 // ResponsesMaxOutputTokensForModel returns the local validation cap for
-// max_output_tokens. The cap is intentionally model-agnostic: the translator
-// drops the field before forwarding to Codex, so the real upstream ceiling is
-// enforced server-side. The model argument is kept for API compatibility.
+// max_output_tokens. The cap is intentionally model-agnostic: the field is
+// forwarded, so the model's real ceiling is enforced upstream. The model argument is kept for API compatibility.
 func ResponsesMaxOutputTokensForModel(_ string) int {
 	return maxOutputTokensCap
 }

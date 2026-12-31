@@ -456,7 +456,8 @@ func translateAnthropicToResponses(rawJSON []byte, modelMappingJSON string, supp
 		out["include"] = []string{"reasoning.encrypted_content", "no_inline_citations"}
 	}
 
-	// 注意：不设置 max_output_tokens，上游 Codex 不支持该字段
+	// 注意：不设置 max_output_tokens。Messages 的 max_tokens 是必填项，客户端常填较小的默认值，
+	// 而上游把推理 token 也计入上限，照传会让原本正常的回复被截断。
 
 	// reasoning: Codex 固定 summary=auto。Grok 首轮保持 high+detailed，
 	// 工具续轮和无工具小请求降一档，避免每轮都付满思考。

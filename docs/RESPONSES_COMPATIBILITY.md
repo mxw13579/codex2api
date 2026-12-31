@@ -10,6 +10,12 @@ ChatGPT/Codex 路径默认保留函数工具参数（含 `additional_tools`）�
 
 工具参数和结构化输出 schema 里 `properties` 的字段顺序按客户端的写法传给上游，模型据此决定输出字段的先后（例如先 `reasoning` 后 `answer`）。Grok、Kiro、Antigravity 账号的转换不保证这一点。
 
+`max_output_tokens` 会传给 ChatGPT/Codex 上游，由上游执行。上限包含推理 token；到限时返回 `response.incomplete`，原因为 `max_output_tokens`，并带实际用量。上限太小时，可能只产生推理用量、没有正文。上游最小接受 16，更小的值按 16 发送。例外：
+
+- `/v1/responses/compact` 不使用该上限，避免截断压缩摘要。
+- `/v1/messages` 的 `max_tokens` 不传给 Codex。它是必填项，客户端常填较小的默认值，而上游把推理 token 也计入上限，照传会截断原本正常的回复。
+- Antigravity 账号处理 Responses 和 Chat 请求时不使用该上限。
+
 ChatGPT/Codex 上游需要额外规范化，部分 Responses 字段或 schema 约束无法原样保留。客户端可发送：
 
 ```http
@@ -18,7 +24,7 @@ X-Codex2API-Strict-Compatibility: true
 
 也可设置服务端环境变量 `CODEX_STRICT_RESPONSES_COMPAT=true`。严格模式按**实际选中的原生 Codex 账号**检查，`auto` 或 Codex 渠道内的 Responses 中转账号不会被这套规则误拦。默认模式继续沿用原有兼容转换。
 
-严格模式在 HTTP 尚未提交时返回 `400 unsupported_feature`；若重试保活已提交 SSE，则发送 `response.failed` 事件；WebSocket 返回 `status:400` 的错误帧。`error.details.fields` 列出有损字段，包括输出长度、采样参数、元数据、上下文管理、存储和缓存控制等。另有以下语义检查：
+严格模式在 HTTP 尚未提交时返回 `400 unsupported_feature`；若重试保活已提交 SSE，则发送 `response.failed` 事件；WebSocket 返回 `status:400` 的错误帧。`error.details.fields` 列出有损字段，包括采样参数、元数据、上下文管理、存储和缓存控制等。另有以下语义检查：
 
 - `background:false/null`、`conversation:null` 等空操作允许通过；`background:true`、非空 `conversation`、`store:true` 明确拒绝。字符串 `background` 仍是原有图片背景扩展。
 - reasoning 和格式别名只在能够完成已知转换时通过；未知或会降档的 effort、被丢弃的服务档位会拒绝。

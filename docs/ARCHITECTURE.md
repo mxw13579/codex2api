@@ -253,7 +253,8 @@ func TranslateStreamChunk(data []byte, model, chunkID string) ([]byte, bool)
 
 **转换内容:**
 - `messages` → `input`
-- `max_tokens/temperature` → 删除（Codex 不支持）
+- `max_completion_tokens` / `max_tokens` → `max_output_tokens`（小于 16 抬到 16）
+- `temperature` → 删除（Codex 不支持）
 - `reasoning_effort` → `reasoning.effort`
 - Anthropic `/v1/messages` 在无可用 Claude OAuth 账号时的 `speed:"fast"` → Codex `service_tier:"priority"`（Anthropic 入参 `service_tier` 为 Priority Tier，不参与 fast mode 映射）；Claude OAuth 账号优先走原生 Anthropic Messages 透传，不进入 Codex 转换链
 - SSE 事件类型转换

@@ -5044,7 +5044,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				// Antigravity has no upstream previous_response_id store. Use the
 				// owner-scoped, locally expanded body so a later function_call_output
 				// still carries the matching function_call/name history.
-				upstreamBody = codexBody
+				upstreamBody = jsonbody.DeletePath(codexBody, "max_output_tokens")
 			}
 			var mappedBody []byte
 			var mappedModel string
@@ -8864,11 +8864,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			// 所以上游默认取流，不跟随下游 stream 标志。例外是非流式客户端要思考内容:
 			// 上游流式几乎不下发 thought 摘要,改取非流式再回放成 SSE（issue #752）。
 			// Antigravity 只认原生公共模型 ID，账号级 OpenAI 别名不参与映射。
+			upstreamBody := jsonbody.DeletePath(codexBody, "max_output_tokens")
 			resp, reqErr = executeHTTPWithContinuousRetryKeepalive(upstreamCtx, func() (*http.Response, error) {
 				if bufferAntigravity {
-					return ExecuteAntigravityResponsesRequestBuffered(upstreamCtx, account, attemptEffectiveModel, codexBody, proxyURL)
+					return ExecuteAntigravityResponsesRequestBuffered(upstreamCtx, account, attemptEffectiveModel, upstreamBody, proxyURL)
 				}
-				return ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, codexBody, true, proxyURL)
+				return ExecuteAntigravityResponsesRequest(upstreamCtx, account, attemptEffectiveModel, upstreamBody, true, proxyURL)
 			})
 		} else if isRelayAccount {
 			upstreamBody := codexBody

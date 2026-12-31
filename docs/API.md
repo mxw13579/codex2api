@@ -173,8 +173,8 @@ model_reasoning_effort = "persistent"
 | stream           | boolean | 否   | 是否启用流式响应，默认 false                |
 | reasoning_effort | string  | 否   | Codex 支持 none/minimal/low/medium/high/xhigh/ultra；max 按最终模型能力保留或归一为 xhigh。仅原生 Codex 的 `gpt-6.3-astra` 另支持 [disabled / persistent](#codex-persistent-长任务模式) |
 | service_tier     | string  | 否   | Codex 的 fast 映射为 priority，ultrafast 保留；auto/default 不指定上游档位 |
-| max_tokens       | integer | 否   | 最大输出 token 数，本地接受 `1–128000`；Codex 不支持，会被过滤 |
-| max_completion_tokens | integer | 否 | 新版 Chat 输出预算参数，本地接受 `1–128000`；同时提供时优先于 `max_tokens`，`null` 按未提供处理；Codex 同样会过滤 |
+| max_tokens       | integer | 否   | 最大输出 token 数（含推理 token），本地接受 `1–128000`；转为上游的 `max_output_tokens`，小于 16 按 16 处理。到限时 `finish_reason` 为 `length`；设得太小可能只产生推理用量、没有正文 |
+| max_completion_tokens | integer | 否 | 新版 Chat 输出预算参数，本地接受 `1–128000`；同时提供时优先于 `max_tokens`，`null` 按未提供处理；其余规则相同 |
 | temperature      | float   | 否   | 温度参数（Codex 不支持，会被过滤）          |
 
 **非流式响应示例:**

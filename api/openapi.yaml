@@ -170,9 +170,9 @@ components:
           maxItems: 4096
         max_tokens:
           type: integer
-          description: Maximum number of tokens to generate
+          description: Maximum number of tokens to generate, reasoning tokens included
           minimum: 1
-          maximum: 65536
+          maximum: 128000
         temperature:
           type: number
           description: Sampling temperature
@@ -343,10 +343,12 @@ components:
           minimum: 1
           maximum: 128000
           description: |
-            Client-side hint for maximum output tokens. The proxy strips this
-            field before forwarding to the Codex upstream (which does not
-            accept it), so the effective ceiling is enforced upstream, not here.
-            The 128000 cap above is a sanity bound for obviously-absurd values.
+            Maximum output tokens, reasoning tokens included. Forwarded to the
+            upstream, which ends the response with status `incomplete` and reason
+            `max_output_tokens` at the limit. The Codex upstream accepts 16 or
+            more, so smaller values are raised to 16. Not applied to
+            `/v1/responses/compact`. The 128000 cap above is a sanity bound for
+            obviously-absurd values.
         temperature:
           type: number
           minimum: 0

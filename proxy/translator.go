@@ -1953,6 +1953,8 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 		return nil, err
 	}
 	copyChatCodexControls(out, req)
+	copyRawJSONField(out, "max_output_tokens", chatMaxOutputTokens(req))
+	normalizeCodexMaxOutputTokens(out)
 	if access := gjson.GetBytes(rawJSON, "access_programs"); access.Exists() {
 		out["access_programs"] = json.RawMessage(access.Raw)
 	}
@@ -1965,7 +1967,7 @@ func TranslateRequest(rawJSON []byte) ([]byte, error) {
 // TranslateChatToResponsesForGrok converts a Chat Completions request into a
 // canonical Responses request for Grok routing. Unlike TranslateRequest, which
 // remains Codex-safe, this entry point retains request controls that a real
-// Responses backend can express (sampling, output limit, stop, penalties and
+// Responses backend can express (sampling, stop, penalties and
 // every tool selection shape). Keeping the two entry points separate prevents those fields
 // from reaching the Codex backend, where they are unsupported.
 func TranslateChatToResponsesForGrok(rawJSON []byte) ([]byte, error) {
@@ -2206,6 +2208,31 @@ func copyRawJSONField(out map[string]any, name string, raw json.RawMessage) {
 	}
 }
 
+// chatMaxOutputTokens returns the Chat output limit. max_completion_tokens is the
+// newer spelling and therefore wins when both aliases are supplied.
+func chatMaxOutputTokens(req openAIRequest) json.RawMessage {
+	if len(req.MaxCompletionTokens) > 0 && strings.TrimSpace(string(req.MaxCompletionTokens)) != "null" {
+		return req.MaxCompletionTokens
+	}
+	return req.MaxTokens
+}
+
+// codexMinOutputTokens 是 Codex 上游接受的 max_output_tokens 下限，更小的值会返回 400
+// integer_below_min_value。
+const codexMinOutputTokens = 16
+
+// normalizeCodexMaxOutputTokens 让客户端的输出上限（含推理 token）按原值到达 Codex 上游。
+// 低于上游下限的值抬到下限，避免客户端的 1 token 探测请求失败；null 等非正整数按未提供处理。
+func normalizeCodexMaxOutputTokens(body map[string]any) {
+	limit, ok := body["max_output_tokens"].(float64)
+	switch {
+	case !ok || limit < 1 || limit != math.Trunc(limit):
+		delete(body, "max_output_tokens")
+	case limit < codexMinOutputTokens:
+		body["max_output_tokens"] = codexMinOutputTokens
+	}
+}
+
 func copyChatResponsesControls(out map[string]any, req openAIRequest) error {
 	copyRawJSONField(out, "temperature", req.Temperature)
 	copyRawJSONField(out, "top_p", req.TopP)
@@ -2215,13 +2242,7 @@ func copyChatResponsesControls(out map[string]any, req openAIRequest) error {
 	copyRawJSONField(out, "frequency_penalty", req.FrequencyPenalty)
 	copyRawJSONField(out, "parallel_tool_calls", req.ParallelToolCalls)
 
-	// max_completion_tokens is the newer Chat spelling and therefore wins when
-	// both aliases are supplied.
-	maxOutputTokens := req.MaxTokens
-	if len(req.MaxCompletionTokens) > 0 && strings.TrimSpace(string(req.MaxCompletionTokens)) != "null" {
-		maxOutputTokens = req.MaxCompletionTokens
-	}
-	copyRawJSONField(out, "max_output_tokens", maxOutputTokens)
+	copyRawJSONField(out, "max_output_tokens", chatMaxOutputTokens(req))
 
 	if len(req.ToolChoice) == 0 || strings.TrimSpace(string(req.ToolChoice)) == "null" {
 		return nil
@@ -2838,8 +2859,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	// 注入/保留它，HTTP /responses 上游不接受(400 Unsupported parameter: type)；
 	// WS 出站由 wsrelay 统一重设该字段，此处删除对 WS 路径无影响(issue #548)。
 	// map 上的 delete 只作用于顶层，input[]/tools 等嵌套对象里的合法 type 不受影响。
+	normalizeCodexMaxOutputTokens(body)
 	for _, field := range []string{
-		"max_output_tokens", "max_tokens", "max_completion_tokens",
+		"max_tokens", "max_completion_tokens",
 		"temperature", "top_p", "frequency_penalty", "presence_penalty",
 		"logprobs", "top_logprobs", "n", "seed", "stop", "user",
 		"logit_bias", "response_format", "serviceTier", "metadata",
@@ -2956,6 +2978,8 @@ func prepareCompactResponsesBodyForOwnerDetailed(rawBody []byte, owner string) r
 	// (Unknown parameter: 'client_metadata')——body-signal 压缩提升会把普通
 	// 请求形状的 body 送进本函数,须在此剥除。
 	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "client_metadata")
+	// 压缩摘要不套用回复长度上限：截断的摘要会丢失历史。
+	prepared.Body, _ = sjson.DeleteBytes(prepared.Body, "max_output_tokens")
 	// Rebase the borrowed history onto the final compact body, not the larger
 	// pre-cleanup buffer. Only top-level envelope members were removed.
 	if prepared.ExpandedInputRaw != "" {

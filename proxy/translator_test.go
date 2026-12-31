@@ -186,7 +186,7 @@ func TestTranslateRequestRemainsCodexSafeWhenChatControlsPresent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"temperature", "max_output_tokens", "stop", "tool_choice"} {
+	for _, field := range []string{"temperature", "max_tokens", "stop", "tool_choice"} {
 		if gjson.GetBytes(got, field).Exists() {
 			t.Fatalf("Codex converter unexpectedly retained %s; body=%s", field, got)
 		}
