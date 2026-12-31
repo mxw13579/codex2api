@@ -139,6 +139,7 @@ class IsolatedReleaseTest(unittest.TestCase):
         self.meminfo = self.patch(release, "MEMINFO").read_text
         self.meminfo.return_value = meminfo(20, 12)
         self.usage = {slot: "6GiB / 20GiB" for slot in release.SLOTS}
+        self.inspect_replies = {}  # Container name -> raw reply or exception.
         self.containers = {
             slot: {"Running": True, "Health": {"Status": "healthy"}, "StartedAt": "fixture-start"}
             for slot in release.SLOTS
@@ -190,6 +191,11 @@ class IsolatedReleaseTest(unittest.TestCase):
         if arguments[:4] == ["docker", "inspect", "--type", "container"]:
             name = arguments[4]
             self.events.append(("inspect", name))
+            if name in self.inspect_replies:
+                reply = self.inspect_replies[name]
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
             if name == "synthetic-source":
                 return json.dumps([source_inspect()])
             for slot in release.SLOTS:
@@ -200,6 +206,12 @@ class IsolatedReleaseTest(unittest.TestCase):
         elif arguments[:5] == ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}"]:
             for slot, usage in self.usage.items():
                 if arguments[5:] == [PROJECT + "-" + slot]:
+                    self.events.append(("stats", slot))
+                    # A list is a sequence of samples; anything else repeats.
+                    if isinstance(usage, list):
+                        usage = usage.pop(0)
+                    if isinstance(usage, Exception):
+                        raise usage
                     return usage + "\n"
         elif arguments == ["docker", "container", "ls", "--all", "--quiet", "--filter",
                            f"name=^/{PROJECT}-edge$"]:
@@ -823,7 +835,7 @@ class GuardReleaseTests(IsolatedReleaseTest):
         self.usage["blue"] = "6144MiB / 10GiB"  # Exactly enough, even with little MemFree.
         self.cli("stage", CANDIDATE_REFERENCE)
         staged = self.disk_state()
-        self.usage["blue"] = "6.25GiB / 10GiB"
+        self.usage.update(blue="6.5GiB / 10GiB", green="256MiB / 10GiB")
         with self.assertRaisesRegex(release.ReleaseError, r"need 8\.25 GiB"):
             self.cli("promote")
         self.assertEqual(self.disk_state(), staged)
@@ -831,6 +843,7 @@ class GuardReleaseTests(IsolatedReleaseTest):
         self.assertEqual(self.cli("discard"), 0)
 
     def test_deploy_rechecks_available_memory_after_candidate_start(self):
+        self.usage["green"] = "512MiB / 20GiB"
         self.meminfo.side_effect = [meminfo(20, 12), meminfo(20, 7)]
         with self.assertRaisesRegex(release.ReleaseError, "Insufficient host memory"):
             self.cli("deploy", CANDIDATE_REFERENCE)
@@ -848,6 +861,278 @@ class GuardReleaseTests(IsolatedReleaseTest):
                 self.cli("stage", CANDIDATE_REFERENCE)
         self.assertEqual(self.compose_actions(), [])
         self.assert_unswitched()
+
+    def set_active_state(self, status, usage="0B / 0B", **flags):
+        """Docker-shaped State of the active container, with its stats reading."""
+        state = {"Status": status, "Running": False, "Paused": False, "Restarting": False, "OOMKilled": False,
+                 "Dead": status == "dead", "Pid": 0, "ExitCode": 137}
+        state.update(flags)
+        self.containers["blue"] = state
+        self.usage["blue"] = usage
+        self.rows["blue"] = counters("UP" if state["Running"] else "MAINT")
+
+    def printed(self):
+        return "\n".join(str(call.args[0]) for call in self.output.call_args_list)
+
+    def samples(self, slot):
+        return self.events.count(("stats", slot))
+
+    def test_stopped_or_crashed_active_counts_as_zero_with_a_warning(self):
+        self.meminfo.return_value = meminfo(20, 2)  # Exactly the reserve.
+        failed = release.ReleaseError("Docker command failed")
+        for status, usage in (("exited", "0B / 0B"), ("exited", "-- / --"), ("exited", failed),
+                              ("dead", "0B / 0B"), ("created", "0B / 0B")):
+            with self.subTest(status=status, usage=usage):
+                self.output.reset_mock()
+                self.events.clear()
+                self.set_active_state(status, usage)
+                self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
+                self.assertEqual(self.disk_state()["staged"]["slot"], "green")
+                self.assertIn(f"WARNING: active blue is not running (state: {status})", self.printed())
+                self.assertEqual(self.compose_actions(), [("up", "-d", "--no-deps", "green")])
+
+    def test_stopped_active_allows_a_fixed_release_through_both_checks(self):
+        for commands in ((("deploy", CANDIDATE_REFERENCE),), (("stage", CANDIDATE_REFERENCE), ("promote",))):
+            with self.subTest(commands=commands):
+                self.output.reset_mock()
+                self.app.state = snapshot()
+                self.app.state["bootstrapped"] = True
+                self.rows = {"blue": counters("MAINT"), "green": counters("MAINT")}
+                self.set_active_state("exited", OOMKilled=True)
+                self.meminfo.return_value = meminfo(20, 2)
+                for command in commands:
+                    self.assertEqual(self.cli(*command), 0)
+                self.assertEqual(self.disk_state()["active"], "green")
+                self.assertEqual(self.printed().count("WARNING: active blue is not running"), 2)
+
+    def test_stopped_active_still_requires_the_reserve_at_both_checks(self):
+        self.set_active_state("exited")
+        self.meminfo.return_value = meminfo(20, 1)
+        with self.assertRaisesRegex(release.ReleaseError, r"MemAvailable=1\.00 GiB, need 2\.00 GiB .*set 0\.00 GiB"):
+            self.cli("stage", CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [])
+        self.meminfo.side_effect = [meminfo(20, 2), meminfo(20, 1)]
+        with self.assertRaisesRegex(release.ReleaseError, "Insufficient host memory"):
+            self.cli("deploy", CANDIDATE_REFERENCE)
+        self.assertEqual(self.disk_state()["active"], "blue")
+        self.assertIsNone(self.disk_state()["pending"])
+
+    def test_active_not_confirmed_stopped_with_invalid_reading_is_refused(self):
+        # Docker keeps Running=true for restarting and paused containers.
+        cases = [
+            ("running", {"Running": True}),
+            ("restarting", {"Running": True, "Restarting": True}),
+            ("restarting", {"Restarting": True}),
+            ("paused", {"Running": True, "Paused": True}),
+            ("removing", {}),
+            ("exited", {"Running": True}),  # Contradictory fields.
+            ("exited", {"Running": None}),
+            ("running", {}),
+        ]
+        for status, flags in cases:
+            with self.subTest(status=status, flags=flags):
+                self.set_active_state(status, **flags)
+                with self.assertRaisesRegex(release.ReleaseError, rf"not confirmed stopped \(state: {status}\)"):
+                    self.cli("stage", CANDIDATE_REFERENCE)
+        self.meminfo.assert_not_called()
+        self.assertNotIn("is not running", self.printed())
+        self.assertEqual(self.compose_actions(), [])
+
+    def test_paused_active_with_a_valid_reading_keeps_its_full_working_set(self):
+        self.set_active_state("paused", "6GiB / 20GiB", Running=True, Paused=True)
+        self.meminfo.return_value = meminfo(20, 7)
+        with self.assertRaisesRegex(release.ReleaseError, r"need 8\.00 GiB"):
+            self.cli("stage", CANDIDATE_REFERENCE)
+        self.meminfo.return_value = meminfo(20, 8)
+        self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
+
+    def test_unreadable_inspect_never_means_stopped(self):
+        self.set_active_state("exited")
+        replies = [release.ReleaseError("Docker command failed"), "", "not-json", "[]", "{}", "null", "[null]", "[{}]",
+                   '[{"State": null}]', '[{"State": {}}]', '[{"State": {"Status": "exited"}}]',
+                   '[{"State": {"Running": false}}]', '[{"State": {"Status": ["exited"], "Running": false}}]']
+        for reply in replies:
+            with self.subTest(reply=reply):
+                self.inspect_replies = {PROJECT + "-blue": reply}
+                with self.assertRaisesRegex(release.ReleaseError, "not confirmed stopped"):
+                    self.cli("stage", CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [])
+        self.assertNotIn("is not running", self.printed())
+
+    def test_transient_stats_failures_are_retried_after_a_pause(self):
+        self.usage["blue"] = [release.ReleaseError("Docker command failed"), "0B / 0B", "6GiB / 20GiB"]
+        self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
+        self.assertEqual(self.samples("blue"), 3)
+        self.assertEqual(self.clock.sleeps, [release.MEMORY_SAMPLE_INTERVAL] * 2)
+        self.assertNotIn(("inspect", PROJECT + "-blue"), self.events)
+        self.meminfo.return_value = meminfo(20, 7)
+        self.usage["blue"] = ["-- / --", "6GiB / 20GiB"]
+        with self.assertRaisesRegex(release.ReleaseError, r"need 8\.00 GiB"):
+            self.cli("stage", CANDIDATE_REFERENCE)
+
+    def test_stats_retries_are_bounded(self):
+        for usage in (release.ReleaseError("Docker command failed"), "0B / 0B"):
+            with self.subTest(usage=usage):
+                self.events.clear()
+                self.clock.sleeps.clear()
+                self.usage["blue"] = [usage] * 3 + ["6GiB / 20GiB"]  # A fourth reading is never taken.
+                with self.assertRaisesRegex(release.ReleaseError, "after 3 attempts"):
+                    self.cli("stage", CANDIDATE_REFERENCE)
+                self.assertEqual(self.samples("blue"), 3)
+                self.assertEqual(len(self.clock.sleeps), 2)
+                self.assertEqual(self.compose_actions(), [])
+        self.assert_unswitched()
+
+    def test_skip_memory_check_is_opt_in_per_command(self):
+        self.usage["blue"] = "0B / 0B"  # Running, but unreadable.
+        self.meminfo.side_effect = OSError()
+        warning = "WARNING: --skip-memory-check: host memory was NOT checked"
+        for action in ("stage", "deploy"):
+            with self.assertRaises(release.ReleaseError):
+                self.cli(action, CANDIDATE_REFERENCE)
+        self.assertEqual(self.compose_actions(), [])
+        self.assertNotIn(warning, self.printed())
+        self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE, "--skip-memory-check"), 0)
+        self.assertEqual(self.printed().count(warning), 1)
+        # Skipping once is not remembered for the next command.
+        with self.assertRaisesRegex(release.ReleaseError, "docker stats"):
+            self.cli("promote")
+        self.assert_unswitched()
+        self.assertEqual(self.cli("promote", "--skip-memory-check"), 0)
+        self.assertEqual(self.printed().count(warning), 2)
+        self.assertEqual(self.disk_state()["active"], "green")
+
+    def test_skip_memory_check_covers_both_checks_of_deploy(self):
+        self.usage.clear()
+        self.assertEqual(self.cli("deploy", CANDIDATE_REFERENCE, "--skip-memory-check"), 0)
+        self.assertEqual(self.disk_state()["active"], "green")
+        self.assertIn("NOT checked before starting the candidate", self.printed())
+        self.assertIn("NOT checked before switching traffic to green", self.printed())
+        self.meminfo.assert_not_called()
+
+    def test_skip_memory_check_keeps_every_other_gate(self):
+        skip = "--skip-memory-check"
+        with mock.patch.dict(self.rows, green=counters("DRAIN", sessions=1)):
+            for action in ("stage", "deploy"):
+                with self.assertRaisesRegex(release.ReleaseError, "still has connections"):
+                    self.cli(action, CANDIDATE_REFERENCE, skip)
+        self.app.state["pending"] = {"target": "green", "previous": "blue"}
+        with self.assertRaisesRegex(release.ReleaseError, "interrupted switch"):
+            self.cli("stage", CANDIDATE_REFERENCE, skip)
+        self.app.state["pending"] = None
+        self.assertEqual(self.compose_actions(), [])
+        with self.assertRaisesRegex(release.ReleaseError, "No verified candidate"):
+            self.cli("promote", skip)
+        self.cli("stage", CANDIDATE_REFERENCE, skip)
+        with mock.patch.dict(self.ac, mode="shadow"), self.assertRaisesRegex(release.ReleaseError, "AC rules changed"):
+            self.cli("promote", skip)
+        with mock.patch.dict(self.local, healthy=False), self.assertRaises(release.ReleaseError):
+            self.cli("promote", skip)
+        self.assert_unswitched()
+
+    def test_skip_memory_check_exists_only_where_memory_is_checked(self):
+        with mock.patch.object(release.sys, "stderr", io.StringIO()):
+            for arguments in (("bootstrap", CANDIDATE_REFERENCE), ("rollback",), ("recover",), ("drain",),
+                              ("discard",), ("status",), ("prepare",)):
+                with self.subTest(arguments=arguments), self.assertRaises(SystemExit):
+                    release.parser().parse_args([*arguments, "--skip-memory-check"])
+        for arguments in (("stage", CANDIDATE_REFERENCE), ("deploy", CANDIDATE_REFERENCE), ("promote",)):
+            self.assertIs(release.parser().parse_args(arguments).skip_memory_check, False)
+
+    def test_second_check_does_not_count_the_running_candidate_twice(self):
+        # 6 GiB active + 2 GiB reserve fit before the 4 GiB candidate starts;
+        # afterwards 6 - 4 + 2 GiB must be available, not 8 GiB again.
+        self.usage["green"] = "4GiB / 20GiB"
+        self.meminfo.return_value = meminfo(20, 8)
+        self.cli("stage", CANDIDATE_REFERENCE)
+        self.assertEqual(self.samples("green"), 0)
+        self.meminfo.return_value = meminfo(20, 3)
+        with self.assertRaises(release.ReleaseError) as raised:
+            self.cli("promote")
+        self.assertIn("need 4.00 GiB (active blue working set 6.00 GiB - candidate green working set 4.00 GiB "
+                      "+ reserve 2.00 GiB)", str(raised.exception))
+        self.assert_unswitched()
+        self.meminfo.return_value = meminfo(20, 4)
+        self.assertEqual(self.cli("promote"), 0)
+
+    def test_deploy_second_check_uses_the_same_formula(self):
+        self.usage["green"] = "4GiB / 20GiB"
+        self.meminfo.side_effect = [meminfo(20, 8), meminfo(20, 4)]
+        self.assertEqual(self.cli("deploy", CANDIDATE_REFERENCE), 0)
+
+    def test_candidate_larger_than_active_never_reduces_the_reserve(self):
+        self.usage["green"] = "9GiB / 20GiB"
+        self.cli("stage", CANDIDATE_REFERENCE)
+        self.meminfo.return_value = meminfo(20, 1)
+        with self.assertRaisesRegex(release.ReleaseError, r"need 2\.00 GiB"):
+            self.cli("promote")
+        self.meminfo.return_value = meminfo(20, 2)
+        self.assertEqual(self.cli("promote"), 0)
+
+    def test_unreadable_candidate_counts_as_zero_at_the_second_check(self):
+        for usage in ("0B / 0B", release.ReleaseError("Docker command failed")):
+            with self.subTest(usage=usage):
+                self.usage["green"] = usage
+                self.meminfo.return_value = meminfo(20, 8)
+                self.cli("stage", CANDIDATE_REFERENCE)
+                self.meminfo.return_value = meminfo(20, 7)
+                with self.assertRaisesRegex(release.ReleaseError, r"need 8\.00 GiB .*unreadable, counted as 0"):
+                    self.cli("promote")
+        self.meminfo.return_value = meminfo(20, 8)
+        self.assertEqual(self.cli("promote"), 0)
+
+    def test_refused_deploy_after_candidate_start_names_steps_that_work(self):
+        self.usage["green"] = "1GiB / 20GiB"
+        for failure in ("low", "unreadable"):
+            with self.subTest(failure=failure):
+                self.events.clear()
+                self.meminfo.side_effect = [meminfo(20, 12), meminfo(20, 1)]
+                self.usage["blue"] = ["6GiB / 20GiB"] + (["6GiB / 20GiB"] if failure == "low" else ["0B / 0B"] * 3)
+                with self.assertRaises(release.ReleaseError) as raised:
+                    self.cli("deploy", CANDIDATE_REFERENCE)
+                message = str(raised.exception)
+                self.assertIn("Candidate green is still running and traffic has NOT been switched", message)
+                self.assertIn("Run 'drain --no-force-stop' to stop the candidate", message)
+                self.assertIn("Do not use rollback", message)
+                self.assert_unswitched()
+                self.assertTrue(self.containers["green"]["Running"])
+                with self.assertRaises(release.ReleaseError):
+                    self.cli("discard")
+                self.assertEqual(self.cli("drain", "--no-force-stop"), 0)
+                self.assertEqual(self.stops(), [("stop", "--timeout", "120", "green")])
+        self.meminfo.side_effect = None
+        self.usage["blue"] = "6GiB / 20GiB"
+        self.assertEqual(self.cli("deploy", CANDIDATE_REFERENCE), 0)
+        self.assertEqual(self.disk_state()["active"], "green")
+
+    def test_refused_promote_points_to_discard_because_drain_rejects_a_staged_slot(self):
+        self.cli("stage", CANDIDATE_REFERENCE)
+        self.usage["green"] = "1GiB / 20GiB"
+        self.meminfo.return_value = meminfo(20, 1)
+        with self.assertRaises(release.ReleaseError) as raised:
+            self.cli("promote")
+        message = str(raised.exception)
+        self.assertIn("Candidate green is still running and traffic has NOT been switched", message)
+        self.assertIn("rerun promote, or run 'discard'", message)
+        self.assertNotIn("Run 'drain", message)
+        self.assertIn("Do not use rollback", message)
+        self.assert_unswitched()
+        with self.assertRaisesRegex(release.ReleaseError, "staged, not draining"):
+            self.cli("drain", "--no-force-stop")
+        self.meminfo.return_value = meminfo(20, 12)
+        for finish in ("discard", "promote"):
+            state, rows = copy.deepcopy(self.app.state), copy.deepcopy(self.rows)
+            with self.subTest(finish=finish):
+                self.assertEqual(self.cli(finish), 0)
+            self.app.state, self.rows = state, rows
+            self.containers["green"]["Running"] = True
+
+    def test_first_check_refusal_does_not_claim_a_running_candidate(self):
+        self.meminfo.return_value = meminfo(20, 1)
+        for action in ("stage", "deploy"):
+            with self.assertRaises(release.ReleaseError) as raised:
+                self.cli(action, CANDIDATE_REFERENCE)
+            self.assertNotIn("Candidate", str(raised.exception))
 
     def test_stage_then_promote_rechecks_the_same_candidate_and_never_forces_old_connections(self):
         self.assertEqual(self.cli("stage", CANDIDATE_REFERENCE), 0)
@@ -1283,6 +1568,22 @@ class RollbackRecoveryTests(IsolatedReleaseTest):
         self.assertTrue(self.app.drain(0))
         self.assertTrue(self.app.rollback(0, 0))
         self.assertEqual(self.disk_state()["active"], "blue")
+        self.meminfo.assert_not_called()
+
+    def test_rollback_cli_never_samples_memory_even_with_a_crashed_active(self):
+        for state in ({"Status": "exited", "Running": False}, {"Status": "restarting", "Running": True, "Restarting": True}):
+            with self.subTest(state=state):
+                self.events.clear()
+                self.app.state = snapshot()
+                self.app.state["bootstrapped"] = True
+                self.containers["blue"] = dict(state)
+                self.containers["green"]["Running"] = False
+                self.rows = {"blue": counters("MAINT"), "green": counters("MAINT")}
+                self.usage.clear()
+                self.meminfo.side_effect = OSError()
+                self.assertEqual(self.cli("rollback"), 0)
+                self.assertEqual(self.disk_state()["active"], "green")
+                self.assertFalse(any(kind == "stats" for kind, _ in self.events))
         self.meminfo.assert_not_called()
 
     def test_first_failed_deploy_keeps_original_source_as_rollback_target(self):

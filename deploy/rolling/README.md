@@ -66,13 +66,34 @@ curl --fail http://127.0.0.1:18910/health
 
 ### 双槽内存预检
 
-`stage`、`deploy` 在解析镜像后、改写候选槽及启动容器前检查；`promote` 和一步 `deploy` 在写切流日志前重新采样。默认要求：
+检查分两次：
 
-**宿主机 `MemAvailable` ≥ 活动槽当前工作集 + 宿主机 `MemTotal` 的 10%。**
+| 时点 | 要求宿主机 `MemAvailable` 不少于 |
+|---|---|
+| 第一次：`stage`、`deploy` 解析镜像后，改写候选槽及启动候选前 | 活动槽工作集 + `MemTotal` 的 10% |
+| 第二次：`promote`、`deploy` 写切流日志前，候选已在运行 | max(活动槽工作集 − 候选工作集, 0) + `MemTotal` 的 10% |
 
-脚本从本机 `/proc/meminfo` 读取容量，用 Linux `docker stats --no-stream` 的内存使用量估算工作集（扣除非活跃文件缓存，不是容器上限）。必须在 Docker 所在宿主机运行，不要使用远程 Docker 上下文。预检不假设旧槽排空期间会释放内存，切流前也不扣减候选已占用的内存，因此可能偏保守。采样不能预测流量峰值、新版额外开销或其他服务增长，不能保证不会 OOM。
+第二次扣除候选工作集，是因为候选占用的内存已经反映在 `MemAvailable` 里。候选读数无效时按 0 扣除。
 
-容量不足或指标不可用时退出 `1`，不切流、不自动停止容器。按报错检查指标或释放、扩充容量后重试。`promote` 被拒后保留 `staged`，可用 `discard` 取消；`deploy` 第二次检查被拒时，候选可能已运行，可用 `drain --no-force-stop` 安全排空。`drain`、`discard`、`recover`、紧急 `rollback` 和首次 `bootstrap` 不受此检查限制，另起实例前需自行确认容量。
+脚本从本机 `/proc/meminfo` 读取容量，用 Linux `docker stats --no-stream` 的内存使用量估算工作集（扣除非活跃文件缓存，不是容器上限）。必须在 Docker 所在宿主机运行，不要使用远程 Docker 上下文。`docker stats` 失败或读数无效时，间隔 2 秒最多重试 2 次。预检不假设旧槽排空期间会释放内存。采样不能预测流量峰值、新版额外开销或其他服务增长，不能保证不会 OOM。
+
+**活动槽已停止时：**重试后仍无有效读数，脚本用 `docker inspect` 查看容器状态。确认已停止（`exited`、`dead`、`created`）时工作集按 0 算，打印警告，仍要求留出 10%。这样活动槽挂掉后，内存检查不会拦住修复版。容器在运行、暂停、反复重启，或状态读不到时，读数无效一律拒绝。反复重启不算停止，因为容器随时会再次占用内存。
+
+**被拒绝时：**容量不足或读数不可用时退出 `1`，不切流、不自动停止容器。
+
+- 第一次检查被拒：候选没有启动，释放或扩充内存后重试。
+- `deploy` 第二次检查被拒：候选仍在运行，流量未切换。用 `drain --no-force-stop` 停掉候选，腾出内存后重新 `deploy`。
+- `promote` 被拒：候选仍在运行并保留 `staged`，流量未切换。腾出内存后重新 `promote`，或用 `discard` 停掉候选。此时 `drain` 会拒绝执行。
+- `drain` 和 `discard` 都要求活动槽为 `UP`。活动槽已停止时，只能从别处腾出内存后重试。
+- 不要用 `rollback` 清理候选，它会把流量切到更早保存的版本。
+
+**跳过检查：**`stage`、`deploy`、`promote` 可加 `--skip-memory-check`，默认关闭，只对当次命令有效，`stage` 和 `promote` 要分别加。它只跳过内存检查并打印警告，其他检查照常。仅在读数不可用（例如 `docker stats` 持续失败），且已用 `free -h` 确认内存足够时使用。脚本明确报内存不足时不要用它，应先腾出内存。
+
+活动槽反复重启或暂停时，跳过内存检查也不保证能完成切换：HAProxy 可能把它显示为 `DOWN`，而切换确认只接受旧槽为 `DRAIN` 或 `MAINT`，这时会报 `Switch not confirmed` 并留下待恢复的切换记录。
+
+服务器上如果通过 `release.sh` 发版，注意它是本仓库之外的包装脚本。使用前确认它会把 `--skip-memory-check` 原样传给 `release.py`，或直接运行 `release.py`。
+
+`drain`、`discard`、`recover`、紧急 `rollback` 和首次 `bootstrap` 不受此检查限制，另起实例前需自行确认容量。
 
 ### 单网关 Guard 上线
 

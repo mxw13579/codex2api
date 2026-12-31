@@ -28,6 +28,8 @@ BACKEND = "app"
 MAX_ADMIN_REPLY = 2 * 1024 * 1024
 MEMINFO = Path("/proc/meminfo")
 GIB = 1024 ** 3
+MEMORY_SAMPLES = 3  # One docker stats reading plus at most two retries.
+MEMORY_SAMPLE_INTERVAL = 2
 
 
 class ReleaseError(Exception):
@@ -286,6 +288,7 @@ class Release:
         self.path = self.root / "state.json"
         self.state = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else None
         self.admin_key = None
+        self.skip_memory_check = False
 
     def persist(self):
         save_json(self.path, self.state)
@@ -500,19 +503,69 @@ class Release:
         if row["sessions"] or row["queued"] or not row["status"].startswith(("DRAIN", "MAINT")):
             raise ReleaseError(f"{slot} still has connections or accepts traffic; run drain first.")
 
-    def require_memory(self):
-        active = self.state["active"]
-        name = self.state["project"] + "-" + active
-        # On Linux the Docker CLI discounts inactive file cache. Use usage, not the limit.
-        try:
-            usage = run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name], timeout=10)
-        except ReleaseError:
-            raise ReleaseError(f"Memory preflight: cannot read docker stats for active {active}.") from None
+    def working_set(self, slot):
+        """Working set in bytes, or None when no sample is valid."""
+        name = self.state["project"] + "-" + slot
         units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
-        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+) / .+", usage.strip())
-        if not match or match[2] not in units or float(match[1]) <= 0:
-            raise ReleaseError(f"Memory preflight: missing or invalid docker stats working set for active {active}.")
-        working_set = float(match[1]) * 1024 ** units.index(match[2])
+        for attempt in range(MEMORY_SAMPLES):
+            if attempt:
+                time.sleep(MEMORY_SAMPLE_INTERVAL)
+            # On Linux the Docker CLI discounts inactive file cache. Use usage, not the limit.
+            try:
+                usage = run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name], timeout=10)
+            except ReleaseError:
+                continue
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+) / .+", usage.strip())
+            if match and match[2] in units and float(match[1]) > 0:
+                return float(match[1]) * 1024 ** units.index(match[2])
+        return None
+
+    def stopped_state(self, slot):
+        """Return (confirmed stopped, state). An unreadable state is never stopped.
+
+        Docker reports Running=true for paused containers (memory still held)
+        and restarting ones (about to use memory again), so neither is stopped.
+        """
+        try:
+            state = inspect_container(self.state["project"] + "-" + slot)["State"]
+        except (ReleaseError, ValueError, LookupError, TypeError):
+            return False, "unreadable by docker inspect"
+        status = state.get("Status") if isinstance(state, dict) else None
+        if not isinstance(status, str) or not status:
+            return False, "unknown"
+        stopped = (status in ("exited", "dead", "created")
+                   and all(state.get(flag) is False for flag in ("Running", "Restarting", "Paused")))
+        return stopped, status
+
+    def require_memory(self, candidate=None):
+        """Check host memory before starting a candidate, or, when it is already
+        running, before switching traffic to it."""
+        if self.skip_memory_check:
+            stage = f"switching traffic to {candidate}" if candidate else "starting the candidate"
+            print(f"WARNING: --skip-memory-check: host memory was NOT checked before {stage}. "
+                  "The host may run out of memory. All other safety checks still apply.")
+            return
+        active = self.state["active"]
+        working_set = self.working_set(active)
+        if working_set is None:
+            stopped, state = self.stopped_state(active)
+            if not stopped:
+                raise ReleaseError(
+                    f"Memory preflight: no valid docker stats working set for active {active} after {MEMORY_SAMPLES} "
+                    f"attempts, and it is not confirmed stopped (state: {state}). Fix the reading and retry, or use "
+                    "--skip-memory-check only after checking host memory yourself.")
+            print(f"WARNING: active {active} is not running (state: {state}). Its working set is counted as 0 and only "
+                  "the memory reserve is checked; nothing is set aside for it starting again.")
+            working_set = 0
+
+        # MemAvailable already reflects a running candidate. Counting the full
+        # active working set again would charge for it twice. Unreadable: 0.
+        candidate_set, credit = 0, ""
+        if candidate and working_set:
+            sample = self.working_set(candidate)
+            candidate_set = sample or 0
+            credit = (f" - candidate {candidate} working set " +
+                      ("unreadable, counted as 0" if sample is None else f"{sample / GIB:.2f} GiB"))
 
         try:
             info = MEMINFO.read_text(encoding="ascii")
@@ -526,12 +579,22 @@ class Release:
 
         # Budget a full traffic-bearing slot without assuming the old one shrinks during drain.
         reserve = total / 10
-        required = working_set + reserve
+        required = max(working_set - candidate_set, 0) + reserve
         if available < required:
             raise ReleaseError(
                 f"Insufficient host memory: MemAvailable={available / GIB:.2f} GiB, need {required / GIB:.2f} GiB "
-                f"(active {active} working set {working_set / GIB:.2f} GiB + reserve {reserve / GIB:.2f} GiB). "
+                f"(active {active} working set {working_set / GIB:.2f} GiB{credit} + reserve {reserve / GIB:.2f} GiB). "
                 "Free memory or add capacity before retrying.")
+
+    def unswitched_advice(self, target):
+        # drain refuses a staged slot and discard refuses an unstaged one.
+        if self.state.get("staged"):
+            steps = "Free memory and rerun promote, or run 'discard' to stop the candidate and repeat stage later."
+        else:
+            steps = "Run 'drain --no-force-stop' to stop the candidate, free memory, then rerun deploy."
+        return (f"Candidate {target} is still running and traffic has NOT been switched. {steps} Both drain and discard "
+                "need the active slot to be UP; if it is down, free memory elsewhere and rerun. Do not use rollback to "
+                "clean up: it would switch traffic to the older saved release.")
 
     def start_candidate(self, image, pull, timeout):
         self.require_idle_transaction()
@@ -602,7 +665,10 @@ class Release:
             print(f"{target} passed local Guard checks (38 groups, 55 fingerprints, AC mode and rules verified, external review off).")
         # Recheck after warm-up on deploy/promote, never block rollback or journal recovery.
         if not rollback and not self.state.get("pending"):
-            self.require_memory()
+            try:
+                self.require_memory(candidate=target)
+            except ReleaseError as error:
+                raise ReleaseError(f"{error} {self.unswitched_advice(target)}") from None
         self.state["pending"] = {"target": target, "previous": previous}
         if rollback:
             self.state["pending"]["rollback"] = True
@@ -841,6 +907,10 @@ def parser():
     for action in ("bootstrap", "stage", "promote", "deploy", "rollback", "recover"):
         sub.choices[action].add_argument("--admin-key-stdin", action="store_true",
                                          help="Read the admin key from stdin instead of the prepared ADMIN_SECRET.")
+    for action in ("stage", "promote", "deploy"):
+        sub.choices[action].add_argument("--skip-memory-check", action="store_true",
+                                         help="Do not check host memory. All other safety checks still apply. "
+                                              "Only for unreadable metrics after checking capacity yourself.")
     sub.add_parser("status")
     sub.add_parser("discard", help="Stop an idle staged candidate without switching traffic")
     drain = sub.add_parser("drain")
@@ -855,6 +925,7 @@ def main(argv=None):
             raise ReleaseError("Timeouts cannot be negative.")
     with locked(args.state_dir):
         release = Release(args.state_dir)
+        release.skip_memory_check = getattr(args, "skip_memory_check", False)
         if getattr(args, "admin_key_stdin", False):
             if sys.stdin.isatty():
                 raise ReleaseError("Redirect the admin key from a private file or secret manager.")
