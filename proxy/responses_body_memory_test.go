@@ -15,16 +15,22 @@ import (
 func TestHTTPBodyMemoryKeepsOnlyReplayInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy, carrier string
+		prepare               func(rawBody []byte, owner string) responsesBodyPreparation
 	}{
-		{"allow", "allow", ""},
-		{"strip envelope", "strip", ""},
-		{"strip carrier", "strip", `,{"type":"additional_tools","tools":[{"type":"image_generation"}]}`},
+		{"allow", "allow", "", prepareResponsesBodyForOwnerDetailed},
+		{"strip envelope", "strip", "", prepareResponsesBodyForOwnerDetailed},
+		{"strip carrier", "strip", `,{"type":"additional_tools","tools":[{"type":"image_generation"}]}`, prepareResponsesBodyForOwnerDetailed},
+		{"compact allow", "allow", "", prepareCompactResponsesBodyForOwnerDetailed},
+		{"compact strip envelope", "strip", "", prepareCompactResponsesBodyForOwnerDetailed},
+		{"compact strip carrier", "strip", `,{"type":"additional_tools","tools":[{"type":"image_generation"}]}`, prepareCompactResponsesBodyForOwnerDetailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"` + strings.Repeat("a", 65536) + `"}` + tc.carrier + `],"tools":[{"type":"image_generation"}]}`)
 			c := newImageLimitCtx(t, "/v1/responses", "", database.APIKeyLimits{ImageGenerationPolicy: tc.policy})
-			installRequestBodyFields(c)
-			p := prepareResponsesBodyForOwnerDetailed(raw, "key:1")
+			fields := installRequestBodyFields(c)
+			fields.Get(raw, "model")
+			p := tc.prepare(raw, "key:1")
+			prepared := p.Body
 			p.CacheLookup.Items = []json.RawMessage{json.RawMessage(`{}`)}
 			wantInput := gjson.GetBytes(p.Body, "input").Raw
 			wantBody := p.Body
@@ -38,6 +44,16 @@ func TestHTTPBodyMemoryKeepsOnlyReplayInput(t *testing.T) {
 			input := gjson.GetBytes(body, "input")
 			if (unsafe.StringData(p.ExpandedInputRaw) == &body[input.Index]) != (tc.carrier == "") {
 				t.Fatal("unchanged history should borrow the outbound body; edited history must remain independent")
+			}
+			if tc.policy == "strip" {
+				// 只忘掉剥离前的那份，原始请求体和出站正文的快照都还要用。
+				if !bodySnapshotMissing(fields, prepared) {
+					t.Fatal("the replaced body is still remembered")
+				}
+				if bodySnapshotMissing(fields, raw) {
+					t.Fatal("dropped the raw request's snapshot")
+				}
+				assertBodySnapshotCarried(t, fields, body)
 			}
 		})
 	}
@@ -56,7 +72,7 @@ func TestResponsesBodyMemoryPublicResultIsDetached(t *testing.T) {
 
 // Measure preparation and strip together, not just the isolated JSON edit.
 func BenchmarkHTTPBodyMemory(b *testing.B) {
-	raw := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}],"tools":[{"type":"image_generation"},{"type":"function","name":"read"}]}`)
+	raw := []byte(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":"` + strings.Repeat("a", 2<<20) + `"}],"tools":[{"type":"image_generation"},{"type":"function","name":"read"}]}`)
 	c, _ := gin.CreateTestContext(nil)
 	c.Set(contextAPIKeyRow, &database.APIKeyRow{ID: 1, Limits: database.APIKeyLimits{ImageGenerationPolicy: "strip"}})
 	for _, mode := range []string{"Before", "After"} {

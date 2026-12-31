@@ -208,7 +208,14 @@ func (f *Fields) carryLocked(parent *fieldsSnapshot, out []byte, at int, s splic
 
 	shift := len(s.insert) - (s.to - s.from) - s.drop
 	text := viewString(out)
-	members := make([]fieldsMember, 0, len(parent.members)+1)
+	var members []fieldsMember
+	if parent.derived {
+		// The result takes over parent's slot, so parent's array can go with it:
+		// no entry is written before it is read, and lookups return copies.
+		members = parent.members[:0]
+	} else {
+		members = make([]fieldsMember, 0, len(parent.members)+1)
+	}
 	for i, member := range parent.members {
 		if i == at {
 			if s.removed {
@@ -229,21 +236,37 @@ func (f *Fields) carryLocked(parent *fieldsSnapshot, out []byte, at int, s splic
 		members = append(members, fieldsMember{name: nameBefore(s), value: changed})
 	}
 
-	// An intermediate version is dead once it is rewritten: callers continue
-	// with the result. Reusing its slot keeps the versions that are still needed
-	// and does not hold on to one body per edit. A dropped version that is asked
-	// for again is simply scanned.
-	slot := parent
-	if !parent.derived {
-		slot = &f.slots[f.next]
-		if slot == parent {
-			f.next = (f.next + 1) % fieldsSlots
-			slot = &f.slots[f.next]
-		}
-		f.next = (f.next + 1) % fieldsSlots
+	if parent.derived && len(members) < len(parent.members) {
+		// Do not keep parent's body alive through the entry left over at the end.
+		clear(parent.members[len(members):])
 	}
+	slot := f.successorLocked(parent)
 	*slot = fieldsSnapshot{body: out, valid: true, object: true, derived: true, members: members}
 	slot.buildIndex()
+}
+
+// successorLocked returns the slot for a rewrite of parent's body.
+//
+// An intermediate version is dead once it is rewritten: callers continue with
+// the result. Reusing its slot keeps the versions that are still needed and does
+// not hold on to one body per edit. A dropped version that is asked for again is
+// simply scanned.
+func (f *Fields) successorLocked(parent *fieldsSnapshot) *fieldsSnapshot {
+	if parent.derived {
+		return parent
+	}
+	return f.spareLocked(parent)
+}
+
+// spareLocked returns the next slot to fill other than parent's.
+func (f *Fields) spareLocked(parent *fieldsSnapshot) *fieldsSnapshot {
+	slot := &f.slots[f.next]
+	if slot == parent {
+		f.next = (f.next + 1) % fieldsSlots
+		slot = &f.slots[f.next]
+	}
+	f.next = (f.next + 1) % fieldsSlots
+	return slot
 }
 
 // nameBefore returns the member name appendSplice wrote before the new value.

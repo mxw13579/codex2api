@@ -2197,7 +2197,8 @@ func (p *responsesBodyPreparation) takeHTTPBody(c *gin.Context) []byte {
 		} else {
 			p.ExpandedInputRaw = strings.Clone(p.ExpandedInputRaw)
 		}
-		requestBodyFieldsFromGin(c).Release()
+		// The snapshots of body and of the raw request are still in use.
+		requestBodyFieldsFromGin(c).Forget(p.Body)
 	}
 	p.Body = nil
 	p.CacheLookup.Items = nil
@@ -7545,10 +7546,9 @@ func (h *Handler) responsesCompactWithBadRequestRetry(c *gin.Context, badRequest
 	}
 	// 准备上游请求体（previous_response_id 缓存按下游 API Key 隔离）
 	bodyPreparation := prepareCompactResponsesBodyForOwnerDetailed(rawBody, responseCacheOwner(apiKeyID))
-	codexBody := bodyPreparation.Body
-	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
 	// strip 策略：剥离图片工具能力声明后作为普通文本请求继续（issue #411）。
-	codexBody = applyImageGenerationStripPolicy(c, codexBody)
+	codexBody := bodyPreparation.takeHTTPBody(c)
+	continuationStatus, continuationReason, continuationUnavailable := responseCachePreparationFailure(bodyPreparation)
 	if err := validateResponsesImageGenerationSizesWith(requestBodyFieldsFromGin(c), codexBody); err != nil {
 		api.SendError(c, api.NewAPIError(api.ErrCodeInvalidParameter, err.Error(), api.ErrorTypeInvalidRequest))
 		return

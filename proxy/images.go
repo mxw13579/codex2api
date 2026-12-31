@@ -1075,8 +1075,8 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 		return body
 	}
 
-	// 长历史不参与顶层字段的改写。首次实际修改时才把 input 值换成 0，
-	// 在小包上按原顺序改写并复用字段快照，最后一次写回历史。
+	// 长历史不参与顶层字段的改写。首次实际修改时才把 input 取出（原位留 0），
+	// 在小包上按原顺序改写，最后一次写回历史；字段快照随之平移，不重扫。
 	// 非法 JSON 仍逐步读取改写后的 body，不能依赖原字段的位置。
 	if fields == nil {
 		fields = new(jsonbody.Fields)
@@ -1089,15 +1089,13 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 	}
 	// 后续读取仍用原始 body，只修改 envelope。没有大 input 时沿用逐步改写。
 	var envelope []byte
+	var held []jsonbody.Held
 	editBody := func() *[]byte {
 		if !history.Exists() {
 			return &body
 		}
 		if envelope == nil {
-			envelope = make([]byte, 0, len(body)-len(history.Raw)+1)
-			envelope = append(envelope, body[:history.Index]...)
-			envelope = append(envelope, '0')
-			envelope = append(envelope, body[history.Index+len(history.Raw):]...)
+			envelope, held = fields.TakeOut(body, "input")
 		}
 		return &envelope
 	}
@@ -1160,22 +1158,18 @@ func stripResponsesImageGenerationCapabilitiesWith(fields *jsonbody.Fields, body
 	if envelope == nil && len(replacements) == 0 {
 		return body
 	}
-	input := history
-	if envelope != nil {
-		body = envelope
-		input = fields.Get(body, "input")
+	if envelope == nil {
+		envelope = body
 	}
-	if len(replacements) == 0 {
-		inputSize = len(history.Raw)
+	if len(replacements) != 0 {
+		// 各项或是合法 input 的原文，或由 sjson 写入重新编码的工具，拼出的数组仍合法且不会更深。
+		held = []jsonbody.Held{jsonbody.Rewritten("input", inputSize, func(dst []byte) []byte {
+			return appendStrippedImageInput(dst, items, replacements)
+		})}
 	}
-	out := make([]byte, 0, len(body)-len(input.Raw)+inputSize)
-	out = append(out, body[:input.Index]...)
-	if len(replacements) == 0 {
-		out = append(out, history.Raw...)
-	} else {
-		out = appendStrippedImageInput(out, items, replacements)
-	}
-	return append(out, body[input.Index+len(input.Raw):]...)
+	// envelope 只经上面的合法改写，input 仍在，PutBack 不会失败。
+	out, _ := fields.PutBack(envelope, held)
+	return out
 }
 
 func stripResponsesInputImageTools(body []byte) []byte {

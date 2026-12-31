@@ -4,7 +4,6 @@
 package jsonbody
 
 import (
-	"encoding/json"
 	"unsafe"
 
 	"github.com/codex2api/internal/jsondepth"
@@ -165,16 +164,6 @@ func viewString(body []byte) string {
 func holdsRaw(body []byte, path, raw string) bool {
 	current := gjson.GetBytes(body, path)
 	return current.Index > 0 && current.Raw == raw
-}
-
-// QuoteString matches sjson's string encoding, including its ASCII fast path
-// which leaves <, > and & unescaped.
-func QuoteString(value string) string {
-	if !needsJSONEscape(value) {
-		return `"` + value + `"`
-	}
-	raw, _ := json.Marshal(value)
-	return string(raw)
 }
 
 // needsJSONEscape mirrors sjson's mustMarshalString: values that need it are

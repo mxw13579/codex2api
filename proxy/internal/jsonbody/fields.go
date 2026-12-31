@@ -27,8 +27,8 @@ const fieldsIndexThreshold = 16
 // A version is identified by the slice itself (same first byte address and
 // length). Every rewrite on the request path returns a new slice, so a lookup
 // on a rewritten body scans again, unless the rewrite went through one of the
-// *With helpers, which carry the snapshot over (see rewrite.go). Bodies are
-// never modified in place.
+// *With helpers or the helpers in around.go, which carry the snapshot over.
+// Bodies are never modified in place.
 //
 // Lookups return exactly what gjson.GetBytes(body, path) returns, including for
 // missing members, null, non-string values, duplicate names (the first member

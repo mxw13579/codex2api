@@ -11,11 +11,33 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// ---- 改动前的实现，原样保留作等价性基准 ----
+// ---- 改动前的实现，原样保留作等价性基准；不要改成调用生产代码里的同名逻辑 ----
+
+func legacyStripImageGenerationToolsFromArray(tools []gjson.Result) ([]interface{}, bool) {
+	kept := make([]interface{}, 0, len(tools))
+	removed := false
+	for _, tool := range tools {
+		toolType := strings.TrimSpace(tool.Get("type").String())
+		if toolType == "image_generation" {
+			removed = true
+			continue
+		}
+		if toolType == "namespace" && strings.TrimSpace(tool.Get("name").String()) == "image_gen" {
+			removed = true
+			continue
+		}
+		if resultTooDeep(tool) {
+			removed = true
+			continue
+		}
+		kept = append(kept, tool.Value())
+	}
+	return kept, removed
+}
 
 func legacyStripResponsesImageGenerationCapabilities(body []byte) []byte {
 	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && tools.IsArray() {
-		if kept, removed := stripImageGenerationToolsFromArray(tools.Array()); removed {
+		if kept, removed := legacyStripImageGenerationToolsFromArray(tools.Array()); removed {
 			if len(kept) == 0 {
 				body, _ = sjson.DeleteBytes(body, "tools")
 			} else {
@@ -69,7 +91,7 @@ func legacyStripResponsesInputImageTools(body []byte) []byte {
 		if !nested.IsArray() {
 			continue
 		}
-		kept, removed := stripImageGenerationToolsFromArray(nested.Array())
+		kept, removed := legacyStripImageGenerationToolsFromArray(nested.Array())
 		if !removed {
 			continue
 		}

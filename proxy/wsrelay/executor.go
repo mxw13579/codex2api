@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -382,7 +381,8 @@ func (e *Executor) prepareWebsocketBody(body []byte, sessionID string) []byte {
 }
 
 // prepareWebsocketBodyWith 返回私有切片：RecordCodexWebsocketOutboundCapture 按引用
-// 异步读取帧体，不能与调用方的请求体共享。只读原始 body 也能复用调用方的字段快照。
+// 异步读取帧体，不能与调用方的请求体共享。只读原始 body 也能复用调用方的字段快照，
+// 返回的帧体同样带着快照，后续读取不必重扫。
 func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte, sessionID string) []byte {
 	if len(body) == 0 {
 		return nil
@@ -391,23 +391,31 @@ func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte
 		fields = &jsonbody.Fields{}
 	}
 
-	// Keep missing instructions absent for the verified official payload shape.
-	addInstructions := !fields.Exists(body, "instructions") && !proxy.PreserveCodexOfficialRequestFieldsWith(fields, body)
+	// 逐步改写只复制小包；input/tools/instructions 不改值，最后一次写回。
+	wsBody := jsonbody.EditAround(fields, body, func(wsBody []byte) []byte {
+		return editWebsocketEnvelope(fields, wsBody, sessionID)
+	}, "input", "tools", "instructions")
 
-	// 上游不支持的字段和本地分流用的 stream_id 不能随帧发出。删除涉及分隔符
-	// 和空白，保留先补 instructions 再删除的顺序；畸形或非对象输入继续逐路径处理。
-	cleanup := []string{"prompt_cache_retention", "safety_identifier", "disable_response_storage", "stream_id"}
-	batch := fields.ValidObject(body)
-	wsBody := body
-	if !batch || slices.ContainsFunc(cleanup, func(path string) bool { return fields.Exists(body, path) }) {
-		if addInstructions {
-			wsBody, _ = jsonbody.SetWith(fields, wsBody, "instructions", "")
-			addInstructions = false
-		}
-		for _, path := range cleanup {
-			wsBody = jsonbody.DeletePathWith(fields, wsBody, path)
-		}
-		batch = batch && fields.ValidObject(wsBody)
+	// 一路没有任何改写时 wsBody 仍是调用方的切片，克隆一份私有的再返回；
+	// 只要改写过，结果就是新分配的。
+	if sameWebsocketBodySlice(wsBody, body) {
+		wsBody = fields.Clone(body)
+	}
+	return wsBody
+}
+
+// editWebsocketEnvelope 按固定顺序改写出站帧的顶层字段。input、tools 和 instructions
+// 的值可能已换成占位（见 jsonbody.EditAround），这里只能判断它们是否存在。
+func editWebsocketEnvelope(fields *jsonbody.Fields, wsBody []byte, sessionID string) []byte {
+	// Keep missing instructions absent for the verified official payload shape.
+	if !fields.Exists(wsBody, "instructions") && !proxy.PreserveCodexOfficialRequestFieldsWith(fields, wsBody) {
+		wsBody, _ = jsonbody.SetWith(fields, wsBody, "instructions", "")
+	}
+
+	// 上游不支持的字段（如 prompt_cache_retention 会返回 400）和本地分流用的
+	// stream_id 不能随帧发出。
+	for _, path := range []string{"prompt_cache_retention", "safety_identifier", "disable_response_storage", "stream_id"} {
+		wsBody = jsonbody.DeletePathWith(fields, wsBody, path)
 	}
 
 	// stateless sessionID 只是连接池隔离用的一次性随机 ID，注入它会让上游
@@ -417,72 +425,11 @@ func (e *Executor) prepareWebsocketBodyWith(fields *jsonbody.Fields, body []byte
 	if sessionID == "" || proxy.IsStatelessWebsocketSessionID(sessionID) {
 		cacheKey = strings.TrimSpace(fields.Get(wsBody, "prompt_cache_key").String())
 	}
-	if batch {
-		wsBody = writeWebsocketEnvelope(fields, wsBody, addInstructions, cacheKey)
-	} else {
-		if cacheKey != "" {
-			wsBody = jsonbody.SetStringWith(fields, wsBody, "prompt_cache_key", cacheKey)
-		}
-		wsBody = jsonbody.SetStringWith(fields, wsBody, "type", "response.create")
-		wsBody = jsonbody.SetBoolWith(fields, wsBody, "stream", true)
-	}
-
-	// 只有未发生任何改写时才克隆；仅做过删除的结果已经是私有切片。
-	if sameWebsocketBodySlice(wsBody, body) {
-		wsBody = bytes.Clone(body)
-	}
-	return wsBody
-}
-
-// writeWebsocketEnvelope 只替换快照中首个同名字段的值；缺失的字段按设置顺序追加。
-// 所有位置均相对传入的 body；有改动时只分配一份新帧体。
-func writeWebsocketEnvelope(fields *jsonbody.Fields, body []byte, addInstructions bool, cacheKey string) []byte {
-	type replacement struct {
-		start, end int
-		raw        string
-	}
-	replacements := make([]replacement, 0, 3)
-	tail := make([]byte, 0, 128)
-	delta := 0
-	set := func(old gjson.Result, member, raw string) {
-		if !old.Exists() {
-			tail = append(tail, member...)
-			tail = append(tail, raw...)
-		} else if old.Raw != raw {
-			replacements = append(replacements, replacement{old.Index, old.Index + len(old.Raw), raw})
-			delta += len(raw) - len(old.Raw)
-		}
-	}
-	if addInstructions {
-		tail = append(tail, `,"instructions":""`...)
-	}
 	if cacheKey != "" {
-		set(fields.Get(body, "prompt_cache_key"), `,"prompt_cache_key":`, jsonbody.QuoteString(cacheKey))
+		wsBody = jsonbody.SetStringWith(fields, wsBody, "prompt_cache_key", cacheKey)
 	}
-	set(fields.Get(body, "type"), `,"type":`, `"response.create"`)
-	set(fields.Get(body, "stream"), `,"stream":`, "true")
-
-	if len(replacements) == 0 && len(tail) == 0 {
-		return body
-	}
-	start, end := 0, len(body)
-	if len(tail) != 0 {
-		// sjson 新增成员时去掉对象外的空白，替换已有值时则保留。
-		start, end = bytes.IndexByte(body, '{'), bytes.LastIndexByte(body, '}')
-		if len(bytes.TrimSpace(body[start+1:end])) == 0 {
-			tail = tail[1:] // 空对象不需要首个逗号
-		}
-		tail = append(tail, '}')
-	}
-	slices.SortFunc(replacements, func(a, b replacement) int { return a.start - b.start })
-	out := make([]byte, 0, end-start+delta+len(tail))
-	for _, r := range replacements {
-		out = append(out, body[start:r.start]...)
-		out = append(out, r.raw...)
-		start = r.end
-	}
-	out = append(out, body[start:end]...)
-	return append(out, tail...)
+	wsBody = jsonbody.SetStringWith(fields, wsBody, "type", "response.create")
+	return jsonbody.SetBoolWith(fields, wsBody, "stream", true)
 }
 
 // sameWebsocketBodySlice reports whether a and b are the same non-empty slice
