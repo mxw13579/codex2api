@@ -347,7 +347,9 @@ Responses 连续请求会按 `previous_response_id` 重建上下文。每个 Cod
 
 Redis 模式会把 response context 保存到共享后端。后端值在重建上限内但超过 L1 单条或总量准入预算时，仍可服务当前请求，但不会提升到本地 L1。Memory 缓存配合 SQLite 文件主库时默认把 response context 同时写入本地磁盘持久层（见下节），L1 淘汰、超过 L1 准入预算或进程重启后仍可从磁盘恢复；关闭持久层后只保留本进程 L1，已知超限/淘汰，或依赖的必需上下文缺失/过期时，可能导致 HTTP `409 previous_response_not_found`。Redis 值损坏或超过重建上限且无法走 relay 后备时也可能返回 409。共享后端暂时不可用时，依赖该上下文且无法走 relay 后备的请求可能返回 HTTP `503`。
 
-写入策略 `response_cache_write_policy` 为 `on_demand` 时，只有最近 1 小时内发过 `previous_response_id` 续链的来源才写快照。HTTP Responses 按「下游 Key + User-Agent 产品名」判断；显式 `store:false` 时再按会话头和非空 `prompt_cache_key` 细分，两者同时存在时都参与判断。携带 `previous_response_id` 的请求即使未命中也会登记续链活动，方便重发完整历史。前置聚合网关让全部用户共用少数 Key 时，个别客户端续链不会让全量上下文客户端的历史也写入 L1 和 Redis。该范围只决定是否写入，查找与隔离仍按下游 Key。窗口过期或首次续链会未命中一次，返回 `409 previous_response_not_found`。原生 WebSocket 与搜索桥接快照的规则不变。
+写入策略 `response_cache_write_policy` 为 `on_demand` 时，只有最近 1 小时内发过 `previous_response_id` 续链的来源才写快照。HTTP Responses 按「下游 Key + User-Agent 产品名」判断；显式 `store:false` 时再按会话头和非空 `prompt_cache_key` 细分，两者同时存在时都参与判断。带 `previous_response_id` 的请求在查找父快照之前就登记来源，所以父快照未命中时，该来源随后重发完整历史仍会写入快照。例外：续接搜索桥接响应（父 ID 以 `resp_c2a_search_` 开头）而快照不可用时，请求在登记前就已返回错误，不登记这个来源；被入口校验或提示词过滤提前拒绝的请求也不登记。前置聚合网关让全部用户共用少数 Key 时，个别客户端续链不会让全量上下文客户端的历史也写入 L1 和 Redis。该范围只决定是否写入，查找与隔离仍按下游 Key。首次续链或窗口过期后的续链会未命中一次，依赖该上下文且无法走 relay 后备时返回 `409 previous_response_not_found`；重发完整历史后恢复正常。
+
+“只未命中一次”的前提是前后请求属于同一来源。显式 `store:false` 时，会话头和 `prompt_cache_key` 必须保持一致；如果每次请求的 `prompt_cache_key` 都不同，重发的完整历史会算作新来源而不写快照，之后每次续链都会返回 409。此时应让同一会话固定使用一个 `prompt_cache_key`，或把 `response_cache_write_policy` 改为 `always`（管理台「始终写入」）。会话头每次变化时同理。原生 WebSocket 与搜索桥接快照的规则不变。
 
 #### Memory 模式的磁盘持久层
 
@@ -475,10 +477,10 @@ Codex 的 `/v1/responses`（HTTP / WebSocket）托管 `web_search` / `web_search
 在管理后台「通用设置 → 流量与调度 → 流量保护 → 重复被拒请求处理」切换**跨请求**处理模式（`rejected_replay_mode`）。选择后自动保存，对当前实例后续请求及 WebSocket 新轮次生效，无需重启，也不依赖持续重试开关：
 
 - `observe`（默认）：只统计，不拦截。先看 `/api/admin/ops/overview` 的 `rejected_replay`，特别是无法隔离身份的拒绝数、预计拦截数及其中实际成功的数量。
-- `block`：同一指纹遇明确策略拒绝后冷却 10 分钟；通用拒绝需在 60 秒内出现两次才冷却 3 分钟，期间复核成功会清除首次命中。命中冷却不续期，在借用上游账号前返回 HTTP 400 `repeated_request_rejected` 或等价 WebSocket 错误帧，不新增 CYB 处罚或上游用量。
+- `block`：能识别会话或已验签用户时，同一指纹遇明确策略拒绝后冷却 10 分钟，通用拒绝需在 60 秒内出现两次才冷却 3 分钟。没有会话标识、按整个 Key 匹配时，两类拒绝都需在 60 秒内出现两次才冷却 3 分钟。60 秒从首次拒绝起算，期间相同请求照常转发，成功一次即清除首次命中。命中冷却不续期，在借用上游账号前返回 HTTP 400 `repeated_request_rejected` 或等价 WebSocket 错误帧，不新增 CYB 处罚或上游用量。
 - `off`：关闭跨请求统计与冷却。
 
-适用于 Responses（HTTP / WebSocket）、Responses Compact 与 Chat Completions。已绑定 New API 使用验签后的平台和用户，验签失败不降级。未绑定时优先使用下游 Key ID 与客户端会话标识的组合。无有效会话标识时，只有具备下游 Key ID 且携带历史的请求才按 Key ID 和完整请求指纹抑制重放。历史指 `messages` / `input` 中的 `assistant` 或 `tool` 消息、Responses 的 `function_call` / `function_call_output` 或非空 `previous_response_id`。仅有系统提示词、工具定义或较长的单轮输入不算历史。共享同一 Key 的不同用户提交完全相同的历史请求时仍可能互相命中，建议透传稳定的会话标识；此机制不会按整个 Key 锁定或处罚。
+适用于 Responses（HTTP / WebSocket）、Responses Compact 与 Chat Completions。已绑定 New API 使用验签后的平台和用户，验签失败不降级。未绑定时优先使用下游 Key ID 与客户端会话标识的组合。无有效会话标识时，只有具备下游 Key ID 且携带历史的请求才按 Key ID 和完整请求指纹抑制重放。历史指 `messages` / `input` 中的 `assistant` 或 `tool` 消息、Responses 的工具调用及其输出（如 `function_call`、`custom_tool_call`、`local_shell_call`）、`reasoning`、压缩条目（`compaction` 等）或非空 `previous_response_id`。仅有系统提示词、工具定义或较长的单轮输入不算历史。共享同一 Key 的不同用户提交完全相同的历史请求时仍可能互相命中，因此要求 60 秒内两次被拒才冷却。建议透传稳定的会话标识；此机制不会按整个 Key 锁定或处罚。
 
 指纹含入口、映射模型、轮次状态及原始请求字段（忽略顶层 `request_id`、`event_id`、`stream_id`、`trace_id`、`timestamp`），保留指令、历史、工具、媒体；字段顺序或值的序列化变化可能不命中。只在实例内保存摘要及过期状态，最多 16,384 条；满时跳过新增。重启或蓝绿切换不继承，已并发发出的请求不撤回。
 
@@ -496,7 +498,7 @@ Codex/GPT Images 在 `stream=false` 或省略 `stream` 时不发送 HTTP 102、�
 
 客户端取消、下游写失败、WebSocket 断开、入口校验、账号池/并发调度、本地提示词或输出策略拒绝、暂存资源失败和成功回放失败都立即结束，绝不作为上游错误继续轮换。普通图片请求仍以 5 次为上限，普通 Grok 图片/视频创建仍以 3 次为上限；一旦错误被持续策略选中（含 `catch_all`），就会越过普通上限，直到成功或客户端取消。图片/视频创建可能重复生成和重复扣费，因为上游未必支持可靠幂等键。超级模式还可能持续消耗 token、请求次数、余额、账号配额、暂存内存与磁盘，并长期占用 API Key 与 scope 并发槽位、阻塞较新的请求，必须显式承担风险后开启。
 
-明确的上游 `cyber_policy` 是不可覆盖的安全终态：普通自选与超级模式都会立即停止当前请求，保留本地审计与 signed decision，并按现有策略写入 conversation lock 和已验证用户冷却。它不会作为中间失败被透明吞掉，也不会轮换其他账号重放同一请求。
+明确的上游 `cyber_policy` 是不可覆盖的安全终态：普通自选与超级模式都会立即停止当前请求，保留本地审计与 signed decision，并按现有策略写入 conversation lock 和已验证用户冷却。它不会作为中间失败被透明吞掉，也不会轮换其他账号重放同一请求。Responses 与 Chat Completions 的上游流用独立的 `error` 帧（没有 `response.failed`）返回 `cyber_policy` 时按同样规则处理：记录审计；开启会话锁且能识别会话时计入触发次数，达到次数即锁定该会话。
 
 持续重试等待取 `retry_interval_ms`、带抖动的指数退避（250ms 起步，30 秒封顶）以及有效 `Retry-After`（最多 5 分钟）中的较大值。即使上游持续返回很小的 `Retry-After`，本地退避仍会增长，避免无限模式形成高频请求循环。
 
