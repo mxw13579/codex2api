@@ -3,7 +3,15 @@ package database
 import "testing"
 
 func TestSQLiteProxyCountryBinding(t *testing.T) {
-	db := newProxyTestDB(t)
+	testProxyCountryBinding(t, newProxyTestDB(t))
+}
+
+func TestPostgresProxyCountryBinding(t *testing.T) {
+	testProxyCountryBinding(t, newIsolatedPostgresTestDB(t, "proxy_country"))
+}
+
+func testProxyCountryBinding(t *testing.T, db *DB) {
+	t.Helper()
 	ctx := t.Context()
 	const (
 		first  = "http://first.invalid:8080"
@@ -53,9 +61,26 @@ func TestSQLiteProxyCountryBinding(t *testing.T) {
 		}
 	})
 
+	t.Run("proxy only", func(t *testing.T) {
+		for _, step := range []struct{ url, country string }{{first, "JP"}, {second, ""}, {"", ""}} {
+			id := insert(t, first)
+			updated, err := db.BatchUpdateAccountMetadata(ctx, []int64{id}, BatchAccountMetadataUpdate{
+				ProxyURL: OptionalString{Set: true, Value: " " + step.url + " "},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(updated) != 1 || updated[0] != id {
+				t.Fatalf("updated IDs = %v, want [%d]", updated, id)
+			}
+			check(t, id, step.url, step.country)
+		}
+	})
+
 	t.Run("batch metadata", func(t *testing.T) {
 		same, changed := insert(t, second), insert(t, first)
 		_, err := db.BatchUpdateAccountMetadata(ctx, []int64{same, changed}, BatchAccountMetadataUpdate{
+			Locked:            OptionalBool{Set: true, Value: true},
 			ProxyURL:          OptionalString{Set: true, Value: second},
 			CredentialUpdates: map[string]any{"plan_type": "plus"},
 		})
@@ -63,7 +88,8 @@ func TestSQLiteProxyCountryBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 		for id, country := range map[int64]string{same: "JP", changed: ""} {
-			if check(t, id, second, country).GetCredential("plan_type") != "plus" {
+			row := check(t, id, second, country)
+			if !row.Locked || row.GetCredential("plan_type") != "plus" {
 				t.Errorf("account %d: missing batch metadata update", id)
 			}
 		}
